@@ -1,0 +1,188 @@
+format: mixlab-project
+version: 2
+project:
+  name: Asam Classical Soloists - Jesu bleibet meine Freude
+  sample_rate: 44100
+  format: s24_le
+  current_position: 0.0
+  automation_defaults:
+    ramp: 0.2
+    point_side: before
+    entry:
+      side: outer
+    exit:
+      side: inner
+tracks:
+- track_id: 0
+  description: Master
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 1.6
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: limiter
+    name: Limiter
+    enabled: true
+    parameters:
+    - ceiling-db: -1.0
+    - release-ms: 50.0
+- track_id: 1
+  description: Front pair
+  file: audio/02_Pair_FrontMS.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 9.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -20.0
+    bus: 6
+- track_id: 2
+  description: Overhead pair (ORTF)
+  file: audio/01_Pair_OverheadORTF.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 9.7
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -20.0
+    bus: 6
+- track_id: 3
+  description: Low strings spot
+  file: audio/03_Spot_LowStrings.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -4.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 30.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 80.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -14.0
+    bus: 6
+- track_id: 4
+  description: High strings spot
+  file: audio/04_Spot_HighStrings.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -5.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 70.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 80.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -14.0
+    bus: 6
+- track_id: 5
+  description: Vocals spot
+  file: audio/05_Spot_Vocals.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 1.6
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 80.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -14.0
+    bus: 6
+- track_id: 6
+  description: Reverb
+  bus: true
+  mute: false
+  effects:
+  - effect_id: ladspa:zita-reverb
+    name: Zita reverb
+    enabled: true
+    parameters:
+    - Delay: 0.04
+    - Xover: 223.6068115234375
+    - RT-low: 2.2
+    - RT-mid: 1.8
+    - Damping: 5000.0
+    - F1-freq: 159.05416870117188
+    - F1-gain: 0.0
+    - F2-freq: 2514.866943359375
+    - F2-gain: 0.0
+    - Output mix: 1.0
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+markers:
+- number: 0
+  name: Start
+  time: 0.0
+  key: 0

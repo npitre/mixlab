@@ -1,0 +1,305 @@
+# Developing MixLab
+
+For whoever works on MixLab's code. What MixLab is and how to install it:
+[README.md](../../README.md); how it is used: [USAGE.md](../../USAGE.md).
+
+## Background
+
+Who MixLab is for, and what it replaces: [README.md](../../README.md),
+"Who it is for".
+
+MixLab plays through its own engine (`mixengine/`, in Rust): see
+[ENGINE_DESIGN.md](ENGINE_DESIGN.md), "Why MixLab has its own engine".
+Projects made with MixLab's earlier, ecasound-based version (effect ids
+such as `-eadb` or `-el:sc4`) are translated when loaded and saved with
+the engine's ids.
+
+## Building
+
+`make` builds the engine's Python module with cargo,
+into `mixengine/target/python/` (its own directory: plain cargo builds of
+the crate, without the Python feature, would replace it).
+`mixlab/mixengine.so`, a symbolic link in the repository, points to it.
+
+What it needs: make, cargo, pkg-config, a C compiler (Rust links with it, and
+it compiles a small PipeWire shim, `mixengine/pwshim.c`), libclang
+(for bindgen; Fedora: `clang-devel`), and the
+development files of libFLAC, mpg123, lilv, Rubber Band, PipeWire and
+libsystemd (the shim's RealtimeKit request; `mixengine/build.rs`).
+
+A running MixLab keeps the module it loaded mapped in memory: building
+over it while it runs can crash it. Rename the loaded file first (a new
+build then writes a new file), or quit MixLab.
+
+`make install` copies what `make` built to `$(PREFIX)`: `/usr/local` by
+default, with `DESTDIR` for packaging.  It never builds, since it often
+runs as root.  It refuses an engine built for another version of MixLab
+(`tools/engine-interface.py` compares the interface numbers), and a
+PREFIX or DESTDIR holding a space or a quote.  It installs:
+
+- the launchers `bin/mixlab`, `bin/mixlab-ctl` and
+  `bin/mixlab-check-plugins` (which runs `python3 -P`, so that a
+  `mixlab` directory where it is run is not taken for the installed
+  one);
+- the program and the engine, copied, in `lib/mixlab`, and compiled
+  there.  This is MixLab's own directory rather than Python's
+  site-packages, which Debian and Ubuntu keep to their packages;
+- the documentation in `share/doc/mixlab`, laid out as in the source
+  tree.  README and USAGE are at the top, and the other user guides are
+  in `docs`.  The technical documents, such as this one, are in
+  `docs/technical`.
+
+It replaces each file rather than writing over it, so an installed
+MixLab that is running keeps its engine.  `make uninstall` removes it
+all.  The Makefile's directory variables have names of their own
+(`MIXLAB_LIB`...), so that a packager's usual `LIBDIR=` cannot change
+what uninstall removes.
+
+### Packages
+
+`make rpm` builds Fedora's package and `make deb` builds Debian's and
+Ubuntu's, which also suits Raspberry Pi OS.  Both build from the
+tarball of `make dist`, whose Rust crates are vendored in (see Tools),
+without a network, as distributions build packages.  They then
+install with `make install PREFIX=/usr`.  The packages land in
+`dist/`.
+
+- `packaging/mixlab.spec` is the RPM spec, and `debian/` holds the
+  Debian packaging, at the top of the source tree where
+  dpkg-buildpackage expects it.
+- The version comes from `mixlab/__init__.py` (`mixlab --version` says
+  it).  The engine crate has the same one, and `tests/test_version.py`
+  checks that they agree.  A new version needs the spec's Version and
+  `%changelog`, an entry at the top of `debian/changelog`, and the
+  version and date in the `.TH` line of the manual pages.
+- The manual pages, in `man/`, are written by hand in man(7) markup.
+  `make install` puts in them where the documents are installed, in
+  place of `@DOCDIR@`.  `tests/test_man_pages.py` checks that they
+  name every option of their command and MixLab's version.  Their
+  hyphenation and justification are turned off, because a braille
+  display shows broken words and uneven spaces as they are.
+- The libraries linked into the engine become dependencies by
+  themselves.  The Python modules, PipeWire and its tools (pw-dump, for
+  the devices) are listed as required.  LAME, libopusenc and
+  libopusfile are recommended, since the engine loads them only when
+  needed, and so are WirePlumber and the ALSA tools (wpctl and amixer,
+  for the devices' volumes); the plugins of RECOMMENDED_PLUGINS are
+  suggested.
+- The license is GPL-3.0-or-later for MixLab, plus MIT and "MIT or
+  Apache-2.0" for the six Rust crates linked into the engine: memoffset,
+  libc, once_cell, pyo3, pyo3-ffi and unindent.  A new crate linked into
+  the engine must be added to the spec's License and to
+  `debian/copyright`.
+- Debian's build compresses large documents, which would break their
+  links to each other: `debian/rules` keeps the Markdown files as they
+  are.
+
+MixLab knows it runs from the source tree when `mixengine/Cargo.toml`
+is beside its package.  `effects.check_command()` uses this to name the
+right plugin checker in messages.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt   # MixLab's own, then pytest, scipy (tests, tools)
+# (Debian: sudo apt install python3-pytest python3-numpy python3-scipy)
+# (Fedora: sudo dnf install python3-pytest python3-numpy python3-scipy)
+python3 -m pytest tests            # MixLab (Python)
+cd mixengine && cargo test --release   # the engine
+```
+
+`make test` runs both (building the engine first), every test file even
+when one fails (cargo's `--no-fail-fast`), and fails if any did, saying
+at the end which: the Python tests that failed by name
+(`tools/failed-tests.py`, from pytest's cache), since the engine's
+output comes after them; `make clean` removes
+what the builds and tests left: the engine's builds (`mixengine/target`,
+gigabytes with the test builds), `__pycache__`, `.pytest_cache`, `.ruff_cache`.  It also
+removes the audio that `make demos` downloaded (`demos/*/audio`,
+`demos/.zips`).
+
+Ubuntu 24.04 is the baseline: MixLab builds and passes its tests with
+its own packages (Rust 1.75, PipeWire 1.0, libFLAC 1.4, LSP 1.2.14,
+Python 3.12), so no newer language feature, crate or library call
+goes in without a way around it there (the engine's `rust-version`, its
+`cstr!` for `c"..."` literals, LV2 sidechains known by their name
+too).  `tools/test-ubuntu.sh` builds
+the working tree and runs both suites in an Ubuntu 24.04 container
+(podman), with the packages README.md installs and the recommended
+plugins: run it before an update goes out.
+
+- MixLab's tests drive the interface without a terminal and play to the
+  silent output (`--output none`): no audio server needed. The engine's
+  tests in them need the module built.
+- `tests/test_control.py` runs the examples of
+  [REMOTE_CONTROL.md](../REMOTE_CONTROL.md): keep them working.
+- The engine's tests: its unit tests, plus `mixengine/tests/`: mixing
+  and transport (`mixer.rs`), the engine through its API (`engine.rs`),
+  export (`export.rs`), decoding (`sources.rs`), LV2 hosting
+  (`lv2.rs`; CLAP's in `effects/clap/tests.rs`, with a plugin built in),
+  a stress test, mixing on several threads (`parallel.rs`, the same
+  to the bit), and the builtin effects against ecasound's
+  (`ecasound_parity.rs`, skipped without ecasound). They make their
+  test files with the `flac`, `lame` and `opusenc` tools (packages
+  `flac`, `lame` and `opus-tools`; the Opus tests are skipped without
+  libopusfile and libopusenc).
+  `tests/device.rs` checks the position heard against a fake device
+  through a private PipeWire (about a minute; skipped without
+  `pipewire`, `pw-link`, a C compiler and the ALSA headers
+  (`alsa-lib-devel`, Debian: `libasound2-dev`), and with PipeWire 1.4,
+  Debian 13's, which does not set the fake device up; a private
+  PipeWire slow to start fails it rather than skips it).  It needs a
+  machine not loaded to its limit: three xruns in a row fail it.
+
+## Tools
+
+- `tools/tui.sh`: runs MixLab in a detached tmux session (silent output
+  by default) and prints the screen after sending keys:
+
+  ```bash
+  tools/tui.sh start project.mixlab
+  tools/tui.sh keys Right Down Enter  # send keys, print the screen
+  tools/tui.sh keys : 'quit!' Enter
+  tools/tui.sh stop
+  ```
+
+  Run it without arguments for all options.
+- `tools/test-ubuntu.sh`: the build and the tests on Ubuntu 24.04, the
+  baseline, in a container (see Tests).
+- `tools/mixlab-ctl`: the remote control client
+  ([REMOTE_CONTROL.md](../REMOTE_CONTROL.md)).
+- `tools/check-plugins.sh`, installed as `mixlab-check-plugins`, runs
+  `mixlab/check_plugins.py` on the engine MixLab loads.  It runs every
+  installed effect on test audio, each in a process of its own, and
+  records the broken ones (crashes, hangs, NaN or wild output at their
+  defaults) in `~/.cache/mixlab/plugin-check.txt`.  The effect browser
+  leaves them out.  A full check takes under a minute on a machine of
+  16 threads.  The engine also silences any NaN a plugin produces.
+  `mixengine/tests/plugins/faulty.c` holds LADSPA effects with known
+  faults.  The tests check that the checker finds each of them
+  (`mixengine/tests/check.rs`, `tests/test_check_plugins.py`); without a
+  C compiler, those tests are skipped.
+- `tools/fetch-demos.sh`, run by `make demos`: downloads the demo
+  projects' audio (`demos/demos.list`: each archive's address and
+  SHA-256), checks it and unpacks it beside the project files.  The
+  projects were made from the tracks' measured loudness, then loaded and
+  saved by MixLab, so that `tests/test_demos.py` can check that each is
+  exactly as MixLab saves it.
+- `tools/make-dist.sh`, run by `make dist`: the source tarball
+  (`dist/mixlab-VERSION.tar.gz`), made from the commit checked out
+  (`git archive`), plus the engine's Rust crates as `Cargo.lock` pins
+  them, vendored in `mixengine/vendor`, and a `.cargo/config.toml` that
+  takes them from there.  The tarball then builds without a network
+  (`make CARGO="cargo --frozen"`), as distributions build packages.  The
+  same commit gives the same tarball.
+- `tools/failed-tests.py`: the Python tests that failed in the last
+  pytest run, for the end of `make test`
+- `tools/compare-plugin-hosts.py`: compares MixLab's output of a plugin
+  with the reference hosts' (lv2apply, applyplugin).
+- `tools/console-csi-keys.py`: on the Linux console (kernel 7.1 or
+  later), Insert, Delete, Home, End, Page Up and Page Down report Shift
+  and Ctrl only once rebound to the KT_CSI key type; this does it for
+  the loaded keymap, until the next reboot or `loadkeys`.  Before 7.1
+  (or with `--strings`), the arrows and those keys with Shift, Ctrl and
+  Alt are bound to unused function keys whose strings are xterm's
+  sequences.
+
+## Code layout
+
+```
+mixlab.py                 Entry point: options, starting the interface
+mixlab/
+  project.py              Data model, saved to and loaded from the
+                          project file (see PROJECT_FORMAT.md)
+  layers.py               Stretches, scenes and their ramps
+  services.py             Where edits go; building the envelopes the
+                          engine plays
+  history.py              Undo, redo and the history of changes
+  links.py, link_ui.py    Linked parameters; linking from the keyboard
+  automation_ui.py        Automation from the keyboard (Shift+A, U, S,
+                          E, X), scenes made from a marker
+  engine.py               The engine controller: tracks, effects,
+                          automation, repeat, probe, outputs, export
+  effects.py              Effect ids and the catalog of effects (scanned in
+                          the background; a project's effects described alone)
+  control.py              Remote control server
+  devices.py              PipeWire's devices: listing them, following
+                          them (pw-dump --monitor), rate notes (see
+                          DEVICES_DESIGN.md)
+  recovery.py             Unsaved changes written aside, offered back
+                          after a crash
+  check_plugins.py        The plugin checker (mixlab-check-plugins)
+  interface.py            The screen (header, view, status line, where
+                          the cursor goes) and application-level actions
+  screen.py               A screen's view: its lines, cursor, wrapping
+                          and scrolling; text being typed
+  terminal.py             The terminal: keys decoded to their names,
+                          the screen drawn, the loop between them
+  mode_manager.py         The screens' stack and key dispatch (its
+                          docstring explains the interface's design)
+  hotkeys.py              Keys valid everywhere
+  commands.py             The commands of the : list
+  keyboard.py             The key above Enter, from the console's keymap
+  file_utils.py           The file selector
+  logger.py               The log (:log)
+  process_name.py         The process named "mixlab" (top, ps), not
+                          "python3"
+  modes/                  The screens: tracks, markers, scenes, effects,
+                          parameters, marker and scene screens, help,
+                          log, export, devices, the : list; tuning by
+                          ear (tuning.py: a marker's position, a
+                          track's offset)
+  widgets/                List selector, text prompt, level meter
+CHANGES.md                What each version changed, newest first
+Makefile                  make (the engine), make test, make clean,
+                          make install, make dist, rpm and deb
+packaging/mixlab.spec     Fedora's package (see Packages)
+debian/                   Debian's and Ubuntu's package
+man/                      The manual pages of the three commands
+mixengine/                The audio engine (Rust), built by
+                          make
+demos/                    The demo projects (their audio: make demos)
+tests/                    MixLab's tests (pytest)
+tools/                    See "Tools"
+docs/                     User guides beyond USAGE.md
+docs/technical/           The technical documents below
+```
+
+## Technical documents
+
+These are in `docs/technical`, apart from the user guides.
+
+- [INTERFACE_DETAILS.md](INTERFACE_DETAILS.md): the exact rules of the
+  interface (cursor, steps, what is heard when), beyond USAGE.md.
+- [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the audio engine.
+- [AUTOMATION_DESIGN.md](AUTOMATION_DESIGN.md): automation, stretches,
+  scenes and linked parameters: how values are combined, and what the
+  engine receives.
+- [ROUTING_DESIGN.md](ROUTING_DESIGN.md): buses, outputs and sends,
+  and keeping every path on the same frame.
+- [RECORDING_DESIGN.md](RECORDING_DESIGN.md): recording overdubs, takes,
+  monitoring without delay, the cue mix.  Punch in and out and comping
+  are not built yet.
+- [DEVICES_DESIGN.md](DEVICES_DESIGN.md): the devices view, where
+  what MixLab plays to and records from is gathered.
+- [PROJECT_FORMAT.md](PROJECT_FORMAT.md): the project file format.
+  `tests/test_project_format.py` checks that MixLab saves its example
+  back unchanged, so a change to what the file holds must update it.
+- `mixlab/mode_manager.py` (module docstring): how the interface works
+  (screens, key dispatch).
+- `mixlab/history.py` (module docstring): undo, redo and the history:
+  what a step holds, how a restore keeps the engine and the screens.
+
+The user guides in `docs` are
+[REMOTE_CONTROL.md](../REMOTE_CONTROL.md), on what a remote script can
+do, and [RECOMMENDED_PLUGINS.md](../RECOMMENDED_PLUGINS.md), on plugins
+worth using on voices.  `tests/test_docs_links.py` checks that the links
+between all these documents lead somewhere.
+
+## Ideas
+
+Not built yet:
+
+- effect presets, track templates (a track with its effects);
+- groups beyond linked parameters (one change for several tracks);
+- key macros, custom keys for chosen parameters.

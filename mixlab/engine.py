@@ -1,0 +1,2132 @@
+"""Controller for MixLab's audio engine (mixengine, in Rust)
+
+* The project model stays here; the engine gets each track's file and
+  effect chain (effect ids are the engine's: see mixlab/effects.py),
+  envelopes as (time, value) points, mute states, the buses and where
+  each track and bus goes, the track or bus soloed.  The engine's nodes
+  are the tracks playing a file, then the buses (`_order`; bus b is node
+  number of tracks + b), and effect j of a track is the track's
+  effects[j]: an effect the engine cannot load (plugin not installed)
+  keeps its place and passes the audio through.
+
+* The transport state comes from the engine (`Engine.state()`), which
+  reports what was asked until its audio thread has caught up, then what
+  it does, including by itself (stopping at the end of the project or
+  when playing backward runs out, going forward when the mix changes).
+  While playing, a ticker thread calls `on_tick` regularly (positions,
+  meters) and `on_event` when the engine stopped or turned by itself.
+
+* Seeks and loops are immediate and gapless, export runs alongside
+  playback, the mix goes through a master limiter, and what was played
+  can be played backward.  Exports are FLAC files.  See
+  docs/technical/ENGINE_DESIGN.md.
+
+* Output: a PipeWire stream.  `output` names the device to play to: a
+  PipeWire sink, by description ("ALSA Default Sink (dmix)") or node name
+  ("alsa-sink"), "auto" or "none" (silent, but running at the same pace;
+  for tests).  "auto" picks the sink ALSA's default goes to when there is
+  one, else PipeWire's default sink.  output_devices() lists the sinks
+  (mixlab.py --list-outputs).
+"""
+
+import json
+import subprocess
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .effects import align_parameters
+from .logger import get_logger
+from .project import SYSTEM_DEFAULT, Effect, EffectParameter, Project, Track
+
+
+# The engine's interface this code expects: mixengine's INTERFACE (see
+# mixengine/src/python.rs), raised with it
+ENGINE_INTERFACE = 19
+
+
+def import_mixengine():
+    try:
+        from . import mixengine
+    except ImportError as e:
+        raise RuntimeError("The mixengine module is not built: run make") from e
+    built = getattr(mixengine, "INTERFACE", 0)
+    if built != ENGINE_INTERFACE:
+        raise RuntimeError(f"The mixengine module built is not this MixLab's (interface "
+                           f"{built}, {ENGINE_INTERFACE} expected): run make")
+    return mixengine
+
+
+MP3_MODES = {"320": "320 kbit/s", "256": "256 kbit/s", "192": "192 kbit/s",
+             "128": "128 kbit/s", "V0": "variable, about 245 kbit/s (V0)",
+             "V2": "variable, about 190 kbit/s (V2)", "V4": "variable, about 165 kbit/s (V4)"}
+
+# Opus: variable around these kbit/s (stereo: transparent from about 128)
+OPUS_RATES = {256: "256 kbit/s", 192: "192 kbit/s", 160: "160 kbit/s",
+              128: "128 kbit/s", 96: "96 kbit/s", 64: "64 kbit/s"}
+
+
+# The rates MP3 holds (MPEG-1, 2 and 2.5): none above 48 kHz
+MP3_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+
+
+def export_rate(settings, project_rate: int) -> int:
+    """The rate an export is written at: the one chosen (None: the master
+    mix's); Opus always at 48 kHz (its own rate: rendered at it, rather
+    than libopusenc resampling); MP3 at most 48 kHz (a higher rate: 44.1
+    kHz for the multiples of 11025, 48 kHz for the others)"""
+    if settings is None:
+        return project_rate
+    if settings.format == "opus":
+        return 48000
+    rate = settings.rate or project_rate
+    if settings.format == "mp3" and rate > 48000:
+        return 44100 if rate % 11025 == 0 else 48000
+    return rate
+
+
+def export_options(settings, project_rate: Optional[int] = None) -> dict:
+    """The engine's export arguments for an ExportSettings (None: the
+    defaults, the whole mix); its rate if it is not the project's"""
+    if settings is None:
+        return {}
+    options = {'format': settings.format, 'bits': settings.bits,
+               'dither': settings.format in ("flac", "wav") and settings.bits == 16
+               and settings.dither,
+               'level': settings.flac_level, 'mp3': settings.mp3, 'opus': settings.opus}
+    if project_rate is not None:
+        rate = export_rate(settings, project_rate)
+        if rate != project_rate:
+            options['rate'] = rate
+    if settings.start is not None:
+        options['start'] = settings.start.time
+    if settings.end is not None:
+        options['end'] = settings.end.time
+    return options
+
+
+def describe_format(settings, project_rate: Optional[int] = None) -> str:
+    """An export's format in words: "FLAC, 24 bits, level 5"... (its rate
+    too when it is not the project's)"""
+    if settings is None:
+        return "FLAC, 24 bits"
+    if project_rate is not None and export_rate(settings, project_rate) != project_rate:
+        return f"{describe_format(settings)}, {export_rate(settings, project_rate)} Hz"
+    if settings.format == "mp3":
+        return f"MP3, {MP3_MODES.get(settings.mp3, settings.mp3)}"
+    if settings.format == "opus":
+        return f"Opus, {settings.opus} kbit/s"
+    if settings.bits == 32:
+        return "WAV, 32-bit float"
+    text = f"{settings.format.upper()}, {settings.bits} bits"
+    if settings.bits == 16:
+        text += ", dithered" if settings.dither else ", not dithered"
+    if settings.format == "flac":
+        text += f", level {settings.flac_level}"
+    return text
+
+
+def describe_export(result: dict) -> str:
+    """What an export wrote, in a line: -14.8 LUFS, true peak -1.0 dBTP,
+    241 frames clipped (or no frames clipped: said either way)"""
+    if result["true_peak"] is None:
+        text = "silent"
+    else:
+        # (loudness: None for a sound too quiet to count, below -70 LUFS)
+        lufs = result["loudness"]
+        text = (f"{lufs:.1f} LUFS" if lufs is not None else "below -70 LUFS")
+        text += f", true peak {result['true_peak']:.1f} dBTP"
+    clipped = result["clipped"]
+    text += (", no frames clipped" if not clipped
+             else f", {clipped} frame{'s' if clipped != 1 else ''} clipped")
+    stems = result.get("stems") or []
+    if stems:
+        names = ", ".join(Path(s["path"]).name for s in stems)
+        clips = sum(s["clipped"] for s in stems)
+        text += (f"; {len(stems)} stem{'s' if len(stems) != 1 else ''}: {names}"
+                 + (f" ({clips} frame{'s' if clips != 1 else ''} clipped)" if clips else ""))
+    return text
+
+
+def output_devices() -> List[Dict[str, str]]:
+    """PipeWire's playback devices (sinks), in its order: dicts with
+    "name" (node name), "description", "label" (the description, or the
+    device's short name and profile when the description lacks that
+    name: PipeWire's device database may describe a card as another, as
+    "Audioengine 2+" speakers as a TaoTronics headset) and "alsa_path"
+    (the ALSA device it plays to, if any).  Empty if PipeWire cannot be
+    asked (pw-dump)."""
+    try:
+        out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=10).stdout
+        objects = json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    devices = []
+    for o in objects:
+        props = (o.get("info") or {}).get("props") or {}
+        if o.get("type") == "PipeWire:Interface:Node" and props.get("media.class") == "Audio/Sink":
+            name = props.get("node.name", "")
+            description = props.get("node.description", name)
+            nick = props.get("node.nick", "")
+            label = description
+            if nick and nick.lower() not in description.lower():
+                label = " ".join(x for x in (nick, props.get("device.profile.description", "")) if x)
+            devices.append({"name": name, "description": description, "label": label,
+                            "alsa_path": props.get("api.alsa.path", "")})
+    return devices
+
+
+# The master mix heard nowhere, the devices of their own still playing
+# (see choose_device: a PipeWire stream linked to nothing)
+SILENT = "\0silent"
+
+
+def choose_device(output: str) -> Optional[str]:
+    """The PipeWire node to play to for an output setting ("": PipeWire's
+    default; None: the silent output, no PipeWire at all, for "none";
+    SILENT for "silent")"""
+    output = (output or "auto").strip()
+    if output == "none":
+        return None
+    if output == "silent":
+        return SILENT
+    devices = output_devices()
+    if output == "auto":
+        for d in devices:
+            if d["alsa_path"] == "default":
+                return d["name"]
+        return ""
+    for d in devices:
+        if output in (d["name"], d["description"], d.get("label")):
+            return d["name"]
+    raise RuntimeError(f"no output device {output!r}; devices: "
+                       + ", ".join(d["description"] for d in devices))
+
+
+# Events the engine causes by itself (on_event)
+ENDED = "ended"            # stopped at the end of the project
+EXHAUSTED = "exhausted"    # playing backward stopped: nothing cached before
+FORWARD = "forward"        # playing backward went forward: the mix changed
+TAKE_ENDED = "take"        # a take that ended by itself (stopped, a seek, a write failed): see take_ended
+
+
+def input_devices(all_monitors: bool = False) -> List[Dict[str, str]]:
+    """PipeWire's capture devices (sources), then what the outputs made
+    inputs play (monitored_outputs; all of them if all_monitors): their
+    monitors, "<sink>.monitor", to record what plays there.  Dicts with
+    "name" (the node to take) and "label".  Empty if PipeWire cannot be
+    asked."""
+    monitored = None if all_monitors else monitored_outputs()
+    try:
+        out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=10).stdout
+        objects = json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    sources, monitors = [], []
+    for o in objects:
+        props = (o.get("info") or {}).get("props") or {}
+        if o.get("type") != "PipeWire:Interface:Node":
+            continue
+        name = props.get("node.name", "")
+        description = props.get("node.description", name)
+        if props.get("media.class") == "Audio/Source":
+            sources.append({"name": name, "label": description})
+        elif props.get("media.class") == "Audio/Sink" and (monitored is None
+                                                           or name in monitored):
+            monitors.append({"name": f"{name}.monitor", "label": f"What {description} plays"})
+    return sources + monitors
+
+
+# A match's peak: this many frames either side of it are its own; the next
+# best elsewhere must be this many times lower (find_offset: unrelated
+# sound gives about 1.2, a loop 10 to 40; a room's echo half as strong as
+# the direct sound still passes)
+PEAK_WIDTH = 48
+PEAK_OVER_NEXT = 2.0
+
+
+# How far from where it should be the noise is looked for, either way
+REACH = 24000
+
+
+def find_offset(got, mix, lead: int, reach: int = REACH):
+    """Where a recording of the mix lies in it: `got` should be mix[lead
+    + j], it is mix[lead + j + shift]; the shift (frames, within `reach`
+    either way), None if nothing matches"""
+    import numpy as np
+    got = np.asarray(got, dtype=np.float64)
+    if got.ndim > 1:
+        got = got[:, 0]
+    if not len(got) or np.abs(got).max() == 0:
+        return None
+    mix = np.asarray(mix, dtype=np.float64)
+    n = len(got)
+    size = 1 << int(np.ceil(np.log2(n + len(mix))))
+    corr = np.fft.irfft(np.fft.rfft(mix, size) * np.conj(np.fft.rfft(got, size)), size)
+    first, last = max(lead - reach, 0), min(lead + reach, len(mix) - 1)
+    if first > last:
+        return None
+    c = corr[first:last + 1]
+    # (either polarity: a path may invert it, a microphone often does)
+    k = int(np.argmax(np.abs(c)))
+    at = first + k
+    # A match: the peak standing well above every other shift (an acoustic
+    # loop, an earbud by its microphone, comes back colored and noisy:
+    # correlated 0.1 to 0.4 where a cable gives near 1, but its peak is
+    # still tens of times the next; unrelated sound gives about 1.2), and
+    # somewhat correlated, whatever the level it came back at
+    window = mix[at:at + n]
+    energy = float(np.dot(got, got)) * float(np.dot(window, window))
+    if energy <= 0 or abs(corr[at]) < 0.05 * np.sqrt(energy):
+        return None
+    others = np.abs(c)
+    others[max(k - PEAK_WIDTH, 0):k + PEAK_WIDTH] = 0.0
+    if others.max() > 0 and abs(c[k]) < PEAK_OVER_NEXT * others.max():
+        return None
+    return at - lead
+
+
+def measure_input_offset(output: Optional[str], input: str, rate: int = 48000,
+                         level_db: float = -20.0,
+                         progress: Optional[Callable[[int, Optional[int]], None]] = None
+                         ) -> Optional[int]:
+    """With `output` looped back into `input` (a cable, an earbud by its
+    microphone; or a sink's monitor): play noise there from an engine of
+    its own while recording it, and find it in the take, until it comes
+    back steadily (settled); never found, once more 10 dB louder (an
+    acoustic loop may need it).  The frames to move takes by (see
+    Engine.set_input_offset), None if it did not come back, or never
+    steadily (last_drifting).  Blocks for MAX_SECONDS at most, and
+    NOT_THERE_PIECES more if the noise was never found; plays sound.
+    progress(seconds, shift found or None) after each piece recorded."""
+    offset, found = _measure_once(output, input, rate, level_db, progress)
+    if offset is None and not found:
+        offset, _ = _measure_once(output, input, rate, level_db + 10, progress)
+    return offset
+
+
+# The loudest the microphone heard in the last measurement, in dB below
+# full scale (None: nothing recorded): what to say when the noise was
+# not found (silence: not next to it, muted; loud: not the noise)
+last_heard_db: Optional[float] = None
+# The last measurement found the noise, but never at the same place
+# for long enough (see settled)
+last_drifting = False
+
+
+# Below this, what the input heard is taken for silence
+QUIET_DB = -50.0
+
+
+def not_found_text(heard: Optional[float], where: str, drifting: bool = False) -> str:
+    """Why the noise was not found (heard: last_heard_db; drifting:
+    last_drifting), the input `where` the output should be ("next to
+    it", "looped back into it")"""
+    if drifting:
+        return ("it came back, but later or sooner each second (the devices' clocks "
+                "not settled): measure again")
+    if heard is None:
+        return "nothing recorded from the input"
+    if heard < QUIET_DB:
+        return (f"the input heard almost nothing ({max(heard, -99):.0f} dB): "
+                f"is it {where}, the output's volume up?")
+    return f"the input heard sound ({heard:.0f} dB) but not the noise: is it {where}?"
+
+
+# The input running this long before the output joins it
+INPUT_FIRST_SECONDS = 1.5
+
+# Before recording, the output is given this long to wake (a USB device
+# suspended takes a moment to play: recorded at once, nothing came back)
+WAKE_SECONDS = 1.5
+# Recorded a piece of this long at a time, the noise found in each.  Two
+# devices of their own clocks (a USB microphone, USB speakers), just
+# opened: PipeWire brings the one following the other's clock to its
+# buffer's target by bending its rate, the noise coming back later or
+# sooner meanwhile, unseen in the latencies reported.  Measured: for
+# about 10 s, up to 40 frames a second (not found: smeared); then where
+# it lands, 4 ms apart from one opening to the next; then it wanders by
+# a ms or so, over minutes.  A take moves as much: the measurement waits
+# for the fast part to end, and takes where it lands.
+PIECE_SECONDS = 1.0
+# Settled: found in this many pieces in a row, within SETTLED_FRAMES
+# (0.5 ms at 48 kHz)
+SETTLED_PIECES = 5
+SETTLED_FRAMES = 24
+# Recording given up after this long (not counting WAKE_SECONDS); never
+# found in the first NOT_THERE_PIECES pieces, given up at once
+MAX_SECONDS = 40.0
+NOT_THERE_PIECES = 15
+
+
+def progress_text(seconds: int, shift: Optional[int], rate: int) -> str:
+    """A measurement under way: how long, what the last second found"""
+    found = (f"{-shift * 1000 / rate:.1f} ms" if shift is not None else "not heard yet")
+    return f"{seconds} s: {found}, until it holds steady..."
+
+
+def settled(shifts: List[Optional[int]]) -> Optional[int]:
+    """The shift found in each piece so far: the one it settled at (the
+    median of the last SETTLED_PIECES, all found, within SETTLED_FRAMES
+    of each other), None if not yet"""
+    last = shifts[-SETTLED_PIECES:]
+    if len(last) < SETTLED_PIECES or any(x is None for x in last):
+        return None
+    if max(last) - min(last) > SETTLED_FRAMES:
+        return None
+    return int(sorted(last)[len(last) // 2])
+
+
+def failed_dir() -> Path:
+    """Where a measurement that found nothing leaves what it recorded, to
+    be looked at (the noise is made again from its seed)"""
+    import os
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "mixlab" / "failed-measurement"
+
+
+def _keep_failed(take: Path, level_db: float, info: dict):
+    import shutil
+    import yaml
+    try:
+        folder = failed_dir()
+        if level_db <= -20:
+            # (the first attempt: the last measurement's only)
+            shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copy(take, folder / f"take{level_db:+.0f}dB.wav")
+        (folder / f"take{level_db:+.0f}dB.yaml").write_text(yaml.safe_dump(info))
+    except (OSError, TypeError, ValueError, yaml.YAMLError):
+        pass
+
+
+def _measure_once(output, input, rate, level_db, progress=None):
+    """(the shift it settled at or None, whether the noise was found at
+    all): see measure_input_offset"""
+    global last_heard_db, last_drifting
+    import tempfile
+    import time as _time
+    import numpy as np
+    import soundfile as sf
+    from . import mixengine
+    work = Path(tempfile.mkdtemp(prefix="mixlab-latency-"))
+    last_heard_db, last_drifting = None, False
+    shifts: List[Optional[int]] = []
+    peak = 0.0
+    take = None
+    try:
+        noise = (np.random.default_rng(7).standard_normal(
+            int(rate * (WAKE_SECONDS + MAX_SECONDS + PIECE_SECONDS + 3)))
+            * 10 ** (level_db / 20) / 3).clip(-0.99, 0.99).astype(np.float32)
+        sf.write(str(work / "noise.wav"), noise, rate, subtype="FLOAT")
+        e = mixengine.Engine(rate, 64, 2.0, 2, 64)
+        try:
+            e.set_tracks([str(work / "noise.wav")])
+            # The input first, running before the output joins it, as a
+            # take has them (see MixEngineController._take_input): an
+            # output opened first and joined by the input plays later,
+            # by 28 ms on USB speakers, unseen in what PipeWire reports
+            e.start_input(None if input == "none" else input)
+            _time.sleep(INPUT_FIRST_SECONDS)
+            e.start_output("mixlab-latency", output or "")
+            e.play()
+            _time.sleep(WAKE_SECONDS)
+            began = _time.monotonic()
+            while _time.monotonic() - began < MAX_SECONDS:
+                e.record(str(work / "take.wav"), True)
+                _time.sleep(PIECE_SECONDS)
+                take = e.stop_recording()
+                if not take:
+                    break
+                got, _ = sf.read(str(take["path"]), dtype="float32")
+                if len(got):
+                    peak = max(peak, float(np.abs(got).max()))
+                    last_heard_db = 20 * np.log10(peak) if peak > 0 else -float("inf")
+                # (the noise around where it should be: the whole of it
+                # would take seconds a piece)
+                lead = round(take["start"] * rate)
+                first = max(lead - REACH, 0)
+                shifts.append(find_offset(got, noise[first:lead + len(got) + REACH],
+                                          lead - first))
+                if progress is not None:
+                    progress(len(shifts), shifts[-1])
+                offset = settled(shifts)
+                if offset is not None:
+                    return offset, True
+                if len(shifts) >= NOT_THERE_PIECES and all(x is None for x in shifts):
+                    break
+            e.stop()
+        finally:
+            e.stop_input()
+            e.stop_output()
+        found = any(x is not None for x in shifts)
+        last_drifting = found
+        if take:
+            _keep_failed(work / "take.wav", level_db, dict(
+                output=output, input=input, rate=rate, level_db=level_db,
+                shifts=shifts, take={k: v for k, v in take.items() if k != "path"}))
+        return None, found
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def config_dir() -> Path:
+    """Where MixLab keeps the settings of this machine (not a project's)"""
+    import os
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "mixlab"
+
+
+def _config(name: str) -> dict:
+    """A settings file of this machine's (inputs.yaml, devices.yaml)"""
+    import yaml
+    try:
+        data = yaml.safe_load((config_dir() / name).read_text()) or {}
+    except (OSError, ValueError, yaml.YAMLError):
+        # (damaged, edited by hand wrongly: as if empty, MixLab starting)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _save_config(name: str, data: dict):
+    """Written whole then renamed: a crash midway loses nothing"""
+    import os
+    import yaml
+    config_dir().mkdir(parents=True, exist_ok=True)
+    path = config_dir() / name
+    temp = path.with_name(f".{name}.{os.getpid()}.tmp")
+    temp.write_text(yaml.safe_dump(data))
+    os.replace(temp, path)
+
+
+def input_offsets() -> Dict[str, int]:
+    """Per input: the frames its takes are moved by (what its latency as
+    PipeWire reports it leaves out: see measure_input_offset)"""
+    offsets = _mapping(_config("inputs.yaml").get("offsets"))
+    return {str(k): int(v) for k, v in offsets.items()
+            if isinstance(v, int) and not isinstance(v, bool)}
+
+
+def save_input_offset(name: str, frames: int, output: Optional[str] = None):
+    """An input's offset, measured with the noise played by `output` (its
+    node: see take_offset)"""
+    data = _config("inputs.yaml")
+    data["offsets"] = {**input_offsets(), name: int(frames)}
+    measured_with = {str(k): str(v) for k, v in _mapping(data.get("measured_with")).items()}
+    if output:
+        measured_with[name] = output
+    else:
+        measured_with.pop(name, None)
+    data["measured_with"] = measured_with
+    _save_config("inputs.yaml", data)
+
+
+def default_node(kind: str) -> str:
+    """PipeWire's default sink ("output") or source ("input") now ("" if
+    none)"""
+    from .devices import scan
+    outputs, inputs = scan()
+    return next((d.name for d in (outputs if kind == "output" else inputs) if d.default), "")
+
+
+def input_offset(name: str) -> Optional[int]:
+    """An input's offset as measured ("": the default input, the device
+    that is now; one measured as "default" before, if not)"""
+    offsets = input_offsets()
+    node = default_node("input") if name in ("", "default") else name
+    if node in offsets:
+        return offsets[node]
+    if "default" in offsets and (name in ("", "default") or node == default_node("input")):
+        return offsets["default"]
+    return None
+
+
+def take_offset(name: str, heard: Optional[str], rate: int) -> int:
+    """The frames a take from input `name` moves by: its offset as
+    measured, which holds the lag of the output the noise was played by
+    (see device_lags), made the lag of `heard` instead, the output the
+    performer hears (the master mix's device; None: none).  (An output's
+    monitor, what it plays: no device's lag in it, and no performer
+    hearing: its offset as measured.)"""
+    offset = input_offset(name) or 0
+    lags = device_lags()
+    node = default_node("input") if name in ("", "default") else name
+    measured_with = _mapping(_config("inputs.yaml").get("measured_with"))
+    output = measured_with.get(node) or measured_with.get(name)
+    if node.endswith(".monitor"):
+        return offset
+
+    def frames(device):
+        return round(lags.get(device, 0.0) * rate / 1000) if device else 0
+    return offset + frames(output) - frames(heard)
+
+
+def chosen_input() -> Optional[str]:
+    """The input last chosen on this machine (None: none)"""
+    chosen = _config("inputs.yaml").get("chosen")
+    return chosen if isinstance(chosen, str) else None
+
+
+def save_chosen_input(name: str):
+    data = _config("inputs.yaml")
+    data["chosen"] = name
+    _save_config("inputs.yaml", data)
+
+
+def calibration(input: str) -> Dict[str, int]:
+    """An input's measurements through each output (calibrate): the
+    frames its takes would move by through that output (negative: later
+    than the reported latencies say), by output node"""
+    data = _mapping(_mapping(_config("inputs.yaml").get("calibration")).get(input))
+    return {str(k): int(v) for k, v in data.items()
+            if isinstance(v, int) and not isinstance(v, bool)}
+
+
+def calibrate(input: str, output: str, frames: int, rate: int) -> Dict[str, float]:
+    """An input measured through an output (`frames`: as
+    measure_input_offset gives it), kept with its others; then every
+    output so measured gets its lag, how much later it plays than the
+    quickest of them (the input's own latency, the same in each, drops
+    out; only differences matter: the engine lines outputs up on them),
+    and the input its offset through that quickest one (lag 0).  The
+    lags set (ms), by output."""
+    data = _config("inputs.yaml")
+    every = _mapping(data.get("calibration"))
+    measured = {**calibration(input), output: int(frames)}
+    data["calibration"] = {**{str(k): v for k, v in every.items()}, input: measured}
+    _save_config("inputs.yaml", data)
+    # (frames later than reported, through each: the opposite of the
+    # offset, which moves takes earlier)
+    late = {o: -f for o, f in measured.items()}
+    quickest = min(late, key=late.get)
+    lags = {o: (t - late[quickest]) * 1000 / rate for o, t in late.items()}
+    for o, ms in lags.items():
+        save_device_lag(o, ms, against=(quickest, input))
+    save_input_offset(input, measured[quickest], quickest)
+    return lags
+
+
+def monitored_outputs() -> List[str]:
+    """The outputs made inputs on this machine (by node): what they play
+    is listed among the inputs, to record (docs/technical/DEVICES_DESIGN.md)"""
+    monitors = _config("devices.yaml").get("monitors")
+    return [str(m) for m in monitors] if isinstance(monitors, list) else []
+
+
+def set_monitored(name: str, on: bool):
+    data = _config("devices.yaml")
+    monitors = [m for m in monitored_outputs() if m != name]
+    data["monitors"] = monitors + [name] if on else monitors
+    _save_config("devices.yaml", data)
+
+
+def device_lags() -> Dict[str, float]:
+    """Per output device (its node): how late it plays beyond what the
+    audio server says, in ms (docs/technical/DEVICES_DESIGN.md)"""
+    lags = _mapping(_config("devices.yaml").get("lags"))
+    return {str(k): float(v) for k, v in lags.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
+
+
+def lag_measured_against(name: str) -> Optional[Tuple[str, str]]:
+    """What a device's lag was measured against: (the output, the quickest
+    of those calibrated then, itself if it was; the input, the microphone
+    that measured them), None if set by hand or not set (devices.yaml:
+    measured_against)"""
+    return _measured_against(_config("devices.yaml")).get(name)
+
+
+def _measured_against(data: dict) -> Dict[str, Tuple[str, str]]:
+    if "measured_against" not in data:
+        # (settings from before it was kept: a lag as a calibration gives
+        # it, measured against that calibration's quickest)
+        return _against_by_calibration()
+    every = {}
+    for name, value in _mapping(data.get("measured_against")).items():
+        value = _mapping(value)
+        if value.get("output") and value.get("input"):
+            every[str(name)] = (str(value["output"]), str(value["input"]))
+    return every
+
+
+def _against_by_calibration() -> Dict[str, Tuple[str, str]]:
+    every = {}
+    lags = device_lags()
+    for microphone, measured in _mapping(_config("inputs.yaml").get("calibration")).items():
+        late = {str(o): -f for o, f in _mapping(measured).items()
+                if isinstance(f, int) and not isinstance(f, bool)}
+        if not late:
+            continue
+        quickest = min(late, key=late.get)
+        for name, t in late.items():
+            # (at whichever rate the project was)
+            if name not in every and any(
+                    abs((t - late[quickest]) * 1000 / rate - lags.get(name, 0.0)) < 0.01
+                    for rate in (44100, 48000, 88200, 96000)):
+                every[name] = (quickest, str(microphone))
+    return every
+
+
+def save_device_lag(name: str, ms: float, against: Optional[Tuple[str, str]] = None):
+    """A device's lag (0: none, forgotten); against: what it was measured
+    against (calibrate: the quickest output, the microphone), None: set by
+    hand"""
+    data = _config("devices.yaml")
+    lags = device_lags()
+    # (worked out first, while the lags are as they were)
+    measured = _measured_against(data)
+    if ms > 0:
+        lags[name] = float(ms)
+    else:
+        lags.pop(name, None)
+    data["lags"] = lags
+    if against:
+        measured[name] = against
+    else:
+        measured.pop(name, None)
+    data["measured_against"] = {k: {"output": o, "input": i} for k, (o, i) in measured.items()}
+    _save_config("devices.yaml", data)
+
+
+def _times(n: int) -> str:
+    return f"{n} time{'s' if n != 1 else ''}"
+
+
+# What the controller logs of problems that can repeat (see
+# logger.Repeated): the first time, then a summary while they go on
+def _nonfinite_first(n: int, where: Optional[str]) -> str:
+    from .effects import check_command
+    return (f"Plugins produced {n} non-finite samples (NaN), replaced with silence: "
+            + (f"{where} misbehaves" if where else "a plugin misbehaves")
+            + f" ({check_command()} finds the broken ones)")
+
+
+def _nonfinite_more(n: int, seconds: float, where: Optional[str]) -> str:
+    return (f"Plugins: {n} more non-finite samples in the last {seconds:.0f} s"
+            + (f" (last from {where})" if where else ""))
+
+
+def _pauses_first(n: int, _why: Optional[str]) -> str:
+    return (f"Playback paused {_times(n)}: the tracks' audio could not be read in time "
+            "(a slow disk, or a busy machine)")
+
+
+def _pauses_more(n: int, seconds: float, _why: Optional[str]) -> str:
+    return f"Playback paused {_times(n)} more in the last {seconds:.0f} s"
+
+
+def _xruns_first(n: int, why: Optional[str]) -> str:
+    return (f"Sound interrupted {_times(n)}" + (f": {why}" if why else "")
+            + " (a busy machine, or too many effects for it)")
+
+
+def _xruns_more(n: int, seconds: float, why: Optional[str]) -> str:
+    return f"Sound interrupted {_times(n)} more in the last {seconds:.0f} s"
+
+
+class MixEngineController:
+    """Plays and exports a project with the mixengine module.
+
+    on_tick(): called about 10 times a second while playing (from the
+    ticker thread).  on_event(kind): when the engine stopped or turned by
+    itself (ENDED, EXHAUSTED, FORWARD; from the ticker thread)."""
+
+    TICK = 0.1
+
+    def __init__(self, output: Optional[str] = None,
+                 on_tick: Optional[Callable[[], None]] = None,
+                 on_event: Optional[Callable[[str], None]] = None, input: Optional[str] = None):
+        import os
+        # The master mix's device for this session (an --output setting:
+        # a node name, a description, "auto" or "none"), None: the
+        # project's (see master_target); the PipeWire node played to
+        self.output = output
+        self._target: Optional[str] = None
+        # The input recorded from (a PipeWire source, "<sink>.monitor", ""
+        # the default one, "none" a silent synthetic one), the one the
+        # engine takes now, and the take being recorded: {"path",
+        # "track" (None: a new track)}; a take the playback ended
+        self.input = (os.environ.get("MIXLAB_INPUT") or chosen_input() or ""
+                      if input is None else input)
+        if self.input == "default":
+            self.input = ""
+        self._input_taken: Optional[str] = None
+        # The cycle the streams ask for (frames; see monitor_frames)
+        self._frames = self.NORMAL_FRAMES
+        self.recording: Optional[dict] = None
+        self.take_ended = None
+        # (the ticker and stop_recording both take the engine's ended
+        # take: one at a time, so neither loses it)
+        self._take_lock = threading.Lock()
+        self.on_tick = on_tick
+        self.on_event = on_event
+        self.project: Optional[Project] = None
+        self.engine = None
+        self.exporting = False
+        self._seen = None             # the state as last seen (see _tick)
+        # Rendering loops (see _prime_loop): the thread doing it, and
+        # whether it is asked again
+        self._priming = threading.Lock()
+        self._prime_thread: Optional[threading.Thread] = None
+        self._prime_wanted = False
+        self._ticker: Optional[threading.Thread] = None
+        self._nonfinite = 0           # non-finite plugin samples already reported
+        # Where to seek once the seek under way lands (see seek); the lock
+        # between the keys' thread and the ticker, which sends it
+        self._next_seek: Optional[float] = None
+        self._seek_lock = threading.Lock()
+        self._pauses = 0              # starvation pauses already reported
+        self._xruns = (0, 0)          # the output's underruns already counted
+        self._rt_refused_said = False  # the mixing threads' refusal reported
+        # Problems that can repeat, logged without flooding the log
+        from .logger import Repeated
+        self._nonfinite_log = Repeated(_nonfinite_first, _nonfinite_more)
+        self._pauses_log = Repeated(_pauses_first, _pauses_more)
+        self._xruns_log = Repeated(_xruns_first, _xruns_more)
+        self._missing: set = set()    # (track, effect index) the engine could not load
+        # The tracks in the engine's order (their shadow index), then the
+        # buses: the project's list may be reordered without the engine
+        # knowing
+        self._order: List[Track] = []
+        self._ntracks = 0
+        # Where each one goes, as the engine was given it (see _outputs)
+        self._given: list = []
+        # The devices of their own: their nodes, those said to be waiting
+        # to be plugged in, and PipeWire followed for them (see
+        # _watch_outputs)
+        self._output_nodes: set = set()
+        self._waiting: set = set()
+        self._outputs_followed = None
+        self._outputs_lock = threading.Lock()
+        # The buses being given to the engine (see _bus_index)
+        self._giving: Optional[List[Track]] = None
+        self._warned: set = set()
+        self.speed = 1.0              # playback speed (pitch kept)
+        # The point probed: (a track, a bus or the mix track; just before
+        # its effect k, its effect count: its output), None (see set_probe)
+        self.probe: Optional[tuple] = None
+        # The passage repeated (r): (start, end), see repeat_play
+        self._repeat: Optional[tuple] = None
+        # The limiter's gain reductions over the last second ((time, dB)),
+        # and the engine's clip count when playback last started
+        self._reductions: List = []
+        self._clips_base = 0
+
+    # ------------------------------------------------------------------
+    # Transport state (from the engine)
+    # ------------------------------------------------------------------
+
+    def _state(self):
+        if self.engine is None or not self._has_tracks():
+            return None
+        return self.engine.state()
+
+    def _has_tracks(self) -> bool:
+        """Something to play: file tracks, a monitor track on, or a take
+        being recorded (in a project with none yet, playing goes on past
+        the end: see start_recording)"""
+        return bool(self.project and (self.project.engine_tracks or self.recording is not None))
+
+    def monitoring(self) -> Optional[Track]:
+        """The monitor track on, if any"""
+        if self.project is None:
+            return None
+        return next((t for t in self.project.monitor_tracks if t.monitor), None)
+
+    # The cycle the streams ask PipeWire for (frames): small while a
+    # monitor track is on (the input heard sooner), else as usual
+    NORMAL_FRAMES = 1024
+    MONITOR_FRAMES = 128
+
+    def _set_frames(self, frames: int):
+        """Streams asking for cycles of `frames`: started anew with it,
+        the input first (if taken), the outputs joining it (see
+        _take_input); a gap if playing"""
+        if frames == self._frames or self.engine is None:
+            return
+        self._frames = frames
+        self.engine.set_stream_frames(frames)
+        if not self.engine.output_running():
+            return
+        taken = self._input_taken
+        self.engine.stop_input()
+        self._input_taken = None
+        self._stop_output()
+        if taken is not None:
+            self.engine.start_input(None if taken == "none" else taken)
+            self._input_taken = taken
+        self._start_main(self._target)
+
+    def monitor_latency(self) -> Optional[float]:
+        """How late the input is heard through a monitor track on
+        (seconds): what PipeWire reports of the input and of the master
+        mix's device, the live tracks' delay, and what the input's
+        latency as measured adds (None: not known yet)"""
+        if self.engine is None or self.monitoring() is None:
+            return None
+        heard_in, out = self.engine.input_latency(), self.engine.output_latency()
+        delay = self.engine.live_delay()
+        if heard_in is None or out is None or not delay:
+            return None
+        offset = input_offset(self.input or "")
+        hidden = -offset / self.engine.sample_rate if offset is not None else 0.0
+        return heard_in + delay + out + max(0.0, hidden)
+
+    def set_monitor(self, track: Track, on: bool):
+        """Turn a monitor track on (the input it names taken, heard
+        through it; one at a time: the others turned off) or off (no
+        monitor track on and no take: the input let go).  RuntimeError if
+        its input cannot be taken (left off)."""
+        if on:
+            for other in self.project.monitor_tracks:
+                other.monitor = other is track
+            self.set_input(track.input or None)
+        else:
+            track.monitor = False
+        self._load_tracks()
+        if on:
+            try:
+                self._take_input()
+            except RuntimeError:
+                track.monitor = False
+                self._load_tracks()
+                raise
+            self._set_frames(self.MONITOR_FRAMES)
+            self._start_ticker()
+        else:
+            self.let_input_go()
+
+    def let_input_go(self):
+        """No monitor track on and no take: the input closed"""
+        if self.monitoring() is None and self.recording is None and self.engine is not None:
+            self.engine.stop_input()
+            self._input_taken = None
+            self._set_frames(self.NORMAL_FRAMES)
+
+    @property
+    def is_playing(self) -> bool:
+        s = self._state()
+        return bool(s and s.playing)
+
+    @property
+    def is_reversing(self) -> bool:
+        s = self._state()
+        return bool(s and s.playing and s.reverse)
+
+    @property
+    def is_looping(self) -> bool:
+        s = self._state()
+        return bool(s and s.playing and s.looping)
+
+    @property
+    def current_position(self) -> float:
+        """The position: the one heard, or the target of a seek under way,
+        or of one waiting for it to land (see seek)"""
+        if self._next_seek is not None:
+            return self._next_seek
+        s = self._state()
+        return s.position if s else 0.0
+
+    def get_length(self) -> float:
+        """Length of the project in seconds (0 if unknown)"""
+        return self.engine.length() if self.engine is not None else 0.0
+
+    # ------------------------------------------------------------------
+    # Project and tracks
+    # ------------------------------------------------------------------
+
+    def _resolve_file(self, track: Track) -> str:
+        if track.is_monitor:
+            return ""
+        path = Path(track.file)
+        if not path.is_absolute():
+            base = self.project.filepath.parent if self.project and self.project.filepath else Path.cwd()
+            path = base / path
+        return str(path)
+
+    def _effect_specs(self, track: Track) -> list:
+        """The engine's effect list for a track"""
+        from .services import envelope_points
+
+        def specs(effect):
+            params = [float(p._base_value) for p in effect.parameters]
+            extra_keys = {}
+            if effect.is_send:
+                extra_keys["bus"] = self._bus_index(self.project.send_target(effect))
+            envelopes = [envelope_points(p) for p in effect.parameters]
+            return {"kind": effect.effect_id, "params": params, "enabled": bool(effect.enabled),
+                    "envelopes": envelopes, **extra_keys}
+        return [specs(effect) for effect in track.effects]
+
+    def _bus_index(self, bus: Optional[Track]) -> Optional[int]:
+        """A bus's index among the engine's buses (the project's while
+        they are given to it: see _load_tracks), None for none"""
+        buses = self._giving if self._giving is not None else self._order[self._ntracks:]
+        return next((i for i, b in enumerate(buses) if b is bus), None)
+
+    def engine_index(self, track: Track) -> Optional[int]:
+        """The track's index in the engine (None if the engine lacks it);
+        the mix track's is the engine's MASTER"""
+        if self.project is not None and track is self.project.mix_track:
+            return import_mixengine().MASTER
+        try:
+            return self._order.index(track)
+        except ValueError:
+            return None
+
+    def _note_missing(self, track: Track, missing):
+        """Record (and log once) the effects the engine could not load"""
+        i = self.engine_index(track)
+        self._missing = {m for m in self._missing if m[0] != i}
+        for fx, why in missing:
+            self._missing.add((i, fx))
+            effect = track.effects[fx]
+            if effect.effect_id not in self._warned:
+                self._warned.add(effect.effect_id)
+                get_logger().warning(f"Effect {effect.effect_id} ({effect.name}) is not available, "
+                                     f"passed through: {why}")
+
+    def _mutes(self, order: Optional[List[Track]] = None) -> list:
+        """Per engine track and bus: muted?  (A soloed one is heard even
+        when muted: the engine's solo, see _update_muting)"""
+        order = self._order if order is None else order
+        return [bool(t.mute) for t in order]
+
+    def _soloed(self) -> Optional[int]:
+        """The engine node soloed, if any: SOLO_NOTHING for a track the
+        engine does not have (a monitor track that is off), which is
+        heard alone as any other, giving nothing (silence)"""
+        soloed = next((t for t in self.project.tracks if t.solo), None) if self.project else None
+        if soloed is None:
+            return None
+        node = self.engine_index(soloed)
+        return import_mixengine().SOLO_NOTHING if node is None else node
+
+    def _outputs(self, order: List[Track], buses: List[Track]) -> list:
+        """Per track or bus, where it goes as the engine takes it: the
+        index among `buses` of the bus it goes to, None the mix track,
+        ("device", node), ("stem", name) or "nowhere".
+        """
+        index = {id(b): i for i, b in enumerate(buses)}
+        out = []
+        # (one stream per device: a device two settings name, as the
+        # system default and that device by its name, goes to the first;
+        # the master mix's first of all)
+        used = {self._target} if self._target is not None else set()
+        default = None
+        for t in order:
+            if t.output_nowhere:
+                out.append("nowhere")
+            elif t.output_device is not None:
+                node = t.output_device
+                if node == SYSTEM_DEFAULT:
+                    default = choose_device("auto") if default is None else default
+                    node = default
+                if node in used:
+                    # (a bus the mix track feeds cannot go back to it: nowhere)
+                    fed = self.project.mix_fed(t)
+                    key = ("shared", t.track_id, node)
+                    if key not in self._warned:
+                        self._warned.add(key)
+                        get_logger().warning(
+                            f"{t.name}: its device ({t.output_device_label or node or 'the system default'}) "
+                            "already plays something else (the system default is that device "
+                            "now): it goes " + ("nowhere" if fed else "to the master mix"))
+                    out.append("nowhere" if fed else None)
+                else:
+                    used.add(node)
+                    out.append(("device", node))
+            elif t.output_stem:
+                out.append(("stem", t.output_stem))
+            else:
+                dest = self.project.output_of(t)
+                out.append(index.get(id(dest)) if dest is not None else None)
+        return out
+
+    def load_project(self, project: Project):
+        """Give the project's tracks to the engine and start the output"""
+        mixengine = import_mixengine()
+        self.project = project
+        self._repeat = None
+        self._next_seek = None          # (the project before's)
+        for track in project.all_tracks():
+            for effect in track.effects:
+                warning = align_parameters(effect)
+                if warning:
+                    get_logger().warning(warning)
+        if self.engine is None or self.engine.sample_rate != project.sample_rate:
+            if self.engine is not None:
+                self._stop_output()
+            self.engine = mixengine.Engine(sample_rate=project.sample_rate, cache_mb=1024,
+                                           readahead=2.0)
+            self._input_taken = None          # (taken by the engine gone)
+            self.engine.set_stream_frames(self._frames)
+            if self.speed != 1.0:
+                self.engine.set_speed(self.speed)
+        if self.engine.state().playing:
+            self.engine.stop()
+        # (a loop of the project before: a passage repeated, a marker
+        # tuned; _repeat is forgotten above, so seeks would not end it)
+        if self.engine.state().looping:
+            self.engine.clear_loop()
+        target = self.master_target()
+        if self.engine.output_running() and target != self._target:
+            self._stop_output()
+        self._target = target
+        self._load_tracks()
+        # (a monitor track of the project before: its input let go)
+        self.let_input_go()
+        if not self.engine.output_running():
+            try:
+                self._start_main(target)
+            except RuntimeError as e:
+                raise RuntimeError(f"Audio output: {e}") from e
+        # (a monitor track on, and a new engine: its input taken by that
+        # engine, else the monitor track is on but silent)
+        if self.monitoring() is not None and self._input_taken is None:
+            self._take_input()
+            self._set_frames(self.MONITOR_FRAMES)
+
+    def _start_main(self, target: Optional[str]):
+        """Start the master mix's output (see choose_device), said in the
+        log"""
+        if target == SILENT:
+            self.engine.start_output("mixlab", None, linked=False)
+            get_logger().info("The master mix is silent (the devices of their own play)")
+        else:
+            self.engine.start_output("mixlab", target)
+            if target is not None:
+                get_logger().info(f"Playing to {target or 'the default output'}")
+        self._watch_outputs()
+
+    def master_target(self) -> Optional[str]:
+        """The PipeWire node the master mix plays to ("" PipeWire's
+        default, None the silent output): the --output of this session,
+        else the project's device (not there: the system default, said
+        once), else the system default.  RuntimeError: --output names no
+        device."""
+        if self.output is not None:
+            return choose_device(self.output)
+        mix = self.project.mix_track if self.project is not None else None
+        if mix is not None and mix.output_device:
+            try:
+                return choose_device(mix.output_device)
+            except RuntimeError:
+                key = ("device", mix.output_device)
+                if key not in self._warned:
+                    self._warned.add(key)
+                    get_logger().warning(
+                        f"The master mix's device {mix.output_device_label or mix.output_device} "
+                        "is not there: playing to the system default")
+        return choose_device("auto")
+    def _load_tracks(self):
+        # The mix track's effects (the engine keeps them across set_tracks),
+        # its sends to nowhere until the buses they name are given (the
+        # engine checks them against the buses it has)
+        mix = self.project.mix_track
+        master = import_mixengine().MASTER
+        bare = [dict(spec, bus=None) if spec.get("bus") is not None else spec
+                for spec in self._effect_specs(mix)]
+        missing = self.engine.set_effects(master, bare)
+        order = self.project.engine_tracks
+        buses = self.project.buses
+        outputs = self._outputs(order + buses, buses)
+        mutes = self._mutes(order + buses)
+        # The engine's order changes only once it has the tracks (a file
+        # that cannot be opened leaves it as it was)
+        self._giving = buses
+        try:
+            tracks = self.engine.set_tracks(
+                [self._resolve_file(t) for t in order], [self._effect_specs(t) for t in order],
+                mutes[:len(order)], self._offsets(order), outputs[:len(order)],
+                [{"effects": self._effect_specs(b), "mute": mutes[len(order) + i],
+                  "output": outputs[len(order) + i]}
+                 for i, b in enumerate(buses)],
+                [t.is_monitor for t in order])
+        finally:
+            self._giving = None
+        self._order = order + buses
+        self._ntracks = len(order)
+        self._given = outputs
+        self._watch_outputs()
+        specs = self._effect_specs(mix)
+        if specs != bare:
+            missing = self.engine.set_effects(master, specs)
+        self._missing.clear()
+        self._note_missing(mix, missing)
+        for track, info in zip(order, tracks):
+            self._note_missing(track, info["missing"])
+        for bus, missing in zip(buses, self.engine.bus_missing()):
+            self._note_missing(bus, missing)
+        # (the engine keeps its solo's index, which may now name another;
+        # its probe, none)
+        self.engine.set_solo(self._soloed())
+        self._apply_probe()
+        self._apply_lags()
+
+    def _apply_lags(self):
+        """Give the engine the devices' own lags (see lag_frames)"""
+        if self.engine is None or not self._has_tracks():
+            return
+        self.engine.set_lags(*self.lag_frames())
+
+    def lag_frames(self) -> tuple:
+        """The devices' own lags (device_lags) in frames, as the engine
+        takes them: the master mix's device's, then each output of its
+        own's, in their order (as _given has them)"""
+        lags = device_lags()
+        if not lags or self.engine is None:
+            return 0, []
+        rate = self.engine.sample_rate
+
+        def frames(node):
+            return max(0, round(lags.get(node, 0.0) * rate / 1000))
+        # ("": PipeWire's default, whichever device that is now)
+        outs = [out[1] for out in self._given if isinstance(out, tuple) and out[0] == "device"]
+        main = self._target
+        default = ""
+        if "" in outs or main == "":
+            from .devices import scan
+            default = next((d.name for d in scan()[0] if d.default), "")
+        if main == "":
+            main = default
+        outs = [frames(name or default) for name in outs]
+        return (0 if main in (None, SILENT) else frames(main)), outs
+
+    def set_probe(self, track: Optional[Track], fx: int = 0):
+        """Probe a track's, a bus's or the mix track's chain just before its
+        effect fx (its effect count: its output), None to stop: that is
+        heard instead of the mix (docs/technical/ROUTING_DESIGN.md, Probe).  A
+        listening state: the project is left as it is."""
+        self.probe = (track, fx) if track is not None else None
+        self._apply_probe()
+
+    def _apply_probe(self):
+        """Give the engine the probe as it is now (indexes change with the
+        tracks and effects)"""
+        if self.engine is None or not self._has_tracks():
+            return
+        point = None
+        if self.probe is not None:
+            track, fx = self.probe
+            i = self.engine_index(track)
+            if i is not None:
+                point = (i, min(fx, len(track.effects)))
+        try:
+            self.engine.set_probe(*point) if point else self.engine.set_probe(None)
+        except RuntimeError as e:
+            get_logger().warning(f"The probe: {e}")
+
+    def disconnect(self):
+        """Stop the output (the engine and its tracks remain)"""
+        if self.engine is not None:
+            if self._has_tracks():
+                self.engine.stop()
+            self._stop_output()
+        self._stop_ticker()
+
+    def set_output(self, output: str) -> Optional[str]:
+        """Play the master mix to another output for this session (an
+        --output setting: a node name, a description, "auto", "silent" or
+        "none"),
+        at once, playback going on; the project keeps its device.
+        Returns the PipeWire node now played to ("" the default, None the
+        silent output).  On failure the previous output is restarted and
+        RuntimeError raised."""
+        target = choose_device(output)
+        previous = self.output
+        self.output = output
+        try:
+            self._switch_master(target)
+        except RuntimeError as e:
+            self.output = previous
+            raise RuntimeError(f"Audio output {output}: {e}") from e
+        return target
+
+    def _switch_master(self, target: Optional[str]):
+        """Play the master mix to `target` (a PipeWire node, "" the
+        default, None silent) at once, and the tracks and buses to their
+        devices again (one may have waited for it, or now share it).  On
+        failure the previous one is restarted and RuntimeError raised."""
+        if self.engine is None:
+            self._target = target
+            return
+        previous = self._target
+        if target != previous or not self.engine.output_running():
+            self._stop_output()
+            try:
+                self._start_main(target)
+            except RuntimeError:
+                try:
+                    self._start_main(previous)
+                except RuntimeError:
+                    pass
+                raise
+            self._target = target
+        self.apply_routing()
+
+    def _stop_output(self):
+        try:
+            self.engine.stop_output()
+        except RuntimeError as e:
+            get_logger().error(f"Stopping the audio output: {e}")
+        self._watch_outputs()
+
+    # -- the devices of their own: waited for while not there -----------
+
+    def _watch_outputs(self):
+        """Follow PipeWire (the shared monitor: devices.subscribe) while
+        some track or bus plays to a device of its own: the master mix
+        playing to PipeWire (else those devices have no streams), and a
+        device named (the system default is always there).  A device not
+        there waits, its stream linked to nothing (never to the default
+        instead), said once; the moment PipeWire announces it, its stream
+        is started again (PipeWire links a stream only as it starts),
+        said too.  Nothing polls; with no device of their own, PipeWire is
+        not followed for them."""
+        from .devices import monitored_objects, subscribe
+        nodes = {out[1] for out in self._given
+                 if isinstance(out, tuple) and out[0] == "device" and out[1]}
+        playing = (self.engine is not None and self._target is not None
+                   and self.engine.output_running())
+        with self._outputs_lock:
+            self._output_nodes = nodes if playing else set()
+            if not self._output_nodes:
+                self._waiting = set()
+            followed = self._outputs_followed
+        if not self._output_nodes:
+            if followed is not None:
+                self._outputs_followed = None
+                followed.close()
+            return
+        if followed is not None:
+            # (the streams just started again: looked at now)
+            self._outputs_seen(monitored_objects(), fresh=True)
+            return
+        self._outputs_followed = subscribe(self._outputs_seen)
+
+    def _outputs_seen(self, objects: list, fresh: bool = False):
+        """PipeWire's objects now: the devices of their own not there
+        said to wait, those back started again (fresh: the streams were
+        just started, before PipeWire was looked at: started again if
+        they did not run, should a device have come meanwhile)"""
+        from .devices import scan
+        if not objects:
+            return
+        present = {d.name for d in scan(objects)[0]}
+        with self._outputs_lock:
+            nodes = self._output_nodes
+            waiting = nodes - present
+            back = (self._waiting - waiting) & nodes
+            new = waiting - self._waiting
+            self._waiting = waiting
+        for name in sorted(new):
+            get_logger().warning(f"Device {name} is not there: what goes to it waits for it "
+                                 "(not played elsewhere)")
+        try:
+            if back:
+                self.engine.restart_outputs(sorted(back))
+            if fresh and nodes - waiting:
+                self.engine.revive_outputs()
+        except (RuntimeError, AttributeError):
+            return
+        for name in sorted(back):
+            get_logger().info(f"Device {name}: playing")
+
+    def set_sample_rate(self, rate: int):
+        """The project's rate changed, or an undo brought another back: the
+        engine made anew at it (its plugins, its cache, its streams), the
+        position kept, and playback going on if it was playing (after a
+        gap, the new engine starting).  The track files at other rates are
+        resampled (see mixengine's resample.rs)."""
+        if self.recording is not None:
+            # (a take under way would be cut: an undo, redo or remote
+            # change of the rate refused as :sample-rate is)
+            raise RuntimeError("a take is being recorded: stop it first, then change the "
+                               "sample rate")
+        position, playing = self.current_position, self.is_playing
+        old = self.project.sample_rate
+        self.project.sample_rate = rate
+        try:
+            self.load_project(self.project)
+        except Exception:
+            # (the new engine or its output could not start: back to the
+            # rate before, as it was)
+            self.project.sample_rate = old
+            self.load_project(self.project)
+            self.seek(position)
+            raise
+        self.seek(position)
+        if playing:
+            self.play()
+
+    def add_track(self, track: Track):
+        """A track was added to the project.  The engine's cache holds
+        rows across all tracks, so the tracks are given anew (the
+        transport is kept).  The first file track may have set the
+        project's rate: an engine made for buses alone is made anew."""
+        if self.engine is None or self.engine.sample_rate != self.project.sample_rate:
+            self.load_project(self.project)
+        else:
+            self._load_tracks()
+
+    def remove_track(self, track: Track):
+        if self.engine is not None:
+            if not self.project.engine_tracks:
+                # Nothing left to play (pause() needs tracks)
+                self.engine.stop()
+            self._load_tracks()
+            # (a monitor track on deleted: its input let go)
+            if track.is_monitor:
+                self.let_input_go()
+
+    def _offsets(self, tracks) -> list:
+        """The tracks' offsets in frames, at the engine's rate"""
+        rate = self.engine.sample_rate
+        return [round(getattr(t, 'offset', 0.0) * rate) for t in tracks]
+
+    def reload_tracks(self):
+        """Give the engine the tracks' files and offsets (Track.file,
+        Track.offset) as they are now: the tracks are given again (as
+        when one is added; the position, the loop and playing are kept),
+        a loop playing is rendered again.  RuntimeError if a file cannot
+        be opened (the engine keeps the tracks it had)."""
+        if self.engine is None or not self._has_tracks():
+            return
+        self._load_tracks()
+        self._prime_loop()
+
+    def rebuild_track(self, track: Track):
+        """A track's effect list changed"""
+        i = self.engine_index(track)
+        if self.engine is None or i is None:
+            return
+        try:
+            missing = self.engine.set_effects(i, self._effect_specs(track))
+        except RuntimeError:
+            if not track.is_mix:
+                raise
+            # (the mix track's sends refused against the buses the engine
+            # has: where the buses go changed too, all given at once)
+            self._load_tracks()
+            return
+        self._note_missing(track, missing)
+        # (the probe's point may now be another effect, or past the end)
+        self._apply_probe()
+
+    # ------------------------------------------------------------------
+    # Mix changes
+    # ------------------------------------------------------------------
+
+    def _where(self, track: Track, effect: Effect):
+        """(engine track, engine effect) of an effect, or None"""
+        i = self.engine_index(track)
+        if self.engine is None or i is None or effect not in track.effects:
+            return None
+        return i, track.effects.index(effect)
+
+    def apply_param(self, track: Track, effect: Effect, param: EffectParameter):
+        """Push a parameter's current state (value and envelope)"""
+        from .services import envelope_points
+        where = self._where(track, effect)
+        if where is None or param not in effect.parameters:
+            return
+        value, points = float(param._base_value), envelope_points(param)
+        self.engine.set_param(*where, effect.parameters.index(param), value, points)
+
+    def param_value(self, track: Track, effect: Effect, param: EffectParameter,
+                    seconds: float) -> Optional[float]:
+        """What the engine plays for a parameter at a time (None if the
+        engine does not have it)"""
+        where = self._where(track, effect)
+        if where is None or param not in effect.parameters:
+            return None
+        return self.engine.param_value(*where, effect.parameters.index(param), seconds)
+
+    def toggle_effect(self, track: Track, effect: Effect):
+        effect.enabled = not effect.enabled
+        if self.project:
+            self.project.dirty = True
+        where = self._where(track, effect)
+        if where is not None:
+            self.engine.set_enabled(*where, bool(effect.enabled))
+
+    def toggle_mute(self, track: Track):
+        """Toggle mute on a track.  A soloed track loses its solo and is
+        muted: muting it means silencing it, which its solo would prevent
+        (and toggling a mute it had would make it heard)."""
+        if track.solo:
+            track.solo = False
+            track.mute = True
+        else:
+            track.mute = not track.mute
+        self._update_muting()
+
+    def solo_track(self, track: Track, solo: Optional[bool] = None):
+        """Solo a track, or remove its solo (toggles by default).  Only
+        one track is soloed at a time.  Mute flags are left alone: a muted
+        track is heard while soloed, and muted again afterwards."""
+        if solo is None:
+            solo = not track.solo
+        for t in self.project.tracks:
+            t.solo = False
+        track.solo = solo
+        self._update_muting()
+
+    def _update_muting(self):
+        if self.project:
+            self.project.dirty = True
+        if self.engine is None or not self._has_tracks():
+            return
+        for i, muted in enumerate(self._mutes()):
+            self.engine.set_mute(i, muted)
+        self.engine.set_solo(self._soloed())
+
+    def route(self, track: Track, bus: Optional[Track]):
+        """Send a track or bus to a bus (None: the mix track), the engine
+        following at once.  ValueError if a bus would feed itself."""
+        self.project.set_output(track, bus)
+        self.apply_routing()
+
+    def route_device(self, track: Track, name: Optional[str], label: Optional[str] = None):
+        """Send a track, a bus or the master mix to a device (see
+        Project.set_output_device), the engine following at once.  For
+        the master mix, the project's device then counts, not --output.
+        ValueError if something else plays to that device; RuntimeError
+        if the master mix cannot play to it (the device as it was)."""
+        if not track.is_mix:
+            self.project.set_output_device(track, name, label)
+            self.apply_routing()
+            return
+        before = (track.output_device, track.output_device_label, self.output)
+        dirty = self.project.dirty
+        self.project.set_output_device(track, name, label)
+        self.output = None
+        try:
+            self._switch_master(self.master_target())
+        except RuntimeError:
+            track.output_device, track.output_device_label, self.output = before
+            self.project.dirty = dirty
+            raise
+
+    def route_nowhere(self, track: Track):
+        """Send a track or bus nowhere (see Project.set_output_nowhere),
+        the engine following"""
+        self.project.set_output_nowhere(track)
+        self.apply_routing()
+
+    def route_stem(self, track: Track, name: str):
+        """Make a track or bus a stem (see Project.set_output_stem), the
+        engine following"""
+        self.project.set_output_stem(track, name)
+        self.apply_routing()
+
+    def apply_routing(self):
+        """Give the engine where each track and bus goes, as the project
+        has it (a bus added or removed: the tracks are given anew)"""
+        if self.engine is None or not self._has_tracks():
+            return
+        if [t for t in self._order] != self.project.engine_tracks + self.project.buses:
+            self._load_tracks()
+            return
+        outputs = self._outputs(self._order, self._order[self._ntracks:])
+        # (another device, or one fewer: the streams change, the tracks
+        # given anew; else only what changed)
+        def devices(outs):
+            return [o for o in outs if isinstance(o, tuple) and o[0] == "device"]
+        if devices(outputs) != devices(self._given):
+            self._load_tracks()
+            return
+        try:
+            for i, out in enumerate(outputs):
+                if out != self._given[i]:
+                    self.engine.set_output(i, out)
+                    self._given[i] = out
+        except RuntimeError:
+            # (one at a time, a step can make a loop the whole does not:
+            # two buses swapped; all given at once, checked once)
+            self._load_tracks()
+            return
+        self._apply_lags()
+
+    # ------------------------------------------------------------------
+    # Transport
+    # ------------------------------------------------------------------
+
+    AT_END = 0.05     # seconds: playing from closer to the end starts over
+
+    def _ready(self) -> bool:
+        return self.engine is not None and self.engine.output_running() and self._has_tracks()
+
+    def _started(self):
+        """After a transport command: what the ticker compares with"""
+        self._seen = self.engine.state()
+        self._start_ticker()
+
+    def play(self) -> bool:
+        if not self._ready():
+            return False
+        # At the end (reached, or sought to): from the start.  Not after
+        # seeking back from the end, which leaves the engine's "ended" set,
+        # nor in a passage repeated (paused: it goes on repeating).
+        if not self.repeating and self.engine.state().position >= self.get_length() - self.AT_END:
+            self._next_seek = None
+            self.engine.seek(0.0)
+        self._clips_base = self.engine.clips()
+        self.engine.play()
+        self._started()
+        return True
+
+    def pause(self, keep_repeat: bool = False):
+        """Stop where it is (keep_repeat: a passage repeated stays so, and
+        play goes on repeating it; else it is left)"""
+        if self.engine is None or not self._has_tracks():
+            return
+        self.engine.stop()
+        # (a seek waiting for the one under way: made now, where the keys
+        # asked to go; stopped, it lands at once)
+        with self._seek_lock:
+            target, self._next_seek = self._next_seek, None
+            if target is not None:
+                self.engine.seek(target)
+        if not (keep_repeat and self.repeating):
+            self.engine.clear_loop()
+            self._repeat = None
+        self._seen = self.engine.state()
+
+    def stop(self):
+        """Stop playback and rewind"""
+        self.pause()
+        self.seek(0.0)
+
+    def seek(self, seconds: float):
+        """Go there (a passage repeated is left: playback goes on from
+        there).  While playing with a seek under way (storage slow to
+        answer, a network file system), the new one waits for it to land,
+        and only the last one waiting is made then: a key held down
+        (End, +8 s) goes on giving a moment of sound at each landing,
+        rather than seeks replacing one another before any lands, until
+        the old position runs dry (silence until the key is let go).
+        From a local disk a seek lands between two key repeats: nothing
+        waits."""
+        if self.engine is None or not self._has_tracks():
+            return
+        if self._repeat:
+            self.repeat_stop()
+        target = max(0.0, seconds)
+        with self._seek_lock:
+            if self.engine.seek_pending() and self.is_playing:
+                self._next_seek = target
+                self._start_ticker()
+                return
+            self._next_seek = None
+            self.engine.seek(target)
+
+    def _send_next_seek(self):
+        """The seek waiting for the one under way, made once it landed"""
+        with self._seek_lock:
+            if self._next_seek is not None and not self.engine.seek_pending():
+                target, self._next_seek = self._next_seek, None
+                self.engine.seek(target)
+
+    def set_forward(self):
+        """Stopped: play forward at the next play (a stop leaves the
+        direction as it was)"""
+        if self.engine is not None and self._has_tracks():
+            self.engine.set_reverse(False)
+            self._seen = self.engine.state()
+
+    def toggle_reverse(self) -> Optional[bool]:
+        """Play backward (from playing forward or from a stop), or forward
+        again when playing backward.  Returns True when now playing
+        backward, False when forward, None if impossible.  Playing
+        backward goes through the output the engine cached while playing
+        forward (docs/technical/ENGINE_DESIGN.md, "Playing backward"); a loop
+        (loop_play) plays its rendering, in both directions."""
+        if not self._ready():
+            return None
+        reverse = not self.is_reversing
+        if self.repeating:
+            # (backward: rendered, to stay so when the mix changes)
+            self.engine.set_loop(*self._repeat, rendered=reverse, faded=not reverse)
+            self._prime_loop()
+        self.engine.set_reverse(reverse)
+        self._started()
+        return reverse
+
+    def _prime_loop(self):
+        """Render the loop if the engine needs it (just set, or the mix
+        changed): a rendered loop is silent until then.  In the
+        background: the keys go on meanwhile (over a network, a rendering
+        takes a second or two).  One rendering at a time; asked again
+        meanwhile (a marker moved again), the latest loop only is rendered
+        next, those in between skipped."""
+        engine = self.engine
+        if engine is None or not engine.loop_needs_prime():
+            return
+        with self._priming:
+            self._prime_wanted = True
+            if self._prime_thread is not None:
+                return
+            self._prime_thread = threading.Thread(target=self._rendering, daemon=True,
+                                                  name="mixlab-loop-render")
+            self._prime_thread.start()
+
+    def _rendering(self):
+        """The rendering thread: until no rendering is asked for.  Whatever
+        a rendering raises (a panic in the engine too: not an Exception),
+        the thread goes on, and says it is done when it ends: else it
+        would seem busy, and no loop be rendered again."""
+        try:
+            while True:
+                with self._priming:
+                    if not self._prime_wanted:
+                        return
+                    self._prime_wanted = False
+                engine = self.engine
+                try:
+                    if engine is not None and engine.loop_needs_prime():
+                        engine.prime_loop()
+                except RuntimeError as e:
+                    get_logger().error(f"Rendering the loop: {e}")
+                except BaseException as e:     # (a bug: logged with where)
+                    where = traceback.extract_tb(e.__traceback__)[-1]
+                    get_logger().error(f"Rendering the loop: {e!r} "
+                                       f"({where.filename}:{where.lineno})")
+        finally:
+            with self._priming:
+                self._prime_thread = None
+
+    def wait_loop_rendered(self, timeout: float = 10.0) -> bool:
+        """Wait for the loop's rendering, if any (tests, scripts)"""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            with self._priming:
+                idle = self._prime_thread is None
+            if idle and (self.engine is None or not self.engine.loop_needs_prime()):
+                return True
+            time.sleep(0.01)
+        return False
+
+    def set_speed(self, speed: float) -> bool:
+        """Play at this speed, the pitch kept (what plays only: the mix
+        and the export are not affected); False if not possible"""
+        self.speed = speed
+        if self.engine is None:
+            return True
+        try:
+            self.engine.set_speed(speed)
+        except RuntimeError as e:
+            get_logger().error(f"Speed {speed:g}: {e}")
+            return False
+        return True
+
+    def loop_play(self, start: float, end: float, backward: bool = False) -> bool:
+        """Play [start, end) over and over, from its start, or backward
+        from its end; calling it again while looping changes the region
+        and restarts it at once.  The loop is rendered first (in silence:
+        a fraction of a second), from a few seconds before its start, so
+        that every pass sounds as when playing through, in either
+        direction (its end fades into what precedes its start in 5 ms);
+        a change to the mix renders it again.  The rendering goes on in
+        the background (see _prime_loop)."""
+        if not self._ready():
+            return False
+        start = max(0.0, start)
+        end = max(end, start + 0.05)
+        self._repeat = None
+        self.engine.set_loop(start, end, rendered=True)
+        self._next_seek = None
+        self.engine.seek(end if backward else start)
+        self.engine.set_reverse(backward)
+        self.engine.play()
+        self._prime_loop()
+        self._started()
+        return True
+
+    @property
+    def repeating(self) -> Optional[tuple]:
+        """The passage repeated, (start, end), or None (paused too: it
+        stays repeated)"""
+        if not self._repeat:
+            return None
+        s = self._state()
+        return self._repeat if s and s.looping else None
+
+    def repeat_play(self, start: float, end: float, backward: bool = False,
+                    play: bool = True) -> Optional[tuple]:
+        """Play [start, end) over and over, from its start (backward: from
+        its end), until r, ESC or a seek (play False: paused there, Space
+        plays it; a pause leaves it repeated: pause(keep_repeat=True)).  Forward, the mixer plays it
+        (not a rendering): a change to the mix is heard at once, and its
+        wrap fades out and in as a seek.  Backward, it plays rendered (as
+        the marker fine-tune's loop): a change to the mix renders it
+        again, in silence meanwhile, and it goes on backward.  Returns the
+        passage as played (kept inside the project), or None."""
+        if not self._ready():
+            return None
+        length = self.get_length()
+        span = end - start
+        if length:
+            span = min(span, length)
+            start = min(start, length - span)
+        start = max(0.0, start)
+        end = start + span
+        self.engine.set_loop(start, end, rendered=backward, faded=not backward)
+        self._next_seek = None
+        self.engine.seek(end if backward else start)
+        self.engine.set_reverse(backward)
+        if play:
+            self.engine.play()
+        self._repeat = (start, end)
+        self._prime_loop()
+        self._started()
+        return self._repeat
+
+    def repeat_stop(self):
+        """Stop repeating: playback goes on from where it is"""
+        self._repeat = None
+        if self.engine is not None:
+            self.engine.clear_loop()
+
+    def loop_stop(self):
+        """Stop the loop, and forget it (even when it stopped by itself:
+        playing backward until the cached output ran out)"""
+        s = self._state()
+        if s and s.looping:
+            self.pause()
+
+    # ------------------------------------------------------------------
+    # Ticker: positions, meters, what the engine does by itself
+    # ------------------------------------------------------------------
+
+    def mix_meter(self) -> tuple:
+        """(the limiter's largest gain reduction over the last second, in
+        dB (<= 0), frames clipped since playback last started)"""
+        if self.engine is None:
+            return 0.0, 0
+        now = time.monotonic()
+        self._reductions = [(t, r) for t, r in self._reductions if now - t < 1.0]
+        self._reductions.append((now, self.engine.limiter_reduction_db()))
+        clips = self.engine.clips()
+        if clips < self._clips_base:
+            self._clips_base = 0          # new tracks: the engine counts afresh
+        return min(r for _, r in self._reductions), clips - self._clips_base
+
+    def peaks(self) -> Dict[Track, float]:
+        """Every track's peak since the last call (linear), the mix
+        track's included (before the limiter: see track_peak)"""
+        if self.engine is None or self.project is None:
+            return {}
+        values = self.engine.track_peaks()
+        peaks = {t: values[i] for i, t in enumerate(self._order) if i < len(values)}
+        peaks[self.project.mix_track] = max(self.engine.mix_peaks())
+        return peaks
+
+    def track_peak(self, track: Track) -> Optional[float]:
+        """Peak of a track since the last call (linear), or None; the mix
+        track's: before the limiter, as its volume sets it (beyond full
+        scale, the limiter's work)"""
+        i = self.engine_index(track)
+        if self.engine is None or i is None:
+            return None
+        if track is self.project.mix_track:
+            return max(self.engine.mix_peaks(), default=None)
+        peaks = self.engine.track_peaks()
+        return peaks[i] if i < len(peaks) else None
+
+    def _start_ticker(self):
+        if self._ticker and self._ticker.is_alive():
+            return
+        self._ticker = threading.Thread(target=self._tick_loop, daemon=True)
+        self._ticker.start()
+
+    def _stop_ticker(self):
+        thread, self._ticker = self._ticker, None
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+    def _tick_loop(self):
+        # (the output's underruns while nothing was watched: not reported)
+        if self.engine is not None:
+            self._xruns = self.engine.xruns()
+        while self._ticker is threading.current_thread():
+            playing = self._tick()
+            if self.on_tick:
+                self.on_tick()
+            # (a take the stop ends comes from the writer a moment after:
+            # watched for until it has; a monitor track on: its meter)
+            if not playing and not self._take_pending() and self.monitoring() is None:
+                break
+            time.sleep(self.TICK)
+        if self._ticker is threading.current_thread():
+            self._ticker = None
+
+    def _take_pending(self) -> bool:
+        """A take under way whose end was not seen yet"""
+        return self.recording is not None and self.take_ended is None
+
+    def _tick(self) -> bool:
+        """Report what the engine did by itself since last seen; returns
+        whether it plays"""
+        if self.engine is None or not self._has_tracks():
+            return False
+        ended = None
+        with self._take_lock:
+            if self.recording is not None and self.take_ended is None:
+                try:
+                    ended = self.engine.recording_ended()
+                    if ended is None and not self.engine.state().playing:
+                        # (stopped: the take ends there, begun or not; a
+                        # take never begun is not reported by itself)
+                        ended = self.engine.stop_recording() or {}
+                except RuntimeError as e:
+                    get_logger().error(f"Recording: {e}")
+                    ended = {}
+                if ended is not None:
+                    self.take_ended = ended
+        if ended is not None and self.on_event:
+            self.on_event(TAKE_ENDED)
+        self._send_next_seek()
+        self._check_plugin_output()
+        self._check_starving()
+        self._check_xruns()
+        self._check_mixing_threads()
+        # A loop the mix changed under: rendered again (silent meanwhile)
+        self._prime_loop()
+        now, seen = self.engine.state(), self._seen
+        self._seen = now
+        if seen is not None and self.on_event:
+            if seen.playing and not now.playing and now.ended:
+                self.on_event(ENDED)
+            elif seen.playing and seen.reverse and not now.reverse:
+                self.on_event(EXHAUSTED if now.exhausted else FORWARD)
+        return now.playing
+
+    def _check_plugin_output(self):
+        """Log when plugins produced NaN or infinities (replaced with
+        silence): at once, then summed (see logger.Repeated)"""
+        count = self.engine.nonfinite()
+        if count < self._nonfinite:
+            self._nonfinite = 0       # new tracks: the engine counts afresh
+        new, self._nonfinite = count - self._nonfinite, count
+        self._nonfinite_log.note(new, self._nonfinite_source() if new else None)
+
+    def _check_starving(self):
+        """Log when playback paused, the tracks' audio not decoded in
+        time (summed as above)"""
+        count = self.engine.pauses()
+        if count < self._pauses:
+            self._pauses = 0          # new tracks: the engine counts afresh
+        new, self._pauses = count - self._pauses, count
+        self._pauses_log.note(new)
+
+    def _check_xruns(self):
+        """Log when the sound was interrupted: the output's cycles done
+        too late, or skipped (see output::Xruns; summed as above)"""
+        late, gaps = self.engine.xruns()
+        seen_late, seen_gaps = self._xruns
+        if late < seen_late or gaps < seen_gaps:
+            seen_late = seen_gaps = 0     # a new output: it counts afresh
+        self._xruns = (late, gaps)
+        new_late, new_gaps = late - seen_late, gaps - seen_gaps
+        # (a cycle done late often makes the next one late to start too:
+        # counted once)
+        new = max(new_late, new_gaps)
+        why = None
+        if new_late:
+            why = "the mix took longer than the sound it makes"
+        elif new_gaps:
+            why = "the audio system skipped cycles"
+        self._xruns_log.note(new, why)
+
+    def _nonfinite_source(self) -> Optional[str]:
+        """The plugin whose output had the last non-finite samples, and
+        its track: "Calf Compressor (lv2:...) on Vocals"; None if not
+        known (an older engine, or the tracks changed since)"""
+        try:
+            at = self.engine.nonfinite_at()
+        except AttributeError:
+            return None
+        if at is None or self.project is None:
+            return None
+        node, fx = at
+        mixengine = import_mixengine()
+        if node == mixengine.MASTER:
+            track = self.project.mix_track
+        elif node < len(self._order):
+            track = self._order[node]
+        else:
+            return None
+        if not 0 <= fx < len(track.effects):
+            return None
+        effect = track.effects[fx]
+        return f"{effect.name} ({effect.effect_id}) on {track.name}"
+
+    def _check_mixing_threads(self):
+        """Log (once) when the threads helping the real-time one mix were
+        refused its priority: it then mixes alone, which may not keep up
+        at high speeds on a slow machine"""
+        if not self._rt_refused_said and self.engine.rt_refused():
+            get_logger().warning("The mixing threads were refused real-time priority "
+                                 "(RealtimeKit): the audio thread mixes alone until "
+                                 "they get it (asked again later)")
+            self._rt_refused_said = True
+
+    # ------------------------------------------------------------------
+    # Export
+    # ------------------------------------------------------------------
+
+    def render_to_file(self, output_path: str, progress=None,
+                       cancel: Optional[threading.Event] = None,
+                       settings=None) -> Optional[dict]:
+        """Export the mix to a file (blocking; run it in a worker thread):
+        as settings say (an ExportSettings: its range, format...; None:
+        the whole mix, 24-bit FLAC).  The engine takes a copy of the mix when it starts:
+        playback and changes go on meanwhile.  The file is written under a
+        temporary name and only replaces output_path once complete.
+        Returns what was written if completed ({clipped, loudness,
+        true_peak, sample_peak}: see Engine.export), None if cancelled."""
+        if not self.project or self.engine is None:
+            raise RuntimeError("No project loaded")
+        logger = get_logger()
+        self.exporting = True
+        try:
+            options = export_options(settings, self.project.sample_rate)
+            start, end = options.get('start') or 0.0, options.get('end') or self.engine.length()
+            logger.info(f"Exporting {end - start:.1f}s ({start:.3f} to {end:.3f}) to "
+                        f"{output_path}: {describe_format(settings, self.project.sample_rate)}")
+            start = time.monotonic()
+
+            def report(fraction):
+                if progress:
+                    progress(fraction * 100.0)
+                return not (cancel is not None and cancel.is_set())
+            result = self.engine.export(output_path, progress=report, **options)
+            logger.info(f"Export {'completed' if result else 'stopped'} "
+                        f"after {time.monotonic() - start:.1f}s")
+            if result:
+                logger.info(f"Export: {describe_export(result)}")
+            for e in self.engine.errors():
+                logger.warning(f"Decoding: {e}")
+            return result
+        finally:
+            self.exporting = False
+
+    # ------------------------------------------------------------------
+    # Recording (docs/technical/RECORDING_DESIGN.md)
+    # ------------------------------------------------------------------
+
+    def _take_input(self):
+        """The engine takes the input chosen (its offset applied).  The
+        outputs then opened anew, joining it, stopped: an output opened
+        before the input and joined by it plays later than one joining
+        it, by as much as 28 ms (USB speakers, a USB microphone), with
+        nothing PipeWire reports telling which; the latencies are
+        measured so (measure_input_offset), and so a take must have
+        them.  (Taken while playing: left as they are, not cut.)"""
+        if self._input_taken == self.input:
+            return
+        self.engine.start_input(None if self.input == "none" else self.input)
+        self._input_taken = self.input
+        if self.input != "none" and self.engine.output_running() and not self.is_playing:
+            self._stop_output()
+            self._start_main(self._target)
+
+    def _heard_node(self) -> Optional[str]:
+        """The device the master mix plays to, by node (None: silent)"""
+        target = self._target
+        if target in (None, SILENT):
+            return None
+        return target or default_node("output")
+
+    def set_input(self, name: str):
+        """Record from another input (taken at the next take)"""
+        if self.recording is None and self._input_taken is not None and name != self.input:
+            self.engine.stop_input()
+            self._input_taken = None
+        self.input = name
+
+    def start_recording(self, path: str, track: Optional[Track], mono: bool = True):
+        """Record a take to `path`, for a track (None: a new one), playing
+        from the position if stopped.  RuntimeError if the input cannot be
+        taken."""
+        if self.project is None:
+            raise RuntimeError("no project")
+        if self.engine is None or self.engine.sample_rate != self.project.sample_rate:
+            # (a project with no tracks yet: an engine all the same, the
+            # take its first track)
+            self.load_project(self.project)
+        self._take_input()
+        # (given at every take: a device's lag may have changed since)
+        self.engine.set_input_offset(take_offset(self.input, self._heard_node(),
+                                                 self.engine.sample_rate))
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        # (under the lock: the ticker would end a take seen not playing)
+        with self._take_lock:
+            self.take_ended = None
+            self.engine.record(path, mono)
+            self.recording = {"path": path, "track": track}
+            if not self.is_playing:
+                # (from where it is, even the end: no going back to the
+                # start, as play does there)
+                self._clips_base = self.engine.clips()
+                self.engine.play()
+                self._started()
+
+    def stop_recording(self) -> Optional[dict]:
+        """End the take: {"path", "start" (seconds), "frames", "track"},
+        None if nothing was recorded (or no take under way)"""
+        with self._take_lock:
+            if self.recording is None:
+                return None
+            rec, self.recording = self.recording, None
+            if self.take_ended is not None:
+                take, self.take_ended = self.take_ended, None
+            else:
+                take = self.engine.stop_recording()
+        return dict(take, track=rec["track"]) if take else None
+
+    def input_levels(self) -> Optional[tuple]:
+        """(peak left, peak right, frames clipped, lost, recorded), None
+        without an input"""
+        return self.engine.input_levels() if self.engine is not None else None
+
+    # ------------------------------------------------------------------
+    # Debugging
+    # ------------------------------------------------------------------
+
+    def describe(self) -> str:
+        """Describe what the engine plays"""
+        if not self.project or self.engine is None:
+            return "Engine not running"
+        lines = [f"mixengine at {self.engine.sample_rate} Hz, output "
+                 f"{'running' if self.engine.output_running() else 'stopped'}, "
+                 f"{self._state() or 'no tracks'}"]
+        decoded, evicted, cache_s = self.engine.cache_stats()
+        lines.append(f"cache: {cache_s:.0f} s, {decoded} pages decoded, {evicted} rows evicted; "
+                     f"{self.engine.pauses()} starvation pauses")
+        mutes = self._mutes() if self._order else []
+        from .services import envelope_points
+        master = import_mixengine().MASTER
+        mix = self.project.mix_track
+        rows = [(master, mix, f"master mix, to {self.project.output_text(mix)}")]
+        rows += [(i, t, f"{'bus' if t.is_bus else 'track'} {i}: {t.name}"
+                         f"{' (muted)' if mutes[i] else ''}, to {self.project.output_text(t)}")
+                 for i, t in enumerate(self._order)]
+        for i, t, title in rows:
+            lines.append(title)
+            for j, e in enumerate(t.effects):
+                missing = " (not available)" if (i, j) in self._missing else ""
+                params = ", ".join(f"{p.name}={p._base_value}"
+                                   + (" (envelope)" if envelope_points(p) else "")
+                                   for p in e.parameters)
+                lines.append(f"  {e.effect_id}{missing}{'' if e.enabled else ' [bypassed]'}: {params}")
+        return "\n".join(lines)

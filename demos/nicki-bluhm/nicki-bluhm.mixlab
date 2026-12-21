@@ -1,0 +1,495 @@
+format: mixlab-project
+version: 2
+project:
+  name: Nicki Bluhm & The Gramblers - Go Go Go
+  sample_rate: 44100
+  format: s24_le
+  current_position: 0.0
+  automation_defaults:
+    ramp: 0.2
+    point_side: before
+    entry:
+      side: outer
+    exit:
+      side: inner
+tracks:
+- track_id: 0
+  description: Master
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -2.6
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: limiter
+    name: Limiter
+    enabled: true
+    parameters:
+    - ceiling-db: -1.0
+    - release-ms: 50.0
+- track_id: 1
+  description: Kick
+  file: audio/NBATG - Kick - M82.wav
+  mute: false
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -0.7
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 47.0
+- track_id: 2
+  description: Snare
+  file: audio/NBATG - Snare - M80.wav
+  mute: false
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -0.9
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 49.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 90.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -20.0
+    bus: 19
+- track_id: 3
+  description: Hi-hat
+  file: audio/NBATG - Hi Hat- ELA M 260.wav
+  mute: false
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -7.800000000000001
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 38.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 300.0
+- track_id: 4
+  description: Rack tom
+  file: audio/NBATG - Rack Tom - M81.wav
+  mute: false
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 35.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+- track_id: 5
+  description: Floor tom
+  file: audio/NBATG - Floor Tom - M81.wav
+  mute: false
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 2.1
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 74.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+- track_id: 6
+  description: Overhead hi-hat side
+  file: audio/NBATG - OH Hi-Hat - ELA M 260.wav
+  mute: false
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -3.6
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 90.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 150.0
+- track_id: 7
+  description: Overhead ride side
+  file: audio/NBATG - OH Ride - ELA M 260.wav
+  mute: false
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -1.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 18.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 150.0
+- track_id: 8
+  description: Room L
+  file: audio/NBATG - Room Mic LEFT - ELA M 60 (FET prototype).wav
+  mute: true
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -11.5
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 2.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 80.0
+- track_id: 9
+  description: Room R
+  file: audio/NBATG - Room Mic RIGHT - ELA M 60 (FET prototype).wav
+  mute: true
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -8.3
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 98.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 80.0
+- track_id: 10
+  description: Stage lip
+  file: audio/NBATG - Stage Lip - AR-51.wav
+  mute: false
+  output: 18
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -11.9
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 61.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 80.0
+- track_id: 11
+  description: Bass
+  file: audio/NBATG - Bass Guitar DI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -2.9
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 56.0
+- track_id: 12
+  description: Electric guitar
+  file: audio/NBATG - Electric Guitar - M81.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -2.6
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 19.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 90.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -24.0
+    bus: 19
+- track_id: 13
+  description: Acoustic guitar
+  file: audio/NBATG - acoustic guitar DI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -6.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 0.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 100.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -22.0
+    bus: 19
+- track_id: 14
+  description: Rhodes
+  file: audio/NBATG - Rhodes - DI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -2.5
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 90.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -22.0
+    bus: 19
+- track_id: 15
+  description: Lead vocal
+  file: audio/NBATG - Lead Vox - M80.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 26.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 48.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 100.0
+  - effect_id: ladspa:sc4m
+    name: SC4 mono
+    enabled: true
+    parameters:
+    - RMS/peak: 0.0
+    - Attack time (ms): 5.0
+    - Release time (ms): 100.0
+    - Threshold level (dB): -28.0
+    - Ratio (1:n): 3.0
+    - Knee radius (dB): 3.0
+    - Makeup gain (dB): 3.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -12.0
+    bus: 19
+- track_id: 16
+  description: Backing vocal 1
+  file: audio/NBATG - Backing Vox - M80.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.6999999999999993
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 84.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 120.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -14.0
+    bus: 19
+- track_id: 17
+  description: Backing vocal 2
+  file: audio/NBATG - Backing Vox 2 - M80.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 2.3
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 10.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 120.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -14.0
+    bus: 19
+- track_id: 18
+  description: Drums
+  bus: true
+  mute: false
+  effects:
+  - effect_id: ladspa:sc4
+    name: SC4
+    enabled: true
+    parameters:
+    - RMS/peak: 0.3
+    - Attack time (ms): 15.0
+    - Release time (ms): 150.0
+    - Threshold level (dB): -18.0
+    - Ratio (1:n): 2.0
+    - Knee radius (dB): 4.0
+    - Makeup gain (dB): 1.0
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+- track_id: 19
+  description: Reverb
+  bus: true
+  mute: false
+  effects:
+  - effect_id: ladspa:zita-reverb
+    name: Zita reverb
+    enabled: true
+    parameters:
+    - Delay: 0.04
+    - Xover: 223.6068115234375
+    - RT-low: 2.2
+    - RT-mid: 1.8
+    - Damping: 5000.0
+    - F1-freq: 159.05416870117188
+    - F1-gain: 0.0
+    - F2-freq: 2514.866943359375
+    - F2-gain: 0.0
+    - Output mix: 1.0
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+markers:
+- number: 0
+  name: Start
+  time: 0.0
+  key: 0
+- number: 1
+  name: Vocals 1
+  time: 10.537210884353742
+  key: 1
+- number: 2
+  name: Outro
+  time: 190.64167800453515
+  key: 2

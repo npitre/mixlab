@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""mixlab-ctl: talk to a running MixLab through its remote control socket
+(mixlab --control, or :control in MixLab).
+
+  mixlab-ctl state                 where things are
+  mixlab-ctl project               the project, as its file would hold it
+  mixlab-ctl py 'CODE'             run Python in MixLab ('-': from stdin);
+                                   names: ui, project, ctl, params,
+                                   services, layers, P, server
+                                   (what they offer: docs/REMOTE_CONTROL.md)
+  mixlab-ctl command NAME          run a ":" command
+  mixlab-ctl play|pause|stop
+  mixlab-ctl panic                 everything stops (Ctrl+Space): playback,
+                                   recording, monitoring
+  mixlab-ctl seek TIME             seconds, M:SS or H:MM:SS
+  mixlab-ctl undo [--force]        undo the last remote change
+  mixlab-ctl history               the changes kept for undo (the person's too)
+
+  -m TEXT    what the change does, for MixLab's status line
+  --as NAME  who makes it (default: $MIXLAB_CTL_WHO, else Remote): give
+             one, so that the person knows who changed what
+  --pid N    which MixLab, when several have the socket open
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+
+def socket_dir() -> Path:
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    if runtime and os.path.isdir(runtime):
+        return Path(runtime) / 'mixlab'
+    return Path(f'/tmp/mixlab-{os.getuid()}')
+
+
+def find_socket(pid):
+    directory = socket_dir()
+    if pid is not None:
+        path = directory / f'{pid}.sock'
+        if not path.exists():
+            sys.exit(f"mixlab-ctl: no socket for MixLab {pid} in {directory}")
+        return path
+    alive = [p for p in sorted(directory.glob('*.sock'))
+             if p.stem.isdigit() and Path(f'/proc/{p.stem}').exists()]
+    if not alive:
+        sys.exit("mixlab-ctl: no MixLab listening (start it with --control, or type :control)")
+    if len(alive) > 1:
+        sys.exit("mixlab-ctl: several MixLabs listening, choose one with --pid: "
+                 + ", ".join(p.stem for p in alive))
+    return alive[0]
+
+
+def parse_time(text):
+    seconds = 0.0
+    for part in text.split(':'):
+        seconds = seconds * 60 + float(part)
+    return seconds
+
+
+def request(path, req):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(str(path))
+        s.sendall(json.dumps(req).encode('utf-8') + b'\n')
+        data = b''
+        while not data.endswith(b'\n'):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    if not data:
+        sys.exit("mixlab-ctl: no answer")
+    return json.loads(data.decode('utf-8'))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split('\n', 2)[2])
+    ap.add_argument('op')
+    ap.add_argument('args', nargs='*')
+    ap.add_argument('-m', dest='say', help='what the change does (status line)')
+    ap.add_argument('--as', dest='who', default=os.environ.get('MIXLAB_CTL_WHO') or 'Remote')
+    ap.add_argument('--pid', type=int)
+    ap.add_argument('--force', action='store_true')
+    args = ap.parse_args()
+
+    req = {'op': args.op, 'who': args.who}
+    if args.say:
+        req['say'] = args.say
+    if args.op == 'py':
+        if len(args.args) != 1:
+            ap.error("py takes one argument (the code, or - for stdin)")
+        req['code'] = sys.stdin.read() if args.args[0] == '-' else args.args[0]
+    elif args.op == 'command':
+        if len(args.args) != 1:
+            ap.error("command takes a name")
+        req['name'] = args.args[0].lstrip(':')
+    elif args.op == 'seek':
+        if len(args.args) != 1:
+            ap.error("seek takes a time")
+        req['time'] = parse_time(args.args[0])
+    elif args.op == 'undo':
+        req['force'] = args.force
+    elif args.args:
+        ap.error(f"{args.op} takes no arguments")
+
+    reply = request(find_socket(args.pid), req)
+    if not reply.get('ok'):
+        print(f"mixlab-ctl: {reply.get('error')}", file=sys.stderr)
+        sys.exit(1)
+    result = reply.get('result')
+    if args.op == 'py' and isinstance(result, dict):
+        if result.get('output'):
+            sys.stdout.write(result['output'])
+        if result.get('value') is not None:
+            value = result['value']
+            print(value if isinstance(value, str) else json.dumps(value, indent=1, ensure_ascii=False))
+        if result.get('changed'):
+            print("(project changed)", file=sys.stderr)
+    else:
+        print(json.dumps(result, indent=1, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

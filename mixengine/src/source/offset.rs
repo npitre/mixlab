@@ -1,0 +1,139 @@
+//! A source shifted in time: a track's offset
+//!
+//! A positive offset delays the source (silence first), a negative one
+//! drops the start of the file.  It wraps the source at the project rate
+//! (after resampling), so the offset is exact in project frames.
+
+use super::Source;
+use crate::error::Result;
+
+pub struct OffsetSource {
+    inner: Box<dyn Source>,
+    offset: i64,
+    /// Position in the shifted frames
+    pos: u64,
+}
+
+impl OffsetSource {
+    pub fn new(inner: Box<dyn Source>, offset: i64) -> Self {
+        OffsetSource { inner, offset, pos: 0 }
+    }
+
+    /// The inner frame of a shifted one (None: before the source starts)
+    fn inner_frame(&self, frame: u64) -> Option<u64> {
+        let f = frame as i128 - self.offset as i128;
+        (f >= 0).then_some(f as u64)
+    }
+}
+
+impl Source for OffsetSource {
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn frames(&self) -> u64 {
+        (self.inner.frames() as i128 + self.offset as i128).max(0) as u64
+    }
+
+    fn position(&self) -> u64 {
+        self.pos
+    }
+
+    fn seek(&mut self, frame: u64) -> Result<()> {
+        self.pos = frame;
+        // (before the start: the inner source is read from its first frame)
+        let inner = self.inner_frame(frame).unwrap_or(0).min(self.inner.frames());
+        if self.inner.position() != inner {
+            self.inner.seek(inner)?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, out: &mut [&mut [f32]]) -> Result<usize> {
+        let n = out.first().map_or(0, |o| o.len());
+        let mut done = 0;
+        // Silence before the source starts (a positive offset)
+        if self.offset > 0 && self.pos < self.offset as u64 {
+            let k = ((self.offset as u64 - self.pos) as usize).min(n);
+            for o in out.iter_mut() {
+                o[..k].fill(0.0);
+            }
+            done = k;
+            self.pos += k as u64;
+        }
+        if done < n {
+            // (where the file is to be read from: a first read comes
+            // without a seek, the file at its start)
+            let want = self.inner_frame(self.pos).unwrap_or(0).min(self.inner.frames());
+            if self.inner.position() != want {
+                self.inner.seek(want)?;
+            }
+            let mut rest: Vec<&mut [f32]> = out.iter_mut().map(|o| &mut o[done..]).collect();
+            let got = self.inner.read(&mut rest)?;
+            done += got;
+            self.pos += got as u64;
+        }
+        Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::synth::{ramp, SynthSource};
+
+    fn read_all(s: &mut dyn Source, from: u64, n: usize) -> Vec<f32> {
+        s.seek(from).unwrap();
+        let mut buf = vec![0.0f32; n];
+        let mut got = 0;
+        while got < n {
+            let k = s.read(&mut [&mut buf[got..]]).unwrap();
+            if k == 0 {
+                break;
+            }
+            got += k;
+        }
+        buf.truncate(got);
+        buf
+    }
+
+    fn source(frames: u64) -> Box<dyn Source> {
+        Box::new(SynthSource::new(1, 48000, frames, ramp))
+    }
+
+    #[test]
+    fn a_positive_offset_delays_the_source() {
+        let plain = read_all(&mut *source(100), 0, 100);
+        let mut s = OffsetSource::new(source(100), 30);
+        assert_eq!(s.frames(), 130);
+        let got = read_all(&mut s, 0, 200);
+        assert_eq!(got.len(), 130);
+        assert!(got[..30].iter().all(|&v| v == 0.0));
+        assert_eq!(&got[30..], &plain[..]);
+        // A read starting inside the silence, or after it
+        assert_eq!(&read_all(&mut s, 20, 20)[10..], &plain[..10]);
+        assert_eq!(read_all(&mut s, 50, 10), plain[20..30].to_vec());
+    }
+
+    #[test]
+    fn a_negative_offset_drops_the_start() {
+        let plain = read_all(&mut *source(100), 0, 100);
+        let mut s = OffsetSource::new(source(100), -40);
+        assert_eq!(s.frames(), 60);
+        assert_eq!(read_all(&mut s, 0, 100), plain[40..].to_vec());
+        assert_eq!(read_all(&mut s, 10, 5), plain[50..55].to_vec());
+        // A first read without a seek starts where the shift says
+        let mut fresh = OffsetSource::new(source(100), -40);
+        let mut buf = vec![0.0f32; 5];
+        assert_eq!(fresh.read(&mut [&mut buf[..]]).unwrap(), 5);
+        assert_eq!(buf, plain[40..45].to_vec());
+        // More than the whole file: nothing left
+        let mut gone = OffsetSource::new(source(100), -150);
+        assert_eq!(gone.frames(), 0);
+        assert!(read_all(&mut gone, 0, 10).is_empty());
+    }
+}

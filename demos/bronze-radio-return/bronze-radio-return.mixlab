@@ -1,0 +1,614 @@
+format: mixlab-project
+version: 2
+project:
+  name: Bronze Radio Return - Mister, Mister
+  sample_rate: 44100
+  format: s24_le
+  current_position: 0.0
+  automation_defaults:
+    ramp: 0.2
+    point_side: before
+    entry:
+      side: outer
+    exit:
+      side: inner
+tracks:
+- track_id: 0
+  description: Master
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -2.5
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: limiter
+    name: Limiter
+    enabled: true
+    parameters:
+    - ceiling-db: -1.0
+    - release-ms: 50.0
+- track_id: 1
+  description: Kick
+  file: audio/KICK_M82.wav
+  mute: false
+  output: 22
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 2.6
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+- track_id: 2
+  description: Snare
+  file: audio/SNARE_M80-SH.wav
+  mute: false
+  output: 22
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 8.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 90.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -20.0
+    bus: 23
+- track_id: 3
+  description: Hi-hat
+  file: audio/HI HAT_M60.wav
+  mute: false
+  output: 22
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 3.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 35.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 300.0
+- track_id: 4
+  description: Tom 1
+  file: audio/TOM 1_M81-SH.wav
+  mute: false
+  output: 22
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -2.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 40.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+- track_id: 5
+  description: Tom 2
+  file: audio/TOM 2_M81-SH.wav
+  mute: false
+  output: 22
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 1.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 60.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+- track_id: 6
+  description: Tom 3
+  file: audio/TOM 3_M81-SH.wav
+  mute: false
+  output: 22
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 1.1
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 75.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+- track_id: 7
+  description: Overhead L
+  file: audio/OVERHEAD L_M60 FET.wav
+  mute: false
+  output: 22
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -0.3
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 10.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 150.0
+- track_id: 8
+  description: Overhead R
+  file: audio/OVERHEAD R_M60 FET.wav
+  mute: false
+  output: 22
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 1.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 90.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 150.0
+- track_id: 9
+  description: Bass
+  file: audio/BASS_DI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 15.1
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+- track_id: 10
+  description: Electric guitar 1
+  file: audio/E GUITAR 1 _M81.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 3.5999999999999996
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 25.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 90.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -24.0
+    bus: 23
+- track_id: 11
+  description: Electric guitar 2
+  file: audio/E GUITAR 2_M81.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 3.4
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 75.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 90.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -24.0
+    bus: 23
+- track_id: 12
+  description: Banjo
+  file: audio/BANJO_DI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 2.5
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 65.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 100.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -20.0
+    bus: 23
+- track_id: 13
+  description: Organ Leslie top
+  file: audio/LESLIE TOP_M80-SH.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 5.6
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 40.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -22.0
+    bus: 23
+- track_id: 14
+  description: Organ Leslie bottom
+  file: audio/LESLIE BOTTOM_M82.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 11.2
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 40.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -22.0
+    bus: 23
+- track_id: 15
+  description: Piano L
+  file: audio/NORD88 L_DI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 5.7
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 15.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -22.0
+    bus: 23
+- track_id: 16
+  description: Piano R
+  file: audio/NORD88 R_DI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 7.1
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 85.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 60.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -22.0
+    bus: 23
+- track_id: 17
+  description: Sampler
+  file: audio/SAMPLER_DI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -0.09999999999999964
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 40.0
+- track_id: 18
+  description: Lead vocal
+  file: audio/VOX LEAD_M80.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 12.3
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 100.0
+  - effect_id: ladspa:sc4m
+    name: SC4 mono
+    enabled: true
+    parameters:
+    - RMS/peak: 0.0
+    - Attack time (ms): 5.0
+    - Release time (ms): 100.0
+    - Threshold level (dB): -28.0
+    - Ratio (1:n): 3.0
+    - Knee radius (dB): 3.0
+    - Makeup gain (dB): 3.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -12.0
+    bus: 23
+- track_id: 19
+  description: Vocal 2
+  file: audio/VOX 2_M80.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 3.2
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 35.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 120.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -14.0
+    bus: 23
+- track_id: 20
+  description: Vocal 3
+  file: audio/VOX 3_M80.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 6.7
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 65.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 120.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -14.0
+    bus: 23
+- track_id: 21
+  description: Vocal 4
+  file: audio/VOX 4_M80.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 5.5
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 120.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -14.0
+    bus: 23
+- track_id: 22
+  description: Drums
+  bus: true
+  mute: false
+  effects:
+  - effect_id: ladspa:sc4
+    name: SC4
+    enabled: true
+    parameters:
+    - RMS/peak: 0.3
+    - Attack time (ms): 15.0
+    - Release time (ms): 150.0
+    - Threshold level (dB): -18.0
+    - Ratio (1:n): 2.0
+    - Knee radius (dB): 4.0
+    - Makeup gain (dB): 1.0
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+- track_id: 23
+  description: Reverb
+  bus: true
+  mute: false
+  effects:
+  - effect_id: ladspa:zita-reverb
+    name: Zita reverb
+    enabled: true
+    parameters:
+    - Delay: 0.04
+    - Xover: 223.6068115234375
+    - RT-low: 2.2
+    - RT-mid: 1.8
+    - Damping: 5000.0
+    - F1-freq: 159.05416870117188
+    - F1-gain: 0.0
+    - F2-freq: 2514.866943359375
+    - F2-gain: 0.0
+    - Output mix: 1.0
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+markers:
+- number: 0
+  name: Start
+  time: 0.0
+  key: 0
+- number: 1
+  name: Vocals 1
+  time: 60.0
+  key: 1
+- number: 2
+  name: Overhead L ends
+  time: 126.8
+  key: 2
+  automations:
+  - track_id: 8
+    type: step
+    effects:
+    - effect_id: pan
+      params:
+        right-%: 50.0
+- number: 3
+  name: Outro
+  time: 286.0
+  key: 3

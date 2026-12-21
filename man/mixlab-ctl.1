@@ -1,0 +1,119 @@
+.TH MIXLAB\-CTL 1 2026-12-20 "MixLab 1.0" "User Commands"
+.\" No hyphenation, no justification: easier on a braille display
+.nh
+.ds AD l
+.ad l
+.SH NAME
+mixlab\-ctl \- read and change a running MixLab session
+.SH SYNOPSIS
+.B mixlab\-ctl
+.RB [ \-m
+.IR TEXT ]
+.RB [ \-\-as
+.IR NAME ]
+.RB [ \-\-pid
+.IR N ]
+.I OPERATION
+.RI [ ARGUMENT ]
+.SH DESCRIPTION
+.B mixlab\-ctl
+talks to a running
+.BR mixlab (1)
+through its remote control socket.
+That socket is closed by default: start MixLab with
+.BR \-\-control ,
+or type
+.B :control
+in it.
+Typically, an assistant in another terminal uses it to apply what the
+person mixing asks for, while they keep working.
+.PP
+A change happens between the person's key presses, and waits while they
+are typing or adjusting something.
+MixLab's status line says who changed what, and the change can be
+undone like any other.
+Nothing is saved unless the person asks.
+Every request is written to a log file beside the project.
+.PP
+The answer is printed as JSON on standard output; for
+.BR py ,
+what the code printed, then its value, as it is if it is text, else as
+JSON.
+.SH OPERATIONS
+.TP
+.B state
+Where things are: the position, what plays, the current screen and
+selection.
+.TP
+.B project
+The project, as its file would hold it.
+.TP
+.BI py " CODE"
+Run Python code inside MixLab
+.RB ( \-
+reads it from standard input).
+What it can use is described in
+.IR @DOCDIR@/docs/REMOTE_CONTROL.md .
+.TP
+.BI command " NAME"
+Run a MixLab command, as
+.BI : NAME
+would.
+.TP
+.BR play ", " pause ", " stop
+Start, pause or stop playback.
+.TP
+.B panic
+Stop everything, as Ctrl+Space does: playback, recording and monitoring.
+.TP
+.BI seek " TIME"
+Go to
+.IR TIME :
+seconds,
+.IR M:SS ,
+or
+.IR H:MM:SS .
+.TP
+.BR undo " [" \-\-force ]
+Undo the last remote change.
+.TP
+.B history
+The changes kept for undo, the person's included.
+.SH OPTIONS
+.TP
+.BI \-m " TEXT"
+What the change does, for MixLab's status line.
+.TP
+.BI \-\-as " NAME"
+Who makes the change: give a name, so that the person knows who changed
+what.
+.TP
+.BI \-\-pid " N"
+Which MixLab to talk to, when several have their socket open.
+.TP
+.BR \-h ", " \-\-help
+Print a summary, and exit.
+.SH ENVIRONMENT
+.TP
+.B MIXLAB_CTL_WHO
+The name to use when
+.B \-\-as
+is not given (otherwise, "Remote").
+.TP
+.B XDG_RUNTIME_DIR
+The sockets are in
+.IR $XDG_RUNTIME_DIR/mixlab/ ,
+one per MixLab, named after its process ID
+(without that variable, in
+.IR /tmp/mixlab\-UID/ ).
+.SH EXIT STATUS
+0 when MixLab carried out the request; 1 when it refused it, or could
+not be reached (none listening, several listening without
+.BR \-\-pid ,
+no answer), with the reason on standard error; 2 for a mistake in the
+command line.
+.SH SEE ALSO
+.BR mixlab (1)
+.PP
+.I @DOCDIR@/docs/REMOTE_CONTROL.md
+describes the protocol and what Python code can use.

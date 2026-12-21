@@ -1,0 +1,136 @@
+.TH MIXLAB 1 2026-12-20 "MixLab 1.0" "User Commands"
+.\" No hyphenation, no justification: easier on a braille display
+.nh
+.ds AD l
+.ad l
+.SH NAME
+mixlab \- mix multitrack recordings from the keyboard, in a terminal
+.SH SYNOPSIS
+.B mixlab
+.RB [ \-\-output
+.IR DEVICE ]
+.RB [ \-\-input
+.IR SOURCE ]
+.RB [ \-\-control ]
+.RB [ \-\-log\-debug ]
+.RI [ PROJECT ]
+.br
+.B mixlab \-\-list\-outputs
+.br
+.B mixlab \-\-list\-inputs
+.br
+.B mixlab \-\-version
+.SH DESCRIPTION
+MixLab mixes multitrack recordings: one audio file per microphone or
+instrument.
+It is used entirely from the keyboard, and is made to be easy to use
+with a screen reader or a braille display.
+It plays the tracks through their effects (its own, and LADSPA, LV2 and
+CLAP plugins), with automation, scenes, buses and sends.
+It records takes, monitors inputs, and exports the mix to FLAC, WAV,
+MP3 or Opus.
+It plays through PipeWire.
+.PP
+.I PROJECT
+is a project file (\fI.mixlab\fR) to open.
+Without one, MixLab starts with an empty project.
+.PP
+Inside MixLab,
+.B ?
+lists the keys of the current screen, and
+.B :
+lists every action and command, each with its key.
+.B Ctrl+Space
+stops everything (playback, recording and monitoring) and puts MixLab
+back in its plain state; it works from any screen.
+.SH OPTIONS
+.TP
+.BI \-\-output " DEVICE"
+Play the master mix to
+.I DEVICE
+for this session, instead of the device the project names.
+.I DEVICE
+is a PipeWire sink (see
+.BR \-\-list\-outputs ),
+or one of:
+.B auto
+(the system's default),
+.B silent
+(the master mix is heard nowhere, while the tracks sent to devices of
+their own still play there), or
+.B none
+(no sound at all).
+.TP
+.B \-\-list\-outputs
+List the devices MixLab can play to, and exit.
+.TP
+.BI \-\-input " SOURCE"
+Record from
+.I SOURCE
+for this session: a PipeWire source (see
+.BR \-\-list\-inputs ),
+.IB SINK .monitor
+(what plays on that sink), or
+.BR default .
+Without this option, MixLab records from the input last chosen in it,
+or else from the default source.
+.TP
+.B \-\-list\-inputs
+List what MixLab can record from, and exit.
+.TP
+.B \-\-control
+Open the remote control socket, through which other programs can read
+and change the running session (see
+.BR mixlab\-ctl (1)).
+The command
+.B :control
+opens it too.
+.TP
+.B \-\-log\-debug
+Write a detailed log (the command
+.B :log
+shows it).
+.TP
+.B \-\-version
+Print MixLab's version, and exit.
+.TP
+.BR \-h ", " \-\-help
+Print a summary of the options, and exit.
+.SH ENVIRONMENT
+.TP
+.B MIXLAB_OUTPUT
+The device to play the master mix to, when
+.B \-\-output
+is not given.
+.TP
+.B MIXLAB_INPUT
+What to record from, when
+.B \-\-input
+is not given.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_STATE_HOME ", " XDG_CACHE_HOME
+Where the files below are kept.
+.SH FILES
+.TP
+.I ~/.config/mixlab/
+The settings of this machine, such as the chosen input and the devices'
+lags.
+.TP
+.I ~/.local/state/mixlab/
+The recovery files of projects never saved.
+A saved project's recovery file is kept beside it, as
+.IR .NAME.mixlab.recover .
+.TP
+.I ~/.cache/mixlab/plugin\-check.txt
+The results of
+.BR mixlab\-check\-plugins (1).
+.SH SEE ALSO
+.BR mixlab\-ctl (1),
+.BR mixlab\-check\-plugins (1)
+.PP
+The full guide is
+.IR @DOCDIR@/USAGE.md ;
+the plugins worth installing are in
+.IR @DOCDIR@/docs/RECOMMENDED_PLUGINS.md ,
+and the project file format in
+.IR @DOCDIR@/docs/technical/PROJECT_FORMAT.md .

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4ee143cf928fbff19ddf82b3e2f54f552789ba25e789fd5e700f2dba9e417c33 # shrinks to g = Graph { tracks: [([], None), ([EffectSpec { kind: "tap", params: [-6.0], enabled: true, envelopes: [], bus: Some(2) }, EffectSpec { kind: "delay", params: [1249.0], enabled: true, envelopes: [], bus: None }, EffectSpec { kind: "delay", params: [2265.0], enabled: true, envelopes: [], bus: None }], Some(2)), ([], Some(1)), ([], Some(2))], buses: [([], Some(2)), ([], Some(2)), ([], None)], master: [] }

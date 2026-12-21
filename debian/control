@@ -1,0 +1,49 @@
+Source: mixlab
+Section: sound
+Priority: optional
+Maintainer: Nicolas Pitre <nico@fluxnic.net>
+Homepage: https://github.com/npitre/mixlab
+Build-Depends: debhelper-compat (= 13),
+               cargo (>= 1.75),
+               rustc (>= 1.75),
+               libclang-dev,
+               pkg-config,
+               libflac-dev,
+               libmpg123-dev,
+               liblilv-dev,
+               librubberband-dev,
+               libpipewire-0.3-dev,
+               libsystemd-dev,
+               python3,
+               python3-yaml
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: mixlab
+Architecture: any
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         python3,
+         python3-yaml,
+         python3-soundfile,
+         python3-numpy,
+         pipewire,
+         pipewire-bin
+Recommends: libmp3lame0,
+            libopusenc0,
+            libopusfile0,
+            wireplumber,
+            alsa-utils
+Suggests: rev-plugins,
+          swh-plugins,
+          lsp-plugins-lv2,
+          x42-plugins,
+          dragonfly-reverb-lv2,
+          calf-plugins
+Description: accessible digital audio workstation for the terminal
+ MixLab mixes multitrack recordings from the terminal, with the keyboard
+ alone, and works with a screen reader or a braille display.  It plays
+ the tracks through their effects (its own, and LADSPA, LV2 and CLAP
+ plugins), with automation, scenes, buses and sends, records takes and
+ monitors inputs, and exports the mix to FLAC, WAV, MP3 or Opus.  It
+ plays through PipeWire.

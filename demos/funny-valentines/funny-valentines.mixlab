@@ -1,0 +1,250 @@
+format: mixlab-project
+version: 2
+project:
+  name: The Funny Valentines - Sleigh Ride (excerpt)
+  sample_rate: 44100
+  format: s24_le
+  current_position: 0.0
+  automation_defaults:
+    ramp: 0.2
+    point_side: before
+    entry:
+      side: outer
+    exit:
+      side: inner
+tracks:
+- track_id: 0
+  description: Master
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -3.3
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: limiter
+    name: Limiter
+    enabled: true
+    parameters:
+    - ceiling-db: -1.0
+    - release-ms: 50.0
+- track_id: 1
+  description: Kick
+  file: audio/01_Kick.wav
+  mute: false
+  output: 8
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 9.7
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+- track_id: 2
+  description: Overheads
+  file: audio/02_Overheads.wav
+  mute: false
+  output: 8
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -0.5
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 150.0
+- track_id: 3
+  description: Bass DI
+  file: audio/03_BassDI.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -5.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 45.0
+- track_id: 4
+  description: Bass amp
+  file: audio/04_BassAmp.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: -3.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 45.0
+- track_id: 5
+  description: Piano inside
+  file: audio/05_PianoInsideMics.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.3000000000000007
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 50.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -18.0
+    bus: 9
+- track_id: 6
+  description: Piano outside
+  file: audio/06_PianoOutsideMics.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 4.5
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 50.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -18.0
+    bus: 9
+- track_id: 7
+  description: Vocal
+  file: audio/07_LeadVox.wav
+  mute: false
+  effects:
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 22.3
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+  - effect_id: highpass
+    name: Highpass filter
+    enabled: true
+    parameters:
+    - cutoff-freq: 100.0
+  - effect_id: ladspa:sc4m
+    name: SC4 mono
+    enabled: true
+    parameters:
+    - RMS/peak: 0.0
+    - Attack time (ms): 5.0
+    - Release time (ms): 100.0
+    - Threshold level (dB): -28.0
+    - Ratio (1:n): 3.0
+    - Knee radius (dB): 3.0
+    - Makeup gain (dB): 3.0
+  - effect_id: send
+    name: Send to Reverb
+    enabled: true
+    parameters:
+    - level-db: -12.0
+    bus: 9
+- track_id: 8
+  description: Drums
+  bus: true
+  mute: false
+  effects:
+  - effect_id: ladspa:sc4
+    name: SC4
+    enabled: true
+    parameters:
+    - RMS/peak: 0.3
+    - Attack time (ms): 15.0
+    - Release time (ms): 150.0
+    - Threshold level (dB): -18.0
+    - Ratio (1:n): 2.0
+    - Knee radius (dB): 4.0
+    - Makeup gain (dB): 1.0
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+- track_id: 9
+  description: Reverb
+  bus: true
+  mute: false
+  effects:
+  - effect_id: ladspa:zita-reverb
+    name: Zita reverb
+    enabled: true
+    parameters:
+    - Delay: 0.04
+    - Xover: 223.6068115234375
+    - RT-low: 2.2
+    - RT-mid: 1.8
+    - Damping: 5000.0
+    - F1-freq: 159.05416870117188
+    - F1-gain: 0.0
+    - F2-freq: 2514.866943359375
+    - F2-gain: 0.0
+    - Output mix: 1.0
+  - effect_id: gain
+    name: Volume/Gain
+    enabled: true
+    parameters:
+    - gain-db: 0.0
+  - effect_id: pan
+    name: Pan
+    enabled: true
+    parameters:
+    - right-%: 50.0
+markers:
+- number: 0
+  name: Start
+  time: 0.0
+  key: 0

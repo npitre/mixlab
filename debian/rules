@@ -1,0 +1,34 @@
+#!/usr/bin/make -f
+# Built from the tarball of make dist, its Rust crates vendored in:
+# offline, as Debian's build systems do.  By hand, in the unpacked
+# tarball: dpkg-buildpackage -b -us -uc (or make deb from a checkout).
+
+# (cargo's own files in the build tree, not in a home directory)
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) CARGO="cargo --frozen"
+
+override_dh_auto_install:
+	$(MAKE) install PREFIX=/usr DESTDIR=$(CURDIR)/debian/mixlab
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	python3 mixlab.py --version
+endif
+
+override_dh_auto_clean:
+	rm -rf mixengine/target debian/cargo-home
+	find . -name __pycache__ -type d -prune -exec rm -rf {} +
+
+# (the documents link to each other by their names: not compressed)
+override_dh_compress:
+	dh_compress -X.md -XCOPYING
+
+# (the vendored crates' Cargo.toml.orig are in their checksums: not
+# leftovers of a patch, which dh_clean removes)
+override_dh_clean:
+	dh_clean -XCargo.toml.orig

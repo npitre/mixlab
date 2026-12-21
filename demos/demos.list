@@ -1,0 +1,12 @@
+# The demos' audio: what `make demos` downloads (tools/fetch-demos.sh).
+# One demo a line: its folder, the archive's SHA-256, its address, and
+# the artist's name in the library's listing (https://cambridge-mt.com/ms3/mtk/),
+# where to fetch it by hand when the address moved.
+# The archives come from the 'Mixing Secrets' Free Multitrack Download
+# Library (cambridge-mt.com), for educational use only: see README.md.
+bronze-radio-return 33671386b537cacd143b979e89e173ce5f4433d57ba24053fcdab0b60b952d15 https://mtkdata.cambridgemusictechnology.co.uk/Telefunken/BronzeRadioReturn_MisterMister_Full.zip Bronze Radio Return
+nicki-bluhm 48fd64bb7f0480543f17564ba887912480a80faadf45a4190d25f14519f97729 https://mtkdata.cambridgemusictechnology.co.uk/Telefunken/NickiBluhmAndTheGramblers_GoGoGo_Full.zip Nicki Bluhm & The Gramblers
+bosnian-rainbows e150a783f8a576826c68c40feb1d0e622cd160c9b5c5ae1f8c32c586287afde7 https://mtkdata.cambridgemusictechnology.co.uk/Telefunken/BosnianRainbows_MorningSickness_Full.zip Bosnian Rainbows
+leftover-salmon 0de0cc053fc9d04f66f2414a590b1c074588976cd8f8fc17a660909936bb2297 https://mtkdata.cambridgemusictechnology.co.uk/Telefunken/LeftoverSalmon_RiversRisin_Full.zip Leftover Salmon
+funny-valentines 0df89b56292a17b7aab256e2a00c647caffe960b7f5bb1102b62e674e7913a35 https://mtkdata.cambridgemusictechnology.co.uk/MTK007/FunnyValentines_SleighRide.zip The Funny Valentines
+asam-bach 2e7cc7abb7852cf19f3829369083a36b7eac3cff861b721b23de34de2064f388 https://mtkdata.cambridgemusictechnology.co.uk/MTK003/AsamClassicalSoloists_JesuJoy_Full.zip Asam Classical Soloists

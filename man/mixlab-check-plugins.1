@@ -1,0 +1,87 @@
+.TH MIXLAB\-CHECK\-PLUGINS 1 2026-12-20 "MixLab 1.0" "User Commands"
+.\" No hyphenation, no justification: easier on a braille display
+.nh
+.ds AD l
+.ad l
+.SH NAME
+mixlab\-check\-plugins \- find the installed effects that misbehave
+.SH SYNOPSIS
+.B mixlab\-check\-plugins
+.RB [ \-j
+.IR N ]
+.RI [ WORD ...]
+.SH DESCRIPTION
+.B mixlab\-check\-plugins
+checks every installed LADSPA, LV2 and CLAP effect, and records the
+results where
+.BR mixlab (1)
+finds them.
+MixLab does not offer the effects that fail.
+.PP
+Each effect plays a few seconds of noise and tones, at its default
+settings, then with its parameters set at random, then at its defaults
+again.
+It runs in a process of its own: an effect that crashes or hangs takes
+only that process down.
+.PP
+Run it again after installing or updating plugins.
+.SH OPTIONS
+.TP
+.BI \-j " N"
+Check
+.I N
+effects at a time (by default, as many as there are processor cores).
+.TP
+.I WORD
+Check only the effects whose name contains one of the
+.IR WORD s;
+the results of the others are kept.
+.SH RESULTS
+The results go to
+.IR ~/.cache/mixlab/plugin\-check.txt ,
+one line per effect:
+.IR "STATUS KIND" :
+.IR details .
+.I STATUS
+is one of:
+.TP 15
+.B OK
+The effect works.
+.TP
+.B SILENT
+It gives silence at its default settings (MixLab offers it all the same).
+.TP
+.B NAN
+It gives invalid samples.
+.TP
+.B BLOWUP
+Its output is far louder than its input, at its default settings.
+.TP
+.B REFUSED
+It cannot be started.
+.TP
+.B CRASH
+It crashed.
+.TP
+.B HANG
+It did not finish within 30 seconds.
+.TP
+.B CLEANUP\-CRASH
+It worked, then crashed when it was freed.
+.TP
+.B CLEANUP\-HANG
+It worked, then hung when it was freed.
+.TP
+.B ERROR
+The check could not run.
+.SH ENVIRONMENT
+.TP
+.B XDG_CACHE_HOME
+When set, the results go to
+.I $XDG_CACHE_HOME/mixlab/plugin\-check.txt
+instead.
+.SH SEE ALSO
+.BR mixlab (1)
+.PP
+.I @DOCDIR@/docs/RECOMMENDED_PLUGINS.md
+lists the plugin packages worth installing.

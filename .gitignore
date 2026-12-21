@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+# (the link to the built engine, see the Makefile)
+!mixlab/mixengine.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project-specific
+*.wav
+*.flac
+*.mp3
+*.ogg
+!examples/*.flac
+mixlab_log_*.txt
+
+# The demos' audio and archives (make demos)
+demos/*/audio/
+demos/.zips/
