@@ -2,6 +2,13 @@
 
 Newest first.
 
+## 1.2.1
+
+- `make gpkg` builds Gentoo's package, as `make rpm` and `make deb` build
+  the others.
+- When PipeWire's configuration files are missing, the projects load, and
+  editing and exporting work, as when PipeWire is not running.
+
 ## 1.2
 
 - MixLab no longer needs systemd: it builds and runs on distributions

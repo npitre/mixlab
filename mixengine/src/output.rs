@@ -480,7 +480,8 @@ impl PwOutput {
             if stream.is_null() {
                 pw::pw_thread_loop_unlock(thread_loop);
                 pw::pw_thread_loop_destroy(thread_loop);
-                bail!("PipeWire: no server (cannot create a stream)");
+                // (its library did not start: see engine.py, UNUSABLE_PIPEWIRE)
+                bail!("PipeWire cannot be used (its configuration files are missing?)");
             }
             data.stream = stream;
             let mut buf = [0u8; 1024];

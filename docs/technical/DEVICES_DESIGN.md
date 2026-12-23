@@ -70,7 +70,8 @@ Only playing and recording need PipeWire: a project loads, is edited and
 is exported without it.  Loading one then says "no sound: PipeWire is not
 running" on the status line, and `:log` has it too.  Every play or take
 tries to start the output again, so starting PipeWire is enough: MixLab
-need not be restarted.
+need not be restarted.  The same goes when PipeWire's library cannot
+start, its configuration files missing: the message then says that.
 
 PipeWire may also stop while MixLab runs.  The engine then sees its
 stream closed (`output_lost`): the playback stops where it is, the status

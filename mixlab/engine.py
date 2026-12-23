@@ -193,6 +193,8 @@ SILENT = "\0silent"
 # What the engine says when there is no PipeWire to connect to (see
 # output.rs)
 NO_PIPEWIRE = "PipeWire is not running"
+# (and when its library does not even start, client.conf missing)
+UNUSABLE_PIPEWIRE = "PipeWire cannot be used (its configuration files are missing?)"
 
 
 def choose_device(output: str) -> Optional[str]:
@@ -1350,12 +1352,12 @@ class MixEngineController:
             try:
                 self._start_main(target)
             except RuntimeError as e:
-                if str(e) != NO_PIPEWIRE:
+                if str(e) not in (NO_PIPEWIRE, UNUSABLE_PIPEWIRE):
                     raise RuntimeError(f"Audio output: {e}") from e
                 # (all the rest works, exports among it)
                 if self.no_output is None:
                     get_logger().warning(
-                        f"{e}: nothing can be played or recorded until it is started.  "
+                        f"{e}: nothing can be played or recorded until that is put right.  "
                         "Editing and exporting work.")
                 self.no_output = str(e)
                 return
@@ -2024,7 +2026,8 @@ class MixEngineController:
             try:
                 self._connect_output()
             except RuntimeError as e:
-                if str(e) != NO_PIPEWIRE:       # (said when it was found so)
+                # (these two were said when found)
+                if str(e) not in (NO_PIPEWIRE, UNUSABLE_PIPEWIRE):
                     get_logger().error(f"Audio output: {e}")
                 return False
         return True

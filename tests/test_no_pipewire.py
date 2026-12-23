@@ -6,10 +6,17 @@
 No PipeWire is reached: its socket's name is one that does not exist.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from mixlab import devices, engine as engine_module
 from mixlab.interface import MixLabInterface
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture
@@ -31,6 +38,31 @@ def test_a_project_loads_and_exports_without_pipewire(ui, tmp_path):
     assert not ui.controller.is_playing
     out = tmp_path / "out.flac"
     assert ui.controller.render_to_file(str(out))
+    assert out.stat().st_size > 0
+
+
+def test_pipewires_configuration_missing_is_no_worse(project_dir, tmp_path):
+    """(In a process of its own: PipeWire's library reads it once)"""
+    code = """if True:
+        import sys
+        from mixlab.interface import MixLabInterface
+        ui = MixLabInterface()
+        assert ui.load_project(sys.argv[1]), ui.status_message
+        print(ui.status_message)
+        assert not ui.controller.play()
+        print(ui.controller.cannot_play())
+        assert ui.controller.render_to_file(sys.argv[2])
+        ui.controller.disconnect()
+    """
+    env = dict(os.environ, PIPEWIRE_CONFIG_DIR=str(tmp_path / "none"), PYTHONPATH=str(ROOT),
+               PIPEWIRE_REMOTE="mixlab-test-no-such-pipewire")
+    env.pop("MIXLAB_OUTPUT", None)
+    out = tmp_path / "out.flac"
+    ran = subprocess.run([sys.executable, "-c", code, str(project_dir / "test.mixlab"), str(out)],
+                         capture_output=True, text=True, timeout=60, env=env, cwd=tmp_path)
+    assert ran.returncode == 0, ran.stderr
+    assert f"no sound: {engine_module.UNUSABLE_PIPEWIRE}" in ran.stdout
+    assert f"Cannot play: {engine_module.UNUSABLE_PIPEWIRE}" in ran.stdout
     assert out.stat().st_size > 0
 
 

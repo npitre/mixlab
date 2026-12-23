@@ -148,6 +148,21 @@ sudo apt install make cargo pkg-config libclang-dev \
 make
 ```
 
+On Gentoo, as root:
+
+```bash
+emerge --ask --noreplace virtual/pkgconfig dev-lang/rust-bin llvm-core/clang \
+    media-libs/flac media-sound/mpg123-base media-libs/lilv media-libs/rubberband \
+    media-video/pipewire sys-apps/dbus media-sound/lame media-libs/libopusenc \
+    media-libs/opusfile dev-python/pyyaml dev-python/soundfile dev-python/numpy
+```
+
+Then, as yourself, after logging in again if that installed clang:
+
+```bash
+make
+```
+
 On other distributions, install the same libraries' development
 packages, and Python's modules from the distribution too, or with
 `pip install -r requirements.txt`.
@@ -174,11 +189,8 @@ To install it as a package instead, `make rpm` (Fedora) or `make deb`
 (Ubuntu, Debian, Raspberry Pi OS) builds one in `dist/`, and `sudo dnf
 install dist/mixlab-*.rpm` or `sudo apt install ./dist/mixlab_*.deb`
 installs it.  This needs the packaging tools: `rpm-build` on Fedora,
-`dpkg-dev` and `debhelper` on the others.
-
-On Gentoo, `emerge` builds and installs it from
-[packaging/mixlab.ebuild](packaging/mixlab.ebuild), whose first lines
-say how.
+`dpkg-dev` and `debhelper` on the others.  On Gentoo, `make gpkg` builds
+one, and says how to install it.
 
 After updating MixLab, run `make` again, then `make install` as before
 (with `sudo` for an install in /usr/local). `make uninstall` removes the

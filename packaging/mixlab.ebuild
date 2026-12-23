@@ -1,19 +1,11 @@
 # SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Gentoo's package of MixLab.  Portage takes the version from the file's
-# name: mixlab-1.2.ebuild builds that release, mixlab-9999.ebuild the
-# latest source.  To install it, as root, from an overlay of your own
-# (`eselect repository create local` makes one, with
-# app-eselect/eselect-repository):
+# Gentoo's package of MixLab.  make gpkg builds it (tools/make-gpkg.sh).
 #
-#   D=/var/db/repos/local/media-sound/mixlab
-#   mkdir -p $D && cp packaging/mixlab.ebuild $D/mixlab-1.2.ebuild
-#   ebuild $D/mixlab-1.2.ebuild manifest
-#   echo "media-sound/mixlab ~amd64" >> /etc/portage/package.accept_keywords/mixlab
-#   emerge --ask media-sound/mixlab
-#
-# (mixlab-9999: "media-sound/mixlab **" in the fourth line)
+# In an overlay of your own instead: copy this file there as
+# media-sound/mixlab/mixlab-VERSION.ebuild, a release's version, or 9999
+# for the latest source.  Portage takes the version from that name.
 
 EAPI=8
 

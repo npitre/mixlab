@@ -74,11 +74,13 @@ install with `make install PREFIX=/usr`.  The packages land in
 - `packaging/mixlab.spec` is the RPM spec, and `debian/` holds the
   Debian packaging, at the top of the source tree where
   dpkg-buildpackage expects it.
-- `packaging/mixlab.ebuild` is Gentoo's package, for an overlay of one's
-  own; its first lines say how to install it.  Portage takes the version
+- `packaging/mixlab.ebuild` is Gentoo's package.  `make gpkg` has Portage
+  build it as an ordinary user, into `dist/gentoo`
+  (`tools/make-gpkg.sh`), from what is committed; only the Rust crates
+  are downloaded.  In an overlay, it builds a release instead, from
+  GitHub's archive of its tag.  Portage takes the version
   from the name the file is given there, so a new version changes nothing
-  in it.  It builds from GitHub's archive of the release's tag and
-  fetches the Rust crates it lists, which must be those of
+  in it.  It lists the Rust crates to fetch, which must be those of
   `mixengine/Cargo.lock`: `tests/test_version.py` checks that.
 - The version comes from `mixlab/__init__.py` (`mixlab --version` says
   it).  The engine crate has the same one, and `tests/test_version.py`
@@ -213,6 +215,8 @@ plugins: run it before an update goes out.
   projects were made from the tracks' measured loudness, then loaded and
   saved by MixLab, so that `tests/test_demos.py` can check that each is
   exactly as MixLab saves it.
+- `tools/make-gpkg.sh`, run by `make gpkg`: has Portage build Gentoo's
+  package (see Packages).
 - `tools/make-dist.sh`, run by `make dist`: the source tarball
   (`dist/mixlab-VERSION.tar.gz`), made from the commit checked out
   (`git archive`), plus the engine's Rust crates as `Cargo.lock` pins

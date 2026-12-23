@@ -15,6 +15,7 @@
 #   make dist       the source tarball, its Rust crates in it (dist/)
 #   make rpm        Fedora's package, from it (dist/)
 #   make deb        Debian's and Ubuntu's package, from it (dist/)
+#   make gpkg       Gentoo's package (dist/)
 #
 # The engine needs cargo (Rust), pkg-config, libclang (for bindgen) and
 # the development files of libFLAC, mpg123, lilv, Rubber Band, PipeWire
@@ -46,7 +47,7 @@ strip_chars = $(if $(2),$(call strip_chars,$(subst $(firstword $(2)),,$(1)),$(wo
 CHECK_PATHS = $(if $(strip $(call strip_chars,$(DESTDIR)$(PREFIX),$(PATH_CHARS))),$(error PREFIX and DESTDIR take only letters, digits and / . _ + -),$(if $(filter-out 1 0,$(words $(DESTDIR)$(PREFIX))),$(error PREFIX and DESTDIR cannot hold spaces)))
 ENGINE = mixengine/target/python/release/libmixengine.so
 
-.PHONY: all engine test test-python test-engine install uninstall clean demos dist rpm deb
+.PHONY: all engine test test-python test-engine install uninstall clean demos dist rpm deb gpkg
 
 all: engine
 
@@ -170,3 +171,7 @@ deb: dist
 	tar -xzf dist/mixlab-$(VERSION).tar.gz -C dist/deb
 	cd dist/deb/mixlab-$(VERSION) && dpkg-buildpackage -b -us -uc
 	cp dist/deb/mixlab_$(VERSION)-*.deb dist/
+
+# Gentoo's, built by Portage from packaging/mixlab.ebuild, in dist/gentoo
+gpkg:
+	tools/make-gpkg.sh $(VERSION)
