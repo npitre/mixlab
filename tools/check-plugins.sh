@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Check every installed LADSPA, LV2 and CLAP effect (crashes, hangs, NaN or
 # blow-ups at its defaults...) and record the results where MixLab's
 # effect browser finds them: the effects that fail are not offered.

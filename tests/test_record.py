@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Recording takes (docs/technical/RECORDING_DESIGN.md), with a synthetic input: the
 frames are given to it by the test, as an input stream would"""
 

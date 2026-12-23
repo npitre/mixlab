@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Check every installed effect for faults and record the results where
 MixLab's effect browser finds them.  The effects that fail are not
 offered.

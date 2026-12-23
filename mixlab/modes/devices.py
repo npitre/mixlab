@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The Devices view: the machine's audio outputs and inputs, what MixLab
 does with each, a device's details (docs/technical/DEVICES_DESIGN.md)"""
 

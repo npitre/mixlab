@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net> */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
 /* PipeWire helpers the bindings cannot reach (inline functions in the
  * headers), and RealtimeKit asked directly: see src/output.rs */
 #define _GNU_SOURCE
@@ -6,7 +9,7 @@
 #include <stdint.h>
 #include <sys/resource.h>
 #include <unistd.h>
-#include <systemd/sd-bus.h>
+#include <dbus/dbus.h>
 #include <pipewire/pipewire.h>
 #include <spa/support/thread.h>
 #include <spa/param/audio/format-utils.h>
@@ -56,23 +59,43 @@ int mixengine_pw_acquire_rt(struct pw_thread_loop *loop, struct pw_stream *strea
  * negative errno. */
 int mixengine_pw_rtkit_make_realtime(int priority)
 {
-	sd_bus *bus = NULL;
-	sd_bus_error error = SD_BUS_ERROR_NULL;
+	DBusConnection *bus;
+	DBusMessage *msg, *reply = NULL;
 	struct rlimit rl;
-	int r;
+	dbus_uint64_t pid = getpid(), tid = gettid();
+	dbus_uint32_t prio = priority;
+	int r = -ENOMEM;
 
 	if (getrlimit(RLIMIT_RTTIME, &rl) == 0 && (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 200000)) {
 		rl.rlim_cur = rl.rlim_max = 200000;
 		setrlimit(RLIMIT_RTTIME, &rl);
 	}
-	r = sd_bus_open_system(&bus);
-	if (r < 0)
-		return r;
-	r = sd_bus_call_method(bus, "org.freedesktop.RealtimeKit1", "/org/freedesktop/RealtimeKit1",
-			       "org.freedesktop.RealtimeKit1", "MakeThreadRealtimeWithPID",
-			       &error, NULL, "ttu", (uint64_t)getpid(), (uint64_t)gettid(),
-			       (uint32_t)priority);
-	sd_bus_error_free(&error);
-	sd_bus_flush_close_unref(bus);
-	return r < 0 ? r : 0;
+	/* (several mixing threads may ask at once; each has its own
+	 * connection, not the one PipeWire may share) */
+	if (!dbus_threads_init_default())
+		return -ENOMEM;
+	bus = dbus_bus_get_private(DBUS_BUS_SYSTEM, NULL);
+	if (bus == NULL)
+		return -ECONNREFUSED;
+	/* (libdbus would end the process if the bus went away) */
+	dbus_connection_set_exit_on_disconnect(bus, FALSE);
+	msg = dbus_message_new_method_call("org.freedesktop.RealtimeKit1",
+					   "/org/freedesktop/RealtimeKit1",
+					   "org.freedesktop.RealtimeKit1",
+					   "MakeThreadRealtimeWithPID");
+	if (msg != NULL && dbus_message_append_args(msg, DBUS_TYPE_UINT64, &pid,
+						    DBUS_TYPE_UINT64, &tid,
+						    DBUS_TYPE_UINT32, &prio, DBUS_TYPE_INVALID)) {
+		/* (NULL too when RealtimeKit answers with an error) */
+		reply = dbus_connection_send_with_reply_and_block(bus, msg,
+								  DBUS_TIMEOUT_USE_DEFAULT, NULL);
+		r = reply != NULL ? 0 : -EPERM;
+	}
+	if (reply != NULL)
+		dbus_message_unref(reply);
+	if (msg != NULL)
+		dbus_message_unref(msg);
+	dbus_connection_close(bus);
+	dbus_connection_unref(bus);
+	return r;
 }

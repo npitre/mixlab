@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Shared by the tests: the test project and fakes of the interface
 
 The test project uses the ecasound effect ids of older projects, which

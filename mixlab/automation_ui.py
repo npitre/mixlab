@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Automation from the keyboard: the parameter selected (or the volume or
 pan last changed) made an automation at the current marker (Shift+A), a
 stretch until a marker (Shift+U), a scene applied (Shift+S) or made from

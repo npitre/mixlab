@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Files kept open from one set of tracks to the next
 //!
 //! Every change to the tracks (one added, a take ended, a monitor track

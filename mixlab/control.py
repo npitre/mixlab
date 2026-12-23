@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Remote control: a local socket through which another program (an
 assistant in a terminal, a script) reads and changes the running
 session, alongside the person at the keyboard.
@@ -368,7 +371,9 @@ class ControlServer:
 
     def op_play(self, request):
         if not self.interface.controller.play():
-            raise RemoteError("Cannot play (no tracks loaded?)")
+            ctl = self.interface.controller
+            raise RemoteError("Cannot play (no tracks loaded?)" if not ctl.no_output
+                              else ctl.cannot_play())
         self.interface.status_message = self._prefix(request) + "playing"
         return True
 

@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Drive MixLab inside a detached tmux session to see the UI without a
 # terminal of your own (handy for automated checks or AI assistants).
 #

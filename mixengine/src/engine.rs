@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The engine as seen by MixLab: tracks, transport, output, export
 //!
 //! The real-time thread reaches the current mixer through a `Slot`.  When
@@ -1581,8 +1584,12 @@ impl Engine {
     }
 
     fn start_main(&mut self, start: impl FnOnce() -> Result<crate::output::Output>) -> Result<()> {
-        if self.output.is_some() {
+        if self.output_running() {
             return Ok(());
+        }
+        if self.output.is_some() {
+            // (lost: PipeWire was stopped since)
+            self.stop_output()?;
         }
         // Before the callback can run: retired cache buffers wait for it
         if let Some(s) = &self.session {
@@ -1852,8 +1859,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether an output runs (not one PipeWire took down as it stopped)
     pub fn output_running(&self) -> bool {
-        self.output.is_some()
+        self.output.as_ref().is_some_and(|o| !o.lost())
+    }
+
+    /// Whether the output started was taken down since, by PipeWire
+    /// stopping (not by stop_output)
+    pub fn output_lost(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.lost())
     }
 
     /// Frames from the start of an output cycle until its first frame is

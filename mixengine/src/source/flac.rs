@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! FLAC decoding with libFLAC
 //!
 //! A file whose header gives no length (a take cut short by a crash or a

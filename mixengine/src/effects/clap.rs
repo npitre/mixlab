@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! CLAP plugin host
 //!
 //! Plugins are found by id in the .clap files of CLAP_PATH, ~/.clap and

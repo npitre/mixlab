@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Tuning by ear: a short loop around a point, played again at every
 change so that it is heard at once (marker positions, a track's offset)"""
 

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Command mode - execute commands via GenericSelector"""
 
 from .base import Mode, KeyBinding, is_special

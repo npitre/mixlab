@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Python module `mixengine` (built with --features python)
 //!
 //! Times are in seconds, gains in dB, pans 0-100 (0 left, 50 centre).
@@ -437,6 +440,12 @@ impl PyEngine {
 
     fn output_running(&self) -> bool {
         self.lock().output_running()
+    }
+
+    /// Whether the output started was taken down since, by PipeWire
+    /// stopping (not by stop_output): nothing moves any more
+    fn output_lost(&self) -> bool {
+        self.lock().output_lost()
     }
 
     /// Seconds from the start of an audio cycle until its first frame
@@ -974,7 +983,7 @@ impl PyEngine {
 // argument, a result, a meaning, added or changed); mixlab/engine.py's
 // ENGINE_INTERFACE is raised with it, and MixLab refuses a build whose
 // number is not its own ("run make").
-const INTERFACE: u32 = 29;
+const INTERFACE: u32 = 30;
 
 /// The longest latency the mix compensates at `rate` (frames): what an
 /// output's lag is made up for at most (effects::delay_max)

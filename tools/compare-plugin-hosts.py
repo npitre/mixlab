@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Compare mixengine's plugin hosting with the reference hosts (lv2apply
 for LV2, applyplugin for LADSPA): same input, plugin at its defaults.
 

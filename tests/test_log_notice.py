@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Warnings and errors not yet read in :log: said as they come, then in
 the header, and on the status line while there is room, until :log
 shows them"""

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The routing of the tracks and buses (docs/technical/ROUTING_DESIGN.md): where
 //! each one goes, what each bus sums, and when each node's output is
 //! computed so that every path reaches its bus in time.  Made and checked

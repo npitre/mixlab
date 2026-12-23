@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The position heard, against a device: the engine plays through a
 //! private PipeWire (its ALSA driver, as with a real card) to a fake
 //! device (tests/device/pcm_mixtest.c) whose playback pointer moves at
@@ -483,4 +486,35 @@ fn a_mix_slower_than_its_cycles_is_counted_late() {
     e.stop_output().unwrap();
     println!("late {late}, gaps {gaps}");
     assert!(late > 0, "a mix 20 times too slow, never late");
+}
+
+#[test]
+fn pipewire_stopping_is_seen_and_said() {
+    // The server killed while playing: the output is lost, starting it
+    // again says why it cannot, and an export still works
+    let _one = one_device();
+    let dir = tmp_dir("device-gone");
+    let Some(server) = server(&dir, SETUPS[0]) else {
+        println!("skipped: no test device here (see the_position_reported_is_the_one_a_device_plays)");
+        return;
+    };
+    let track = dir.join("bursts.wav");
+    write_wav24(&track, 1, RATE, 4 * RATE as u64, burst_sample);
+    let mut e = Engine::new(RATE, 64 << 20, 2.0, 2);
+    e.set_tracks(&[TrackSpec::new(track)]).unwrap();
+    e.start_output("mixtest-play", Some("mixtest-sink")).unwrap();
+    link();
+    e.play().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(e.output_running() && !e.output_lost());
+    drop(server);
+    let t0 = Instant::now();
+    while !e.output_lost() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the loss of PipeWire was not seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!e.output_running());
+    let said = e.start_output("mixtest-play", Some("mixtest-sink")).unwrap_err().to_string();
+    assert_eq!(said, "PipeWire is not running");
+    assert!(!e.output_running() && !e.output_lost());
 }

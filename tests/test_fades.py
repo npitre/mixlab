@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Fade-in and fade-out (mixlab/fades.py): MixLab's own effects, played by
 the engine as an amplitude with an envelope"""
 

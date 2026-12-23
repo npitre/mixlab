@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The plugin checker (mixlab-check-plugins) on LADSPA effects with known
 faults (mixengine/tests/plugins/faulty.c): every fault named, crashes and
 hangs included, the results merged into the file the effect browser

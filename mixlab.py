@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """MixLab - Accessible Text-Based DAW
 
 Main entry point for the MixLab application.
@@ -52,7 +55,10 @@ def main():
         sys.exit(f"mixlab: {e}")
 
     if args.list_outputs:
+        from mixlab.devices import pw_objects
         from mixlab.engine import choose_device, output_devices
+        if not pw_objects():
+            sys.exit("mixlab: PipeWire does not answer: is it running?")
         auto = choose_device("auto")
         for d in output_devices():
             mark = " (auto)" if d["name"] == auto else ""
@@ -62,7 +68,10 @@ def main():
         return
 
     if args.list_inputs:
+        from mixlab.devices import pw_objects
         from mixlab.engine import input_devices
+        if not pw_objects():
+            sys.exit("mixlab: PipeWire does not answer: is it running?")
         for d in input_devices(all_monitors=True):
             print(f"{d['label']}: {d['name']}")
         return

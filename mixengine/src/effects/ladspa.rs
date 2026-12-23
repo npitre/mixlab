@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! LADSPA plugin host
 //!
 //! Plugins are found by label in LADSPA_PATH (or the usual directories).

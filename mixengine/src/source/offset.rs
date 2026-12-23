@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A source shifted in time: a track's offset
 //!
 //! A positive offset delays the source (silence first), a negative one

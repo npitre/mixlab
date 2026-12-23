@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The project's sample rate changed (:sample-rate): the engine made anew
 at it, the position kept, a step of the history"""
 

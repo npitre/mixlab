@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net> */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
 /* A fake playback device for tests (tests/device.rs): an ALSA ioplug
  * plugin, played to by a private PipeWire through its ALSA driver.
  *

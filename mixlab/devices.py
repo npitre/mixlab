@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The audio devices of the machine, as PipeWire has them, and what MixLab
 does with each (the Devices view: docs/technical/DEVICES_DESIGN.md)"""
 

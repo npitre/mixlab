@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """A track's pieces, in a screen of their own: the track made of pieces
 lists them on one line of its screen, Enter there opens this list"""
 

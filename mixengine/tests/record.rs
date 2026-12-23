@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Recording (docs/technical/RECORDING_DESIGN.md): a take lands where it was played
 
 mod common;

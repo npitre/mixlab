@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Live tracks (monitoring, docs/technical/RECORDING_DESIGN.md): what the input
 //! gets, heard through a track as it comes in, stopped or playing
 

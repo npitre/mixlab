@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """GenericSelector - Reusable text input + filtered list mode
 
 This mode provides a text input field with a filtered list below it.

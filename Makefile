@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # MixLab: build the audio engine, run the tests, install, clean up.
 #
 #   make            build the engine (mixlab/mixengine.so points to it)
@@ -15,7 +18,7 @@
 #
 # The engine needs cargo (Rust), pkg-config, libclang (for bindgen) and
 # the development files of libFLAC, mpg123, lilv, Rubber Band, PipeWire
-# and libsystemd: see README.md, "Install".
+# and libdbus: see README.md, "Install".
 
 # Rust 1.75 or newer (Ubuntu 24.04's); CARGO=cargo-1.91, say, for another
 CARGO ?= cargo

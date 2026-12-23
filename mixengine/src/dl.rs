@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Libraries loaded when first used (dlopen): no build dependency, the
 //! feature only where the library is installed (LAME, Opus); also the
 //! functions only some versions of a linked library have (libFLAC's)

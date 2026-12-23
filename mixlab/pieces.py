@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """A track made of pieces: trimming, splicing and comping (see
 docs/technical/PIECES_DESIGN.md)
 

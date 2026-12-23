@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The CLAP host, with plugins built in (no library needed): a gain that
 //! delays its input by a latency its mode sets, mono (with a sidechain
 //! input) or stereo, and an instrument (not offered)

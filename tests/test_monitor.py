@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Monitor tracks (docs/technical/RECORDING_DESIGN.md, monitoring): the input heard
 as it comes in through a track, Shift+M; with the tests' synthetic input"""
 

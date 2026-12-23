@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The Python tests that failed in the last pytest run, one per line
 (from pytest's cache, .pytest_cache/v/cache/lastfailed): for make test,
 whose summary comes after the engine's tests' output."""

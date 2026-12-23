@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net> */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
 /* PipeWire (audio output), for bindgen: see build.rs and src/output.rs */
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/raw.h>

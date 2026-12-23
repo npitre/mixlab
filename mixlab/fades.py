@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Fade-in and fade-out: built-in effects of MixLab's own, which the
 engine plays as an amplitude with an envelope (see
 docs/technical/PIECES_DESIGN.md)

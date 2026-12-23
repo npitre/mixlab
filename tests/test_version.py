@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """MixLab's version: what mixlab --version says, and the engine crate's,
 the same (packages take it from there)"""
 
@@ -22,3 +25,13 @@ def test_the_engine_crate_has_the_same_version():
     crate = re.search(r'^version = "([^"]+)"', cargo, re.M).group(1)
     # (the crate's is semver: 1.0.0 for MixLab's 1.0)
     assert crate == __version__ or crate == f"{__version__}.0"
+
+
+def test_gentoos_package_has_the_crates_of_the_lock_file():
+    """Portage fetches the crates the ebuild lists, and builds offline"""
+    lock = (ROOT / "mixengine" / "Cargo.lock").read_text()
+    locked = {f"{name}@{version}" for name, version in
+              re.findall(r'^name = "(.+)"\nversion = "(.+)"', lock, re.M) if name != "mixengine"}
+    ebuild = (ROOT / "packaging" / "mixlab.ebuild").read_text()
+    listed = re.search(r'^CRATES="\n(.*?)^"', ebuild, re.M | re.S).group(1).split()
+    assert sorted(listed) == sorted(locked)

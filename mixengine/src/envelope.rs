@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Parameter envelopes: points joined by straight lines
 //!
 //! As ecasound's -klg: before the first point the value is the first

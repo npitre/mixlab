@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A real-time thread's rests: never so long at work that it is killed
 //!
 //! A real-time thread given its priority by RealtimeKit comes with a

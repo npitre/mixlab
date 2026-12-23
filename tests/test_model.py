@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The project model, without an interface nor an audio engine
 (tests/test_mixengine.py has the engine's): run with
 "python3 -m pytest tests" from the repo root

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The terminal: keys in, the screen out, and the loop between them
 
 MixLab's own, replacing prompt_toolkit (which did more than MixLab

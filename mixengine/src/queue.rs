@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Single-producer single-consumer queue between the control side and the
 //! real-time thread (lock-free, fixed capacity, no allocation when used).
 //! Values are moved through: commands to the real-time thread, replaced

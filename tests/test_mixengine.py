@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """MixEngineController (mixlab/engine.py): playback, seeks, loops, export,
 effects, playing backward.  They play to the silent output: no audio
 server needed."""

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Play part of a project through PipeWire, optionally looping.
 //!
 //!     cargo run --release --example play -- DIR START END SECONDS [loop] [DEVICE]

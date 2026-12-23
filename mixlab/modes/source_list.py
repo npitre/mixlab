@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """What lands in a bus, in a screen of its own: the bus's screen has one
 Sources line, Enter there opens this list"""
 

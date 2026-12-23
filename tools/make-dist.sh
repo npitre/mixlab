@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # The source tarball the packages are built from: dist/mixlab-VERSION.tar.gz
 # (make dist).  What is committed (git archive of HEAD: uncommitted
 # changes are left out, and said), plus the engine's Rust crates

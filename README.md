@@ -115,7 +115,7 @@ by very few people. Expect rough edges.
 - make, and Rust 1.75 or newer (cargo) to build MixLab's audio engine,
   with the C compiler it links with (gcc, usually installed with it).
 - The development files of libFLAC, mpg123, lilv, Rubber Band,
-  PipeWire and libsystemd, plus pkg-config and libclang (for Rust's bindgen).
+  PipeWire and libdbus, plus pkg-config and libclang (for Rust's bindgen).
 - For MP3 export, Opus export and Opus files: the LAME, libopusenc and
   libopusfile libraries.  MixLab works without them, and loads them
   only when they are needed.
@@ -133,7 +133,7 @@ Then install what it needs, and build it.  On Fedora:
 
 ```bash
 sudo dnf install make cargo pkgconf-pkg-config clang-devel \
-    flac-devel mpg123-devel lilv-devel rubberband-devel pipewire-devel systemd-devel \
+    flac-devel mpg123-devel lilv-devel rubberband-devel pipewire-devel dbus-devel \
     lame-libs libopusenc opusfile python3-pyyaml python3-soundfile python3-numpy
 make
 ```
@@ -143,7 +143,7 @@ on Debian 13:
 
 ```bash
 sudo apt install make cargo pkg-config libclang-dev \
-    libflac-dev libmpg123-dev liblilv-dev librubberband-dev libpipewire-0.3-dev libsystemd-dev \
+    libflac-dev libmpg123-dev liblilv-dev librubberband-dev libpipewire-0.3-dev libdbus-1-dev \
     libmp3lame0 libopusenc0 libopusfile0 python3-yaml python3-soundfile python3-numpy
 make
 ```
@@ -175,6 +175,10 @@ To install it as a package instead, `make rpm` (Fedora) or `make deb`
 install dist/mixlab-*.rpm` or `sudo apt install ./dist/mixlab_*.deb`
 installs it.  This needs the packaging tools: `rpm-build` on Fedora,
 `dpkg-dev` and `debhelper` on the others.
+
+On Gentoo, `emerge` builds and installs it from
+[packaging/mixlab.ebuild](packaging/mixlab.ebuild), whose first lines
+say how.
 
 After updating MixLab, run `make` again, then `make install` as before
 (with `sudo` for an install in /usr/local). `make uninstall` removes the

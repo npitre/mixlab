@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Decode an audio file with the engine's own decoders and print its
 //! format and an MD5 of its samples as 24-bit integers (little-endian,
 //! interleaved: the same as FLAC's MD5), to compare with other tools.

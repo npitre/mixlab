@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Decoded-audio cache: rows of pages, decoder scheduling and eviction
 //!
 //! See docs/technical/ENGINE_DESIGN.md, "Disk streaming and cache".  Row r holds page

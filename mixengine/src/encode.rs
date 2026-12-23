@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The export's file formats: FLAC and WAV (16 or 24 bits, dithered or
 //! not when 16; WAV in 32-bit float too), MP3 (through LAME) and Opus
 //! (through libopusenc); LAME and libopusenc loaded when first used: no

@@ -2,6 +2,17 @@
 
 Newest first.
 
+## 1.2
+
+- MixLab no longer needs systemd: it builds and runs on distributions
+  without it, such as Gentoo with OpenRC.  Building it takes libdbus's
+  development files instead of libsystemd's (`libdbus-1-dev` on Ubuntu
+  and Debian, `dbus-devel` on Fedora).
+- A package for Gentoo: [packaging/mixlab.ebuild](packaging/mixlab.ebuild).
+- When PipeWire is not running, the project loads all the same and the
+  status line says why there is no sound: editing and exporting work,
+  and playing does as soon as PipeWire is started.
+
 ## 1.1
 
 - **A track can be cut into pieces.**  `x` on a track's screen cuts it

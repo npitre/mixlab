@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Pieces from the keyboard: cutting, trimming, splicing and comping a
 track on its screen, at the position heard (see pieces.py and
 docs/technical/PIECES_DESIGN.md)

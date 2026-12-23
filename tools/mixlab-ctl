@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """mixlab-ctl: talk to a running MixLab through its remote control socket
 (mixlab --control, or :control in MixLab).
 

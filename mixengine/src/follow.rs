@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! How late each device plays, as its driver has it
 //!
 //! Two devices run by one PipeWire driver do not drift apart, but where

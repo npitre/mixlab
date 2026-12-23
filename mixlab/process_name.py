@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The process's name, as top and ps show it (its "comm"): "python3"
 unless changed, since that is the program run"""
 

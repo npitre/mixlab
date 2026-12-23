@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Export: FLAC output identical to playback, cancellation; WAV, MP3,
 //! 16 bits and dither
 

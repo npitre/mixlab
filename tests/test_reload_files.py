@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The tracks' files stay open as the tracks change, and are opened again on
 :reload-files (docs/technical/ENGINE_DESIGN.md, disk streaming)"""
 

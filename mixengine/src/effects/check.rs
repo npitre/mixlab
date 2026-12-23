@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Checking an effect for faults: crashes, NaN or infinite output,
 //! blow-ups, silence, CPU cost (mixlab-check-plugins runs every effect of
 //! the catalog through this, each in a process of its own: a crashing or

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Run an audio file through an effect at its defaults, into a 32-bit
 //! float WAV, to compare the engine's plugin hosting with other hosts
 //! (tools/compare-plugin-hosts.py):

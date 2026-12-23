@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Mixing the tracks on several threads (src/parallel.rs): the same mix,
 //! bit for bit, as on one thread, through every way of playing and every
 //! change while playing; the helpers take part, and go away with their

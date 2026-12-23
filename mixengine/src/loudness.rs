@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Loudness and true peak of the exported mix (ITU-R BS.1770-4, as EBU
 //! R128 and the streaming services use them)
 //!

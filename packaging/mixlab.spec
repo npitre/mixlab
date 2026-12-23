@@ -4,7 +4,7 @@
 #   rpmbuild -bb packaging/mixlab.spec --define "_sourcedir $PWD/dist"
 
 Name:           mixlab
-Version:        1.1
+Version:        1.2
 Release:        1%{?dist}
 Summary:        Accessible digital audio workstation for the terminal
 
@@ -25,7 +25,7 @@ BuildRequires:  mpg123-devel
 BuildRequires:  lilv-devel
 BuildRequires:  rubberband-devel
 BuildRequires:  pipewire-devel
-BuildRequires:  systemd-devel
+BuildRequires:  dbus-devel
 BuildRequires:  python3
 # (%check runs mixlab --version, which reads PyYAML's module)
 BuildRequires:  python3-pyyaml
@@ -86,6 +86,9 @@ python3 mixlab.py --version
 %{_mandir}/man1/mixlab-check-plugins.1*
 
 %changelog
+* Wed Dec 23 2026 Nicolas Pitre <nico@fluxnic.net> - 1.2-1
+- MixLab 1.2: see CHANGES.md
+
 * Tue Dec 22 2026 Nicolas Pitre <nico@fluxnic.net> - 1.1-1
 - MixLab 1.1: see CHANGES.md
 

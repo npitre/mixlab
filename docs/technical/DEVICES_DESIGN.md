@@ -64,6 +64,20 @@ its own.
   started again 2 seconds later, or 10 seconds later if pw-dump could
   not be run at all.
 
+### When PipeWire is not running
+
+Only playing and recording need PipeWire: a project loads, is edited and
+is exported without it.  Loading one then says "no sound: PipeWire is not
+running" on the status line, and `:log` has it too.  Every play or take
+tries to start the output again, so starting PipeWire is enough: MixLab
+need not be restarted.
+
+PipeWire may also stop while MixLab runs.  The engine then sees its
+stream closed (`output_lost`): the playback stops where it is, the status
+line says so, and a take under way ends there and is kept.  The next play
+connects again, to the device wanted, with the input of a monitor track
+that is on.
+
 ## A device's details
 
 Enter on a device opens its details, a line each.  Enter on a line acts

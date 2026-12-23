@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Synthetic source for tests and benchmarks
 //!
 //! Sample n of channel c is a function of (c, n), so any misplaced sample

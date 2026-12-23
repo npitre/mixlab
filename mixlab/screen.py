@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The screen: what MixLab draws, and where the cursor goes
 
 A screen (a Mode) says what it shows as a View: regions of lines, each

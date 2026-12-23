@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! WAV reader: PCM 8/16/24/32-bit integer and 32/64-bit float,
 //! including WAVE_FORMAT_EXTENSIBLE; also the 64-bit variants of WAV for
 //! files past 4 GB (RF64, BW64 and Sony Wave64)

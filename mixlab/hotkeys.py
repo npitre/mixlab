@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Global hotkey handler for MixLab
 
 These hotkeys work in all modes unless the mode has a binding for that key.
@@ -152,7 +155,7 @@ class GlobalHotkeyHandler:
                                          backward=bool(repeating and controller.is_reversing),
                                          play=not repeating or controller.is_playing)
         if passage is None:
-            self.interface.notice("Cannot play (see :log)")
+            self.interface.notice(self.interface.controller.cannot_play())
             return True
         self.interface.quiet_status(self._repeat_text(passage))
         return True
@@ -201,7 +204,7 @@ class GlobalHotkeyHandler:
             return True
         reverse = self.interface.controller.toggle_reverse()
         if reverse is None:
-            self.interface.notice("Cannot play (see :log)")
+            self.interface.notice(self.interface.controller.cannot_play())
             return True
         self.interface.status_message = (("Playing backward" if reverse else "Playing forward")
                                          + self.interface.listening_note()
@@ -330,7 +333,7 @@ class GlobalHotkeyHandler:
                 self.interface.notice(
                     "Nothing to play yet: a adds a track, Shift+R records one"
                     if project is None or not project.tracks
-                    else "Cannot play: the audio engine is not running (see :log)")
+                    else controller.cannot_play())
         return True
 
     def _mute_current_track(self) -> bool:

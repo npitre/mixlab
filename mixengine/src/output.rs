@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Real-time output: a PipeWire playback stream, or a silent output
 //!
 //! The PipeWire stream runs the mixer in PipeWire's real-time thread
@@ -157,6 +160,18 @@ impl Output {
         }
     }
 
+    /// Whether its stream is gone: PipeWire stopped (or started again)
+    /// since.  Nothing calls the mixer any more.
+    pub fn lost(&self) -> bool {
+        match self {
+            Output::PipeWire(o) => {
+                let state = o.data.state.load(Ordering::SeqCst);
+                state == pw::PW_STREAM_STATE_ERROR || state == pw::PW_STREAM_STATE_UNCONNECTED
+            }
+            Output::Silent(_) => false,
+        }
+    }
+
     /// Stop it.  An error: PipeWire's thread may still run the callback
     /// (the slot stays active: its mixers are then kept, not freed).
     pub fn stop(self) -> Result<()> {
@@ -233,6 +248,9 @@ pub struct PwOutput {
 // The pointers are only used under the thread loop's lock, or by
 // PipeWire's threads
 unsafe impl Send for PwOutput {}
+
+/// What connecting gives when no PipeWire listens (Linux's errno)
+const EHOSTDOWN: i32 = 112;
 
 static PW_INIT: std::sync::Once = std::sync::Once::new();
 
@@ -487,6 +505,11 @@ impl PwOutput {
                 pw::pw_thread_loop_destroy(thread_loop);
                 if let Some(slot) = &slot {
                     slot.active.store(false, Ordering::SeqCst);
+                }
+                // (no server to connect to: MixLab tells this one apart, see
+                // engine.py, NO_PIPEWIRE)
+                if res == -EHOSTDOWN {
+                    bail!("PipeWire is not running");
                 }
                 bail!("PipeWire: cannot connect the stream ({res})");
             }

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Sample rate conversion, deterministic and seekable
 //!
 //! Polyphase windowed sinc.  The ratio out/in = L/M is exact; output frame

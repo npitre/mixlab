@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The real-time side: transport and mixing
 //!
 //! `Mixer::process` runs in the output's callback (or is called directly by

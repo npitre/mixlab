@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A feed: stereo frames from the mixer to another output, through a
 //! lock-free ring (one writer, the mixer's real-time thread; one reader,
 //! the other output's)

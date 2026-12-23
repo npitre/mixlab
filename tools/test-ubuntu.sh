@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Build MixLab and run its tests on Ubuntu 24.04, the baseline (its own
 # packages: cargo 1.75, PipeWire 1.0...), in a container (podman).
 #
@@ -26,7 +29,7 @@ FROM docker.io/library/ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     make cargo pkg-config libclang-dev \
-    libflac-dev libmpg123-dev liblilv-dev librubberband-dev libpipewire-0.3-dev libsystemd-dev \
+    libflac-dev libmpg123-dev liblilv-dev librubberband-dev libpipewire-0.3-dev libdbus-1-dev \
     python3-yaml python3-soundfile \
     python3-pytest python3-numpy python3-scipy \
     flac lame opus-tools libopusfile0 libopusenc0 ffmpeg cmt ca-certificates \

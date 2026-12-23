@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! LV2 plugin host, through lilv
 //!
 //! Plugins are found by URI.  Channels are mapped as for LADSPA: one

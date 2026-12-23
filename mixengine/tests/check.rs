@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The plugin check (effects::check) on LADSPA effects with known faults
 //! (tests/plugins/faulty.c).  The faults that take the process down
 //! (crash, hang, crash when freed) are the caller's to catch: see MixLab's

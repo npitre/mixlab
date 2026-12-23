@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Concurrency stress test: real decoder threads filling a small cache
 //! (constant eviction and buffer reuse) while the mixer runs flat out with
 //! random seeks and loops.  Every block played in full must hold exactly

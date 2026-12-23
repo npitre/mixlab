@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Command registry for command mode
 
 Provides a registry of all available commands that can be executed
@@ -310,7 +313,8 @@ class CommandRegistry:
         if interface.controller.play():
             interface.status_message = "Playing" + interface.listening_note()
         else:
-            interface.notice("Cannot play (no tracks loaded?)")
+            interface.notice("Cannot play (no tracks loaded?)" if not interface.controller.no_output
+                             else interface.controller.cannot_play())
 
     def _cmd_pause(self, interface: 'MixLabInterface'):
         interface.controller.pause()

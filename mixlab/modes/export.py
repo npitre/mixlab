@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Export: the export screen (its range, format and file: the project's
 export settings), then the screen shown while the mix is rendered"""
 

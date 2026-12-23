@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A start in a loop near the project's start, its priming reading back
 //! from the loop's end (sends ahead of the longest latency): the first
 //! pass as the second, once the loop wrapped.  (The start waits for those

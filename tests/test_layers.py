@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Stretches, scenes and their ramps (docs/technical/AUTOMATION_DESIGN.md)"""
 
 import sys

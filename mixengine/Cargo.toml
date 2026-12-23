@@ -1,6 +1,6 @@
 [package]
 name = "mixengine"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 # Ubuntu 24.04 (the baseline) has 1.75: the crate and its dependencies
 # build with it (tools/test-ubuntu.sh checks it)

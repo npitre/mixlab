@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A start spread over blocks (priming, then the pre-roll), changed while
 //! under way.  Spread only on a slow machine (a Raspberry Pi 5): on a fast
 //! one, all of it fits in a block and nothing is tested.

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Adjusting a number that is not an effect parameter (a device's volume,
 lag, card level), as an effect parameter is (modes/effect.py:
 ParamAdjustMode): applied at each step, ESC puts it back"""

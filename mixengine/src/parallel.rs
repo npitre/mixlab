@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Mixing the tracks on several threads (see Mixer::render)
 //!
 //! A block's tracks are independent until they are summed: each has its

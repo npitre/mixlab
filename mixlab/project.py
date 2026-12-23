@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Project and Track models for MixLab, and the project file they are
 saved to and loaded from (Project.save, Project.to_data, Project.from_data).
 

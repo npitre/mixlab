@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Linking parameters from the keyboard: Shift+L, and a whole track (the
 `:` list of the tracks view).  The groups themselves: links.py."""
 

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Controller for MixLab's audio engine (mixengine, in Rust)
 
 * The project model stays here; the engine gets each track's file and
@@ -45,7 +48,7 @@ from .project import SYSTEM_DEFAULT, Effect, EffectParameter, Project, Track
 
 # The engine's interface this code expects: mixengine's INTERFACE (see
 # mixengine/src/python.rs), raised with it
-ENGINE_INTERFACE = 29
+ENGINE_INTERFACE = 30
 
 
 def import_mixengine():
@@ -187,10 +190,16 @@ def output_devices() -> List[Dict[str, str]]:
 SILENT = "\0silent"
 
 
+# What the engine says when there is no PipeWire to connect to (see
+# output.rs)
+NO_PIPEWIRE = "PipeWire is not running"
+
+
 def choose_device(output: str) -> Optional[str]:
     """The PipeWire node to play to for an output setting ("": PipeWire's
     default; None: the silent output, no PipeWire at all, for "none";
     SILENT for "silent")"""
+    from .devices import pw_objects
     output = (output or "auto").strip()
     if output == "none":
         return None
@@ -205,6 +214,8 @@ def choose_device(output: str) -> Optional[str]:
     for d in devices:
         if output in (d["name"], d["description"], d.get("label")):
             return d["name"]
+    if not devices and not pw_objects():
+        raise RuntimeError(NO_PIPEWIRE)
     raise RuntimeError(f"no output device {output!r}; devices: "
                        + ", ".join(d["description"] for d in devices))
 
@@ -213,6 +224,7 @@ def choose_device(output: str) -> Optional[str]:
 ENDED = "ended"            # stopped at the end of the project
 EXHAUSTED = "exhausted"    # playing backward stopped: nothing cached before
 FORWARD = "forward"        # playing backward went forward: the mix changed
+NO_OUTPUT = "output"       # stopped: PipeWire is gone
 TAKE_ENDED = "take"        # a take that ended by itself (stopped, a seek, a write failed): see take_ended
 
 
@@ -971,6 +983,9 @@ class MixEngineController:
         # project's (see master_target); the PipeWire node played to
         self.output = output
         self._target: Optional[str] = None
+        # Why nothing can be heard (PipeWire not running), None if it can:
+        # tried again at the next play (see _ready)
+        self.no_output: Optional[str] = None
         # The input recorded from (a PipeWire source, "<sink>.monitor", ""
         # the default one, "none" a silent synthetic one), the one the
         # engine takes now, and the take being recorded: {"path",
@@ -1319,7 +1334,12 @@ class MixEngineController:
         # tuned; _repeat is forgotten above, so seeks would not end it)
         if self.engine.state().looping:
             self.engine.clear_loop()
-        target = self.master_target()
+        try:
+            target = self.master_target()
+        except RuntimeError as e:
+            if str(e) != NO_PIPEWIRE:
+                raise
+            target = ""             # (looked for again once it runs)
         if self.engine.output_running() and target != self._target:
             self._stop_output()
         self._target = target
@@ -1330,7 +1350,15 @@ class MixEngineController:
             try:
                 self._start_main(target)
             except RuntimeError as e:
-                raise RuntimeError(f"Audio output: {e}") from e
+                if str(e) != NO_PIPEWIRE:
+                    raise RuntimeError(f"Audio output: {e}") from e
+                # (all the rest works, exports among it)
+                if self.no_output is None:
+                    get_logger().warning(
+                        f"{e}: nothing can be played or recorded until it is started.  "
+                        "Editing and exporting work.")
+                self.no_output = str(e)
+                return
         # (a monitor track on, and a new engine: its input taken by that
         # engine, else the monitor track is on but silent)
         if self.monitoring() is not None and self._input_taken is None:
@@ -1348,7 +1376,35 @@ class MixEngineController:
             if target is not None:
                 get_logger().info(f"Playing to {target or 'the default output'}")
         self._output_fresh = True
+        self.no_output = None
         self._watch_outputs()
+
+    def _connect_output(self):
+        """The output started again after PipeWire was found missing or
+        went away: to the device wanted, looked for now, the input taken
+        again if a monitor track is on.  RuntimeError if it cannot be."""
+        self._stop_output()
+        if self._input_taken is not None:
+            # (its stream went with PipeWire too)
+            self.engine.stop_input()
+            self._input_taken = None
+        try:
+            target = self.master_target()
+            self._start_main(target)
+        except RuntimeError as e:
+            self.no_output = str(e)
+            raise
+        self._target = target
+        self.apply_routing()
+        if self.monitoring() is not None:
+            self._take_input()
+            self._set_frames(self.MONITOR_FRAMES)
+
+    def cannot_play(self) -> str:
+        """Why play() did nothing"""
+        if self.no_output:
+            return f"Cannot play: {self.no_output} (exporting works)"
+        return "Cannot play: the audio engine is not running (see :log)"
 
     def master_target(self) -> Optional[str]:
         """The PipeWire node the master mix plays to ("" PipeWire's
@@ -1362,7 +1418,9 @@ class MixEngineController:
         if mix is not None and mix.output_device:
             try:
                 return choose_device(mix.output_device)
-            except RuntimeError:
+            except RuntimeError as e:
+                if str(e) == NO_PIPEWIRE:
+                    raise
                 key = ("device", mix.output_device)
                 if key not in self._warned:
                     self._warned.add(key)
@@ -1958,7 +2016,18 @@ class MixEngineController:
     AT_END = 0.05     # seconds: playing from closer to the end starts over
 
     def _ready(self) -> bool:
-        return self.engine is not None and self.engine.output_running() and self._has_tracks()
+        """Whether it can play: the output started again if PipeWire was
+        not there, or went away, and is back"""
+        if self.engine is None or not self._has_tracks():
+            return False
+        if not self.engine.output_running():
+            try:
+                self._connect_output()
+            except RuntimeError as e:
+                if str(e) != NO_PIPEWIRE:       # (said when it was found so)
+                    get_logger().error(f"Audio output: {e}")
+                return False
+        return True
 
     def _started(self):
         """After a transport command: what the ticker compares with"""
@@ -2273,6 +2342,14 @@ class MixEngineController:
         whether it plays"""
         if self.engine is None or not self._has_tracks():
             return False
+        if self.engine.output_lost() and self.engine.state().playing:
+            # Nothing moves any more.  Stopped there (a take ends, below)
+            self._stop_output()
+            self.engine.stop()
+            self.no_output = "PipeWire closed the output"
+            get_logger().error("PipeWire stopped, or closed the output: playback stopped with it")
+            if self.on_event:
+                self.on_event(NO_OUTPUT)
         ended = None
         with self._take_lock:
             if self.recording is not None and self.take_ended is None:
@@ -2517,7 +2594,8 @@ class MixEngineController:
         if self._target is not None and not self.engine.output_running():
             # (it could not be started again earlier: nothing would play,
             # nor be recorded)
-            self._start_main(self._target)
+            self._connect_output()
+            self._take_input()
         if self._output_fresh and not self.is_playing:
             self._await_output_latency()
         self._output_fresh = False

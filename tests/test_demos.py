@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The demo projects (demos/): each one listed for make demos is there,
 exactly as MixLab saves it, its tracks in its audio folder.  The audio
 itself is not needed (make demos downloads it)."""

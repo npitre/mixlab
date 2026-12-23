@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The Devices view (docs/technical/DEVICES_DESIGN.md): the machine's outputs and
 inputs from pw-dump, what MixLab does with each"""
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Built-in effects, computed as ecasound's (same formulas, same float and
 //! double operations in the same order) so that both engines agree
 

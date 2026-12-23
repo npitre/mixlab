@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! MixLab audio engine (see docs/technical/ENGINE_DESIGN.md)
 
 /// A C string literal (`c"..."` needs Rust 1.77; the baseline, Ubuntu

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Stretches and scenes: values in force from one marker until another,
 fading in and out over what lies beneath them (docs/technical/AUTOMATION_DESIGN.md)
 

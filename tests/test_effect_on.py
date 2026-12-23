@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """An effect's on/off (project.Effect.on_parameter): automated as any
 parameter, off it lets what it gets through, as bypassed"""
 

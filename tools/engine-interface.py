@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Check that the engine built is this MixLab's (make install calls it).
 
     python3 tools/engine-interface.py ENGINE.so

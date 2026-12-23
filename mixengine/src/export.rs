@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Export: the mix rendered offline to a file (FLAC, WAV, MP3: encode.rs)
 //!
 //! Uses the same effect chains, run on the same block size with envelopes

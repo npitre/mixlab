@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """The documents' links lead somewhere: to files that exist, and to
 headings those files have.  The paths of documents named in the code
 exist too."""

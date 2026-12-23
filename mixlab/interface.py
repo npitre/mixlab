@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Interactive interface with proper container layout"""
 
 from pathlib import Path
@@ -214,6 +217,8 @@ class MixLabInterface:
         logger.info(f"Loaded project: {project.name} from {path}")
         self.status_message = f"Loaded: {project.name} ({project.track_count()} tracks)"
         self.status_message += monitor_said
+        if self.controller.no_output:
+            self.status_message += f"; no sound: {self.controller.no_output} (exporting works)"
         self.offer_recovery(path)
         return True
 
@@ -1507,6 +1512,8 @@ class MixLabInterface:
                                    "before it (Space plays forward)")
         elif kind == engine.FORWARD:
             self.status_message = "The mix changed: playing forward"
+        elif kind == engine.NO_OUTPUT:
+            self.status_message = "Stopped: PipeWire closed the output (Space tries again)"
         elif kind == engine.TAKE_ENDED:
             # (the playback stopped or jumped: the take ends there)
             self.call_from_thread(lambda: self.record_toggle(ended=True))

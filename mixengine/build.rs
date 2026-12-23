@@ -1,7 +1,10 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // C bindings generated from the system headers: libFLAC and libmpg123
 // (decoding, FLAC export), lilv (LV2 plugins), PipeWire (audio output,
 // with a few C helpers in pwshim.c, which also asks RealtimeKit through
-// libsystemd's D-Bus client).
+// libdbus).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -25,7 +28,7 @@ fn main() {
     let pw_flags = pkg_config_cflags("libpipewire-0.3");
     let mut shim = cc::Build::new();
     shim.file("pwshim.c");
-    for f in pw_flags.iter().chain(&pkg_config_cflags("libsystemd")) {
+    for f in pw_flags.iter().chain(&pkg_config_cflags("dbus-1")) {
         shim.flag(f);
     }
     shim.compile("pwshim");
@@ -34,7 +37,7 @@ fn main() {
     // yet, as in the unit tests' build)
     println!("cargo:rustc-link-lib=pipewire-0.3");
     // (RealtimeKit, asked over D-Bus: see pwshim.c)
-    println!("cargo:rustc-link-lib=systemd");
+    println!("cargo:rustc-link-lib=dbus-1");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     bindgen::Builder::default()
         .header("wrapper.h")

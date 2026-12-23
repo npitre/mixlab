@@ -9,7 +9,7 @@ follows the list; it asks that their notices go with the program.  The
 Unicode tables have a license of their own, after it.
 
 The libraries the engine finds on the system (FLAC, mpg123, Rubber Band,
-PipeWire, lilv, libsystemd, LAME, libopusfile, libopusenc) are not part
+PipeWire, lilv, libdbus, LAME, libopusfile, libopusenc) are not part
 of MixLab: their notices come with them.
 
 

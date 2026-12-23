@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """A track made of pieces (mixlab/pieces.py): made from a track, split,
 spliced, comped; what the export plays"""
 
@@ -652,7 +655,8 @@ def test_a_take_inserted_and_trimmed(ui, project_dir):
                                  "1.500 s later")
     tone = next(t for t in project.tracks if t.name == "Tone A")
     spans = [(pieces.span(p, resolve), p.file) for p in pieces.pieces(project, tone, resolve)]
-    assert [s for s, f in spans] == pytest.approx([(0.0, 2.0), (2.0, 3.5), (3.5, 7.5)])
+    # (flat: pytest.approx takes no tuples in a list since pytest 9)
+    assert [t for s, f in spans for t in s] == pytest.approx([0.0, 2.0, 2.0, 3.5, 3.5, 7.5])
     assert [f for s, f in spans] == ["a.wav", "again.wav", "a.wav"]
     # Its silence cut away: x at 2.5 s, then d d on the silent piece
     at(ui, 2.5)
@@ -667,7 +671,7 @@ def test_a_take_inserted_and_trimmed(ui, project_dir):
     manager.process_key('d')
     manager.process_key('d')
     spans = [pieces.span(p, resolve) for p in pieces.pieces(project, tone, resolve)]
-    assert spans == pytest.approx([(0.0, 2.0), (2.0, 3.0), (3.0, 7.0)])
+    assert [t for s in spans for t in s] == pytest.approx([0.0, 2.0, 2.0, 3.0, 3.0, 7.0])
     # (the take's own track muted, as the tests' Tone B: unheard)
     x = export(ui.controller, project_dir / "inserted.wav")
     assert dominant(x, 2.1, 2.9) == pytest.approx(660, abs=5)

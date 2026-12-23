@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Recording an input (overdubs, docs/technical/RECORDING_DESIGN.md)
 //!
 //! The input's real-time side (`Input::capture`, from a PipeWire capture

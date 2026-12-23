@@ -72,10 +72,10 @@ From a typical project, a concert recording of 21 tracks (25 channels),
   is no maturin.
 - Build dependencies (`mixengine/build.rs`, the Makefile):
   cargo, pkg-config, a C compiler (for `pwshim.c`, a few PipeWire
-  helpers and a RealtimeKit request through libsystemd's D-Bus client),
+  helpers and a RealtimeKit request through libdbus),
   clang (for bindgen, which generates the C bindings), and the
   development files of libFLAC, mpg123, lilv, Rubber Band, PipeWire and
-  libsystemd.
+  libdbus.
 - In-process: there is no protocol to design.  A crashing plugin takes
   MixLab down, which is acceptable with a handful of well-known
   plugins.
@@ -1113,7 +1113,7 @@ what the input got is not the project's, and is never played back.
   does nothing since PipeWire 1.0); module-rt acts only on PipeWire's own
   threads (since PipeWire 1.6 at least), so when it refuses, or with no
   output, RealtimeKit is asked directly over D-Bus (`pwshim.c`,
-  libsystemd's sd-bus).  An output stopping waits for a request in
+  libdbus).  An output stopping waits for a request in
   progress.  Through RealtimeKit the request is answered later: the helper
   waits (up to 1 s) to find itself real-time.  A track that panics (a bug)
   is counted done wherever it ran: the block ends as any other, then the

@@ -25,7 +25,7 @@ What it needs: make, cargo, pkg-config, a C compiler (Rust links with it, and
 it compiles a small PipeWire shim, `mixengine/pwshim.c`), libclang
 (for bindgen; Fedora: `clang-devel`), and the
 development files of libFLAC, mpg123, lilv, Rubber Band, PipeWire and
-libsystemd (the shim's RealtimeKit request; `mixengine/build.rs`).
+libdbus (the shim's RealtimeKit request; `mixengine/build.rs`).
 
 A change to what Python and the engine say to each other must raise two
 numbers, which are compared as the engine loads: `INTERFACE` in
@@ -74,6 +74,12 @@ install with `make install PREFIX=/usr`.  The packages land in
 - `packaging/mixlab.spec` is the RPM spec, and `debian/` holds the
   Debian packaging, at the top of the source tree where
   dpkg-buildpackage expects it.
+- `packaging/mixlab.ebuild` is Gentoo's package, for an overlay of one's
+  own; its first lines say how to install it.  Portage takes the version
+  from the name the file is given there, so a new version changes nothing
+  in it.  It builds from GitHub's archive of the release's tag and
+  fetches the Rust crates it lists, which must be those of
+  `mixengine/Cargo.lock`: `tests/test_version.py` checks that.
 - The version comes from `mixlab/__init__.py` (`mixlab --version` says
   it).  The engine crate has the same one, and `tests/test_version.py`
   checks that they agree.  A new version needs a section in CHANGES.md,
@@ -104,6 +110,9 @@ install with `make install PREFIX=/usr`.  The packages land in
   PipeWire's inline functions.  A new crate linked into the engine must
   be added to it, to the spec's License and to `debian/copyright`
   (`tests/test_notices.py` checks that the crates are named).
+- Each source file starts with two comment lines, its copyright and its
+  license, in the SPDX form that license tools read;
+  `tests/test_license_lines.py` checks new ones.
 - Debian's build compresses large documents, which would break their
   links to each other: `debian/rules` keeps the Markdown files as they
   are.
@@ -285,6 +294,7 @@ CHANGES.md                What each version changed, newest first
 Makefile                  make (the engine), make test, make clean,
                           make install, make dist, rpm and deb
 packaging/mixlab.spec     Fedora's package (see Packages)
+packaging/mixlab.ebuild   Gentoo's package (see Packages)
 debian/                   Debian's and Ubuntu's package
 man/                      The manual pages of the three commands
 mixengine/                The audio engine (Rust), built by

@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Download the demos' audio (make demos): each archive listed in
 # demos/demos.list, checked against its SHA-256, unpacked into
 # demos/NAME/audio beside the demo's project file.  A demo already

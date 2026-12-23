@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! What is heard now: the project position of the sound leaving the
 //! speakers, rather than of the frames being mixed
 //!
