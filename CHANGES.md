@@ -2,6 +2,41 @@
 
 Newest first.
 
+## 1.1
+
+- **A track can be cut into pieces.**  `x` on a track's screen cuts it
+  where you hear it.  Pieces are taken out, trimmed, moved or copied,
+  and listed in a screen of their own; each join is a crossfade that can
+  be heard alone, moved by ear and fitted.
+- **Comping:** `:comp` plays a passage from another take, `:comp-scene`
+  every passage where a scene is used, and `:insert-take` inserts a
+  whole take.
+- **The whole song rearranged:** `:cut-show` takes a passage out of every
+  track at once and `:copy-show` plays one again elsewhere, the markers
+  and their automation following.
+- **Fade in and Fade out**, two new effects, with a choice of curves, on
+  any track.
+- **An effect switched on and off along the song:** every effect added
+  to a track has an On parameter, which can be automated.
+- `:duplicate` makes a copy of a track, with its effects and values.
+- **Lessons**, step by step, for beginners: see
+  [docs/howto](docs/howto/README.md).
+- Less processor time and memory, above all for tracks mostly silent.
+- An export is a mono file when everything heard in it is mono.
+- A take from a stereo input is stereo: only its left side was recorded.
+- The first take of a session lands where it was played: it slid for its
+  first seconds.  Measure your inputs' latency again: one measured with
+  1.0 is a few ms off.
+- Two outputs at once (a singer's headphones, the speakers) stay in time
+  with each other: they were up to several ms apart, differently at each
+  start.  Measure your devices' lags again, all at once now.
+- A take goes on when the sound is interrupted (a busy computer): it
+  ended there.
+
+Projects made with 1.0 open as they were.  Don't open a project that has
+fades or pieces with 1.0: it plays every piece whole, and saving it there
+loses what makes the track one of pieces.
+
 ## 1.0
 
 - The first public release.  [README.md](README.md) says what MixLab

@@ -50,6 +50,12 @@ def flow_list_representer(dumper, data):
 yaml.add_representer(FlowList, flow_list_representer)
 
 
+def parameter_name(key):
+    """A parameter's name as a file gives it: On without quotes, written
+    by hand, is true to YAML"""
+    return ON if key is True else key
+
+
 class EffectParameter:
     """Parameter for an effect
 
@@ -89,7 +95,14 @@ class EffectParameter:
             # Get the first (and only) key-value pair
             name = next(iter(data.keys()))
             value = data[name]
-            return cls(name, value)
+            return cls(parameter_name(name), value)
+
+
+# An effect's on/off (see Effect.on_parameter): its last parameter
+ON = "On"
+# Effects without one: a fade, a send and the master limiter have their
+# own ways (a send its level), a track's own volume and pan are always on
+NOT_SWITCHED = ("limiter", "send", "fade-in", "fade-out")
 
 
 class Effect:
@@ -107,6 +120,10 @@ class Effect:
         # A send (effect_id "send"): the track_id of the bus it sends
         # a copy of what it gets to (see Project.set_send)
         self.target_id: Optional[int] = None
+        # A fade: its time and length (seconds) as last given to the
+        # engine (fades.envelope), to know where a piece's cut was when its
+        # length changes (pieces.keep_cut)
+        self.given: Optional[Tuple[float, float]] = None
 
     def add_parameter(self, name: str, value: float):
         """Add or update a parameter"""
@@ -121,13 +138,47 @@ class Effect:
                 return param
         return None
 
+    @property
+    def switchable(self) -> bool:
+        """Whether it has an on/off (On): any effect added to a chain but
+        a fade, a send, the limiter, and a plugin with an On of its own"""
+        if self.is_builtin or self.effect_id in NOT_SWITCHED:
+            return False
+        from .effects import own_param
+        return not own_param(self.effect_id, ON)
+
+    @property
+    def on_parameter(self) -> Optional['EffectParameter']:
+        """Its on/off: 1, on; 0, off (what it gets goes through, as
+        bypassed); automated as any parameter, so that it switches along
+        the song, where the bypass (as a mute) holds everywhere.  Its last
+        parameter; None if it has none."""
+        if not self.switchable or not self.parameters or self.parameters[-1].name != ON:
+            return None
+        return self.parameters[-1]
+
+    def ensure_on(self):
+        """Its on/off, on, if it is switchable and has none yet"""
+        if self.switchable and self.on_parameter is None:
+            self.parameters.append(EffectParameter(ON, 1.0))
+
+    @property
+    def engine_parameters(self) -> List['EffectParameter']:
+        """Its parameters as the effect has them (its on/off left out:
+        the engine has it apart)"""
+        on = self.on_parameter
+        return [p for p in self.parameters if p is not on]
+
     def to_dict(self):
         """Convert to dictionary for YAML serialization"""
+        # (its on/off only when not simply on: older files stay as they were)
+        on = self.on_parameter
         data = {
             'effect_id': self.effect_id,
             'name': self.name,
             'enabled': self.enabled,
-            'parameters': [p.to_dict() for p in self.parameters]
+            'parameters': [p.to_dict() for p in self.parameters
+                           if p is not on or p._base_value != 1.0]
         }
         if self.is_send and self.target_id is not None:
             data['bus'] = self.target_id
@@ -426,7 +477,8 @@ class Track:
     (`input`, its PipeWire node): what the input gets, heard as it comes
     in through the track's effects to where it goes, while it is on
     (`monitor`; see docs/technical/RECORDING_DESIGN.md, monitoring).  Saved with its
-    state; loaded off and muted (opening a project opens no input).
+    state; one saved on is loaded muted, so that opening a project does
+    not play the input back (turned on by MixLabInterface.load_project).
 
     A bus (`is_bus`) has no file either: what goes to it is summed, then
     its effects run on it (inserts, then volume and pan, as the mix
@@ -459,6 +511,11 @@ class Track:
         self.description = name  # Display name (what was 'name')
         self.file = None if bus else file
         self.bus = bus
+        # A bus whose sources are not in the tracks view, only on its own
+        # screen; and a track made of pieces, its sources (see pieces.py),
+        # always folded
+        self.folded = False
+        self.pieced = False
         # Where it goes: a bus's track_id, None for the mix track
         self.output_id: Optional[int] = None
         # Or a device of its own (a headphone mix): its PipeWire node name
@@ -485,6 +542,7 @@ class Track:
         self.input: Optional[str] = None
         self.monitor = False
         self.saved_monitor = False
+        self.saved_mute = False
         self.current_effect_idx = 0  # Currently selected effect (UI state, not saved to YAML)
 
         # Parent project reference (set when added to project)
@@ -505,6 +563,13 @@ class Track:
     @property
     def is_monitor(self) -> bool:
         return self.input is not None and not self.bus
+
+    @property
+    def ends_with_volume(self) -> bool:
+        """Its volume and pan end its chain (the mix track, a bus) rather
+        than its volume heading it (a track; a track made of pieces too,
+        its effects as they were before it was cut)"""
+        return self.is_mix or (self.is_bus and not self.pieced)
 
     @property
     def is_bus(self) -> bool:
@@ -605,11 +670,13 @@ class Track:
         limiter after them.
 
         The first of each in the chain becomes the track's own (the volume
-        moved to its place if it was elsewhere); missing ones are added.
+        moved to its place if it was elsewhere; on the mix track and a
+        plain bus, the last of each); missing ones are added.
         Both are kept (not deleted); further volume and pan effects are
-        ordinary effects.
+        ordinary effects.  A track made of pieces is a bus but keeps a
+        track's chain (its volume first: before a compressor, as it was).
         """
-        if not (self.is_mix or self.is_bus):
+        if not self.ends_with_volume:
             gain = next((e for e in self.effects if e.effect_id == 'gain'), None)
             if gain is None:
                 gain = Effect('gain', 'Volume/Gain')
@@ -627,6 +694,8 @@ class Track:
                 effect.is_builtin = False
             gain.is_builtin = pan.is_builtin = True
             self.effects = [gain] + rest
+            for effect in self.effects:
+                effect.ensure_on()
             return
         # The mix track and the buses: their volume and pan after the
         # inserts (the last of each: inserted volumes and pans come before
@@ -650,6 +719,8 @@ class Track:
             for effect in tail:
                 effect.is_builtin = True
             self.effects = self.effects + tail
+            for effect in self.effects:
+                effect.ensure_on()
             return
         limiter = next((e for e in self.effects if e.effect_id == 'limiter'), None)
         if limiter is None:
@@ -665,6 +736,8 @@ class Track:
         for effect in tail:
             effect.is_builtin = True
         self.effects = self.effects + tail
+        for effect in self.effects:
+            effect.ensure_on()
 
     def to_dict(self):
         """Convert to dictionary for YAML serialization
@@ -677,6 +750,12 @@ class Track:
         elif self.is_bus:
             data = {'track_id': self.track_id, 'description': self.description, 'bus': True,
                     'mute': self.mute}
+            if self.pieced:
+                data['pieced'] = True
+            elif self.folded:
+                data['folded'] = True
+            if self.takes:
+                data['takes'] = self._takes_data()
         elif self.is_monitor:
             data = {'track_id': self.track_id, 'description': self.description,
                     'input': self.input, 'monitor': 'on' if self.monitor else 'off',
@@ -691,8 +770,7 @@ class Track:
             if self.offset:
                 data['offset'] = round(self.offset, 6)
             if self.takes:
-                data['takes'] = [{'file': t['file'], 'offset': round(t['offset'], 6)}
-                                 for t in self.takes]
+                data['takes'] = self._takes_data()
         # (the system default: "device: ''", the mix track's not saved)
         if self.output_device is not None and (self.output_device or not self.is_mix):
             data['device'] = self.output_device
@@ -710,10 +788,13 @@ class Track:
 
         return data
 
+    def _takes_data(self) -> list:
+        return [{'file': t['file'], 'offset': round(t['offset'], 6)} for t in self.takes]
+
     @classmethod
     def from_dict(cls, data, restoring: bool = False):
         """Create Track from dictionary (restoring: a step of the history,
-        not a file: a monitor track as it was, not off and muted)
+        not a file: a monitor track as it was)
 
         Note: volume and pan are loaded from builtin effects (legacy format ignored)
         Note: automation is loaded from markers, not tracks
@@ -732,11 +813,14 @@ class Track:
             track_id=track_id,
             bus=bus,
         )
+        track.pieced = bus and data.get('pieced') is True
+        track.folded = track.pieced or (bus and data.get('folded') is True)
         if monitor:
-            # (loaded off and muted: see the class; its state as saved
-            # kept, for undo to bring back)
+            # (saved on: loaded muted, and turned on once the engine has
+            # the project: see the class)
             track.input = data['input']
             track.saved_monitor = data.get('monitor') == 'on'
+            track.saved_mute = data.get('mute') is True
             track.monitor = restoring and track.saved_monitor
         output = data.get('output')
         if isinstance(output, int) and not isinstance(output, bool) and not mix:
@@ -755,7 +839,7 @@ class Track:
             track.output_nowhere = False
             track.output_stem = data['stem'].strip()
 
-        track.mute = data.get('mute', False) or (monitor and not restoring)
+        track.mute = data.get('mute', False) or (track.saved_monitor and not restoring)
         offset = data.get('offset', 0.0)
         track.offset = float(offset) if isinstance(offset, (int, float)) and not mix else 0.0
         for take in data.get('takes') or []:
@@ -909,17 +993,25 @@ class Project:
         self.dirty = True
 
     def remove_track(self, track: Track) -> List[Automation]:
-        """Remove a track and all automations of its parameters
+        """Remove a track and all automations of its parameters; a track
+        made of pieces with its pieces, which are its sound
 
         Returns the removed automations.
         """
         removed = []
+        if track.pieced:
+            for piece in [t for t in self.file_tracks if self.output_of(t) is track]:
+                removed += self.remove_track(piece)
         for effect in track.effects:
             for param in effect.parameters:
                 for auto in list(param.automations):
                     auto.remove()
                     removed.append(auto)
         self._drop_values(track=track)
+        bus = self.folded_into(track)
+        if bus is not None and bus.pieced and track.takes:
+            # (a piece: when its takes were recorded, its track's to keep)
+            bus.takes = bus.takes + track.takes
         if track in self.tracks:
             self.tracks.remove(track)
             # (what went to a bus deleted goes where the bus went; the
@@ -969,6 +1061,26 @@ class Project:
             return None
         dest = self.get_track_by_id(track.output_id)
         return dest if dest is not None and dest.is_bus else None
+
+    def track_number(self, track: Track) -> Optional[int]:
+        """A track's number as the tracks view shows it: its row among the
+        tracks shown there (from 1); None for one a folded bus gathers"""
+        if track not in self.tracks or self.folded_into(track) is not None:
+            return None
+        shown = [t for t in self.tracks if self.folded_into(t) is None]
+        return shown.index(track) + 1
+
+    def folded_into(self, track: Track) -> Optional[Track]:
+        """The folded bus a track goes to, whose screen shows it instead
+        of the tracks view (None: shown there)"""
+        bus = self.output_of(track)
+        return bus if bus is not None and bus.folded else None
+
+    def track_count(self) -> int:
+        """How many tracks and buses there are, to say it: a track made of
+        pieces counts as one, not as many as its pieces (tracks inside)"""
+        buses = {t.track_id for t in self.tracks if t.pieced}
+        return sum(1 for t in self.tracks if t.output_id not in buses)
 
     def send_target(self, effect: Effect) -> Optional[Track]:
         """The bus a send sends to (None: none)"""
@@ -1350,6 +1462,7 @@ class Project:
                     effect_ramp = effect_data.get('ramp_period', track_ramp)
                     effect_side = effect_data.get('side', track_side)
                     for param_name, param_data in (effect_data.get('params') or {}).items():
+                        param_name = parameter_name(param_name)
                         param = effect.get_parameter(param_name)
                         if not param:
                             continue
@@ -1488,21 +1601,31 @@ class Project:
         with it)"""
         path = Path(path).absolute()
 
-        # Saving to another directory: keep relative track paths valid
-        # (applied to the tracks only once the file is written: a failed
-        # save-as must not leave them relative to a directory not used)
+        # Saving to another directory: keep relative track paths valid; a
+        # file inside the project's directory is stored relative to it (one
+        # added, or a take recorded, before the project had a file), so
+        # that the directory can be moved whole.  (Applied to the tracks
+        # only once the file is written: a failed save-as must not leave
+        # them relative to a directory not used.)
         old_dir = self.filepath.parent if self.filepath else Path.cwd()
-        files = [track.file for track in self.tracks]
-        if path.parent != old_dir:
-            files = [f if f is None or Path(f).is_absolute()
-                     else os.path.relpath(old_dir / f, path.parent) for f in files]
+
+        def stored(f):
+            if f is None:
+                return f
+            if Path(f).is_absolute():
+                try:
+                    return str(Path(f).relative_to(path.parent))
+                except ValueError:
+                    return f
+            if path.parent != old_dir:
+                return os.path.relpath(old_dir / f, path.parent)
+            return f
+
+        files = [stored(track.file) for track in self.tracks]
         # (the takes' files likewise, while the data is made)
         old_takes = [t.takes for t in self.tracks]
-        if path.parent != old_dir:
-            for t in self.tracks:
-                t.takes = [dict(x, file=x['file'] if Path(x['file']).is_absolute()
-                                else os.path.relpath(old_dir / x['file'], path.parent))
-                           for x in t.takes]
+        for t in self.tracks:
+            t.takes = [dict(x, file=stored(x['file'])) for x in t.takes]
         try:
             data = self.to_data(current_position, files)
         finally:
@@ -1730,9 +1853,11 @@ class Project:
                 scene = project.scene_named(str(st['scene'])) if st.get('scene') else None
                 stretch = Stretch(marker, end, scene)
                 if reuse is not None:
-                    stretch = _refreshed(next((st for st in reuse.stretches
-                                               if st.start is marker and st.end is end
-                                               and st.scene is scene), None), stretch)
+                    # (each taken once: two may be alike but for their values)
+                    old = next((o for o in reuse.stretches
+                                if o.start is marker and o.end is end and o.scene is scene
+                                and not any(o is s for s in project.stretches)), None)
+                    stretch = _refreshed(old, stretch)
                 stretch.entry = Ramp.from_dict(st.get('entry'))
                 stretch.exit = Ramp.from_dict(st.get('exit'))
                 project._load_values(stretch, st.get('automations'))
@@ -1811,10 +1936,12 @@ def _refreshed(old, new):
     """old, given new's values (new itself if old is None)"""
     if old is None or old is new:
         return new
-    keep = {k: old.__dict__[k] for k in _KEPT.get(type(old).__name__, ()) if k in old.__dict__}
-    old.__dict__.clear()
-    old.__dict__.update(new.__dict__)
-    old.__dict__.update(keep)
+    # (never without its values: the display and the audio's thread may be
+    # reading it)
+    keep = [k for k in _KEPT.get(type(old).__name__, ()) if k in old.__dict__]
+    old.__dict__.update({k: v for k, v in new.__dict__.items() if k not in keep})
+    for k in [k for k in old.__dict__ if k not in new.__dict__ and k not in keep]:
+        del old.__dict__[k]
     return old
 
 

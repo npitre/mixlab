@@ -271,7 +271,10 @@ links:
   - a missing required key: a marker's `number`, `name` or `time`, an
     effect's `effect_id` or `name`, or a file track's `file`;
   - a value that should be a number and isn't, such as a marker's time
-    or an automation's value.
+    or an automation's value;
+  - a `sample_rate` that is not a whole number from 8000 to 384000;
+  - a track whose audio file is missing or cannot be read. The log then
+    names the files.
 - **Defaults are left out when saving** for most optional keys. The
   sections below say which.
 
@@ -292,8 +295,8 @@ links:
 | Key | What it holds | Default |
 |-----|---------------|---------|
 | `name` | The project's name. | `Untitled` |
-| `sample_rate` | The rate in Hz at which the mix runs and plays. Exports use it unless `export` gives a rate of their own. Track files at other rates are resampled. MixLab sets it from the first file added to a new project. `:sample-rate` and the master mix's Sample rate line change it. | 44100 |
-| `format` | Kept for older versions of MixLab and otherwise unused. MixLab writes `s24_le`. The export's format is set in `export`. | `s24_le` |
+| `sample_rate` | The rate in Hz at which the mix runs and plays. Exports use it unless `export` gives a rate of their own. Track files at other rates are resampled. MixLab sets it from the first file added to a new project. `:sample-rate` and the master mix's Sample rate line change it. It is a whole number from 8000 to 384000. | 44100 |
+| `format` | Kept for older versions of MixLab and otherwise unused. MixLab writes back what it read. The export's format is set in `export`. | `s24_le` |
 | `current_position` | Where playback was when the project was saved. Loading the project goes back there. | 0 |
 | `automation_defaults` | The defaults for automations and stretches, described below. | |
 | `export` | The export screen's settings, described below. This key is left out while they are all at their defaults. | |
@@ -358,14 +361,23 @@ There are four kinds of track, told apart by their keys:
 
 | Key | What it holds | Default |
 |-----|---------------|---------|
-| `file` | The audio file's path. A relative path starts from the folder of the project file. MixLab writes relative paths when it can, and a save to another folder rewrites them so that they still lead to the same files. | |
+| `file` | The audio file's path. A relative path starts from the folder of the project file. A save writes the path of a file inside the project's folder relative to it, so that the folder can be moved whole. An absolute path to a file elsewhere stays as it is. A save to another folder rewrites the relative paths so that they still lead to the same files. | |
 | `offset` | Where the file starts in the project, in seconds. A positive offset starts it that much later, with silence before. A negative offset leaves out the file's first seconds. It is left out when 0. | 0 |
-| `takes` | The takes recorded for this track: a list of mappings, each with a `file` and an `offset`. A recorded track lists the take it was made from. This prepares the choice among several takes, which is planned. It is left out when empty. | |
+| `takes` | The takes recorded for this track: a list of mappings, each with a `file` and an `offset`. A recorded track lists the take it was made from. A track made of pieces lists those of its pieces taken out. When a passage is played from another file (`:comp`), a file listed here plays at the offset given here, the time it was recorded. It is left out when empty. | |
 
 ### Buses
 
-A bus has `bus: true` and `mute`. A bus has no `file`, `offset` or
-`takes`.
+A bus has `bus: true` and `mute`. It has no `file` nor `offset`, and
+has `takes` only if it is made of pieces.
+
+`folded: true` keeps the tracks that go to it out of the tracks view:
+they are listed only in a screen opened from the bus's own (its Sources
+line). It is left out when false.
+
+`pieced: true` makes it a track made of pieces (see
+[PIECES_DESIGN.md](PIECES_DESIGN.md)): the file tracks going to it are
+its pieces. It is always folded, and `folded` is not written for it.
+Its pieces are listed in a screen opened from its Pieces line.
 
 ### Monitor tracks
 
@@ -374,10 +386,10 @@ A bus has `bus: true` and `mute`. A bus has no `file`, `offset` or
 | `input` | The PipeWire node name of the input device. |
 | `monitor` | `'on'` or `'off'`: whether the track was switched on when the project was saved. |
 
-Opening a project never opens an input by itself. A monitor track is
-always loaded switched off and muted, whatever the file says. Undo still
-knows the saved state, so that undoing back to it switches the track on
-again.
+A monitor track saved on is switched on again when the project is
+opened, but muted, whatever `mute` says, so that opening a project never
+plays an input back by itself. Undo then unmutes it, unless it was saved
+muted. One saved off is loaded as saved.
 
 ### Where a track goes
 
@@ -389,9 +401,9 @@ then `output`.
 | Key | Where the track goes |
 |-----|----------------------|
 | `output: N` | To the bus whose `track_id` is N. An output that names no bus, or that would make a loop, goes back to the master mix when the file is loaded. |
-| `output: nowhere` | Nowhere. This is for a bus that the master mix sends to: the bus plays only where its sends go. |
+| `output: nowhere` | Nowhere. This is for a bus that the master mix sends to: it is not heard until it is given a device. |
 | `device` | To an output device of its own, given by its PipeWire node name: a headphone mix, for example. An empty string means the system's default device. `device_label` holds the name shown for it, and is optional. |
-| `stem` | To a file of its own when the project is exported, instead of into the mix. The value is the file's name, which goes beside the export's file. It cannot contain a slash or be `.` or `..`. |
+| `stem` | To a file of its own when the project is exported, instead of into the mix. The value is the file's name, which goes beside the export's file. It cannot contain a slash or a backslash, nor be `.` or `..`. |
 
 The master mix always goes to a device. Its `device` is written only
 when it is not the system's default, and it has no `output` or `stem`.
@@ -410,10 +422,14 @@ Each effect in a track's `effects` list is a mapping:
 
 ### Effect ids
 
-- **Built-in effects** have a plain name: `gain`, `pan`, `amplitude`,
-  `lowpass`, `highpass`, `clip`, `truepeak-limiter`, `time-delay` and
-  `send`. `limiter` is the master mix's limiter, and only the master
-  mix has one.
+- **Built-in effects** have a plain name: `gain`, `pan`, `mono`,
+  `amplitude`, `lowpass`, `highpass`, `clip`, `truepeak-limiter`,
+  `time-delay`, `fade-in`, `fade-out` and `send`. `limiter` is the
+  master mix's limiter, and only the master mix has one.  A fade's
+  parameters are `starts-at` (a fade-in) or `ends-at` (a fade-out), in
+  seconds of the project, `length-ms`, and `curve`: 0 linear, 1 equal
+  power, 2 S-curve, 3 logarithmic, 4 parabolic.  Automations of a fade's
+  parameters have no effect.
 - **LADSPA plugins** are `ladspa:LABEL`, for example `ladspa:plate`.
 - **LV2 plugins** are `lv2:URI`.
 - **CLAP plugins** are `clap:ID`.
@@ -429,28 +445,44 @@ lowpass filter, or `Reverb time` for the plate reverb plugin. Every value
 is written as a number, including switches (0 or 1) and choices (the
 value of the choice).
 
-The parameters must be listed in the effect's own order, because MixLab
-passes them to the effect by position. A list that is too long is cut to
-the effect's number of parameters. A list that is too short has the
-missing parameters at their defaults.
+MixLab matches the parameters with the effect's own by their names, so
+their order in the file does not matter. A missing parameter takes its
+default. A parameter that the effect does not know is kept and saved
+again, but not used, and the log says so. When more than half of the
+names are unknown, MixLab leaves the list as it is and gives the effect
+the values by position.
+
+Every effect added to a chain (not a track's own volume and pan, a fade, a
+send or the limiter) has one more parameter, last, of MixLab's own: `On`,
+1 when it is on, 0 when it is off (what it gets goes through, as
+bypassed), in between while a ramp crossfades.  It is written only when it
+is not 1, and is 1 when missing.  Its automation is written as any
+parameter's, by its name.  In the file the name is written with quotes,
+`'On'`, there and in automations, because YAML reads it as the value true
+without them.  MixLab takes that value as the name `On` too.
+`enabled: false` (the bypass) turns the effect off everywhere, whatever
+`On` says.  A plugin with an `On` parameter of its own has none of
+MixLab's.
 
 ### The volume and pan of a track
 
 Every track has a volume (`gain`, with a `gain-db` parameter) and a pan
 (`pan`, with a `right-%` parameter from 0 to 100, where 50 is the
-centre). MixLab adds them when a file lacks them. Only the first `gain`
-and the first `pan` in the list play this role. Any further ones are
+centre). MixLab adds them when a file lacks them. When the list has
+several of them, one `gain` and one `pan` play this role: the first of
+each on a file track, a monitor track or a track made of pieces, and the
+last of each on the master mix and the other buses. The rest are
 ordinary effects.
 
-- On a file track or a monitor track, the volume comes first in the
-  chain, and MixLab moves it there when loading. The pan comes after it,
-  wherever it is in the list. Effects may go between them: for example,
-  a mono plugin on a mono track goes before the pan makes the sound
-  stereo.
-- On the master mix and on buses, the effects added to the chain come
-  first, followed by the volume and then the pan. The master mix ends
-  with its `limiter`, which has `ceiling-db` (a true peak level, -1 by
-  default) and `release-ms` (50 by default).
+- On a file track, a monitor track or a track made of pieces (`pieced:
+  true`), the volume comes first in the chain, and MixLab moves it there
+  when loading. The pan comes after it, wherever it is in the list.
+  Effects may go between them: for example, a mono plugin on a mono
+  track goes before the pan makes the sound stereo.
+- On the master mix and on the other buses, the effects added to the
+  chain come first, followed by the volume and then the pan. The master
+  mix ends with its `limiter`, which has `ceiling-db` (a true peak
+  level, -1 by default) and `release-ms` (50 by default).
 
 ### Sends
 
@@ -461,8 +493,10 @@ post-fader send. Its `bus` key names the bus by `track_id`.
 
 A send that names no bus, that names a track that is not a bus, or that
 would make a loop, goes nowhere after loading. A send in the master mix
-may only go to a bus that nothing else goes or sends to. The
-[routing design](ROUTING_DESIGN.md) gives the full rules.
+may only go to a bus that nothing else goes or sends to, and that sends
+nothing itself. If that bus has no device, its output becomes `nowhere`
+when the file is loaded. The [routing design](ROUTING_DESIGN.md) gives the
+full rules.
 
 ## Naming a parameter
 
@@ -496,10 +530,11 @@ skipped when loading, and the next save leaves it out.
 
 MixLab numbers the markers again when it loads a file. Marker 0 stays
 first, and the others are numbered by time, so markers added by hand may
-come in any order and with any numbers. A file without a marker 0 gets
-one named "Start" at time 0. Each key goes to one marker only: if several
-markers give the same key, the first one keeps it. A file that gives no
-key at all puts 0 on marker 0.
+come in any order and with any numbers. A marker named by default after
+its number, such as `Marker 7` for marker 7, is renamed to follow its new
+number. A file without a marker 0 gets one named "Start" at time 0. Each
+key goes to one marker only: if several markers give the same key, the
+first one keeps it. A file that gives no key at all puts 0 on marker 0.
 
 Within a file, stretches and the export settings refer to markers by the
 numbers that file gives them. MixLab writes the markers in time order,
@@ -541,11 +576,11 @@ them gives one, the parameter falls back to the defaults:
 
 A parameter that overrides nothing is written as `name: value`. A
 parameter that overrides something uses the long form, with `value` and
-the settings it overrides. When saving, MixLab moves each setting up to
-the highest level that all the parameters below it share, and it leaves
-out what equals the default.
-
-There are two types of automation:
+the settings it overrides. When saving, MixLab writes each setting at
+the highest level that all the parameters below it share. The side is an
+exception: it is written for the whole entry or for single parameters,
+never for an effect. A ramp or a side that equals the default is left
+out. The type is always written, and must be one of these two:
 
 - **`step`**: the parameter moves from the value in effect to the new
   value over `ramp_period` seconds. A ramp of 0 makes the change at
@@ -554,7 +589,9 @@ There are two types of automation:
   apply only to steps.
 - **`envelope`**: a point at the marker. The parameter moves in a
   straight line from the previous point to this one, so a series of
-  envelope automations draws a curve.
+  envelope automations draws a curve. The first one has no point before
+  it: the parameter keeps its base value until that marker, then takes
+  the point's value at once.
 
 An automation takes over where its ramp starts. If an earlier ramp is
 still under way at that moment, it stops where it is, and the new ramp
@@ -590,7 +627,7 @@ marker's `stretches` list:
 
 | Key | What it holds |
 |-----|---------------|
-| `until` | The number of the marker where the stretch ends, or `end` for the end of the project. |
+| `until` | The number of the marker where the stretch ends, or `end` for the end of the project, which is the default. |
 | `scene` | Optional. The name of the scene the stretch uses. |
 | `entry`, `exit` | Optional. The stretch's own ramps, each with `side` and `ramp`, both optional. |
 | `automations` | Optional. The stretch's own values, in the form of a marker's automations. They override the scene's values for the same parameters, or add to them. |
@@ -674,9 +711,13 @@ at the next save.
 
 - **Version 2**: scenes and stretches, `automation_defaults`, and the
   `side` of step ramps. Buses, sends, monitor tracks, outputs, stems,
-  takes, links and the export settings came later within version 2.
-  Each was added as optional keys that older versions of MixLab ignore,
-  so the version number did not change.
+  takes, links and the export settings came later within version 2. Each
+  was added as optional keys that older versions of MixLab ignore, so
+  the version number did not change. MixLab 1.1 added pieces (`pieced`),
+  `folded`, the fades and `On`. MixLab 1.0 opens such a file but does
+  not know the fades: every piece plays whole, and a save there drops
+  `pieced`, `folded` and the takes of a track made of pieces. It does not
+  know `On` either: an effect turned off that way plays.
 - **Version 1**: the `format` signature and the `version` number; tracks
   with stable `track_id` numbers and a `description`; built-in volume and
   pan; effect instance numbers; markers with their automations.

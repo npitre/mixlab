@@ -4,13 +4,13 @@
 #   rpmbuild -bb packaging/mixlab.spec --define "_sourcedir $PWD/dist"
 
 Name:           mixlab
-Version:        1.0
+Version:        1.1
 Release:        1%{?dist}
 Summary:        Accessible digital audio workstation for the terminal
 
 # MixLab; the Rust crates linked into its engine: memoffset (MIT), libc,
 # once_cell, pyo3, pyo3-ffi, unindent (MIT OR Apache-2.0)
-License:        GPL-3.0-or-later AND MIT AND (MIT OR Apache-2.0)
+License:        GPL-3.0-or-later AND MIT AND (MIT OR Apache-2.0) AND Unicode-3.0
 URL:            https://github.com/npitre/mixlab
 Source0:        mixlab-%{version}.tar.gz
 
@@ -75,7 +75,7 @@ make install PREFIX=%{_prefix} DESTDIR=%{buildroot}
 python3 mixlab.py --version
 
 %files
-%license COPYING
+%license COPYING NOTICES
 %{_bindir}/mixlab
 %{_bindir}/mixlab-ctl
 %{_bindir}/mixlab-check-plugins
@@ -86,5 +86,8 @@ python3 mixlab.py --version
 %{_mandir}/man1/mixlab-check-plugins.1*
 
 %changelog
+* Tue Dec 22 2026 Nicolas Pitre <nico@fluxnic.net> - 1.1-1
+- MixLab 1.1: see CHANGES.md
+
 * Sun Dec 20 2026 Nicolas Pitre <nico@fluxnic.net> - 1.0-1
 - First package

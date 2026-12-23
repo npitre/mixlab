@@ -160,9 +160,9 @@ fn a_tracks_offset_shifts_it_both_ways() {
     e.export(&out, None, &mut |_| true).unwrap();
     let mut s = mixengine::source::open(&out).unwrap();
     assert_eq!(s.frames(), frames - 600);
-    let (mut l, mut r) = (vec![0f32; 100], vec![0f32; 100]);
+    let mut l = vec![0f32; 100];
     s.seek(10_000).unwrap();
-    s.read(&mut [&mut l[..], &mut r[..]]).unwrap();
+    s.read(&mut [&mut l[..]]).unwrap();
     assert!((l[0] - v(10_600)).abs() < 2.0 / 8388608.0);
     assert!(e.take_errors().is_empty());
 }
@@ -178,13 +178,13 @@ fn engine_exports_flac() {
     assert_eq!(e.export(&out, None, &mut |_| true).unwrap().map(|r| r.clipped), Some(0));
     let mut s = mixengine::source::open(&out).unwrap();
     assert_eq!(s.frames(), 30_000);
-    let (mut l, mut r) = (vec![0f32; 1000], vec![0f32; 1000]);
+    // Mono: one channel, at -6 dB
+    assert_eq!(s.channels(), 1);
+    let mut l = vec![0f32; 1000];
     s.seek(20_000).unwrap();
-    s.read(&mut [&mut l[..], &mut r[..]]).unwrap();
-    // Mono: both sides at -6 dB
+    s.read(&mut [&mut l[..]]).unwrap();
     let want = (ramp24(0, 20_500) / 64) as f32 / 8388608.0 * mixengine::dsp::db_to_gain(-6.0);
     assert!((l[500] - want).abs() < 2.0 / 8388608.0);
-    assert_eq!(l[500], r[500]);
 }
 
 #[test]

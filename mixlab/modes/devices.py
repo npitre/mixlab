@@ -122,12 +122,11 @@ def format_text(device) -> str:
 def latency_text(interface, device) -> str:
     """An input's measured latency, as shown ("" if none): how late what
     it records comes back (the frames takes move by, earlier)"""
-    from ..engine import input_offset
+    from ..engine import OFFSET_RATE, input_offset
     frames = input_offset(device.name)
     if frames is None:
         return ""
-    rate = interface.project.sample_rate if interface.project else 48000
-    return f"{-1000 * frames / rate:.1f} ms measured"
+    return f"{-1000 * frames / OFFSET_RATE:.1f} ms measured"
 
 
 class DevicesView(TopView):
@@ -476,11 +475,12 @@ class DeviceInfoMode(Mode):
 
     def _record_from(self, name: str):
         from ..engine import save_chosen_input
-        self.interface.controller.set_input(name)
+        off = self.interface.controller.set_input(name)
         save_chosen_input(name)
         self._refresh()
         label = self.device.label if self.device.name == name else name
-        self.interface.status_message = f"Recording from {label} from now on"
+        self.interface.status_message = (f"Recording from {label} from now on"
+                                         + (f"; {off.name} turned off" if off else ""))
 
     def _microphone(self) -> Optional[str]:
         """The input recorded from, by node (the default one: the device it
@@ -503,26 +503,26 @@ class DeviceInfoMode(Mode):
         return f"{lag:.1f} ms after {output}, measured with {microphone}"
 
     def _calibration_text(self) -> str:
-        from ..engine import calibration
+        from ..engine import OFFSET_RATE, calibration
         microphone = self._microphone()
         frames = calibration(microphone).get(self.device.name) if microphone else None
         if frames is None:
             # (with the microphone recorded from now: others may have)
             return (f"not measured with {self._names.get(microphone, microphone)}"
                     if microphone else "not measured")
-        rate = self.interface.project.sample_rate if self.interface.project else 48000
-        return (f"{-frames * 1000 / rate:.1f} ms through it, with "
+        return (f"{-frames * 1000 / OFFSET_RATE:.1f} ms through it, with "
                 f"{self._names.get(microphone, microphone)}")
 
     def _calibrate_lag(self):
         """The microphone recorded from, next to this output: noise played
         here, how late it comes back; every output so measured with that
         microphone gets its lag, how much later than the quickest it plays
-        (engine.calibrate)"""
+        (engine.calibrate).  The project playing to other outputs too: all
+        at once, each its own noise (engine.measure_together)"""
         import threading
-        from ..engine import calibrate, measure_input_offset
+        from ..engine import calibrate_together, measure_input_offset, measure_together
         ctl = self.interface.controller
-        if self.busy:
+        if self.interface.measuring:
             self.interface.notice("Measuring: a moment")
             return
         if ctl.recording is not None:
@@ -535,33 +535,48 @@ class DeviceInfoMode(Mode):
         if not self._there():
             return
         output = self.device
+        others = self._played_with()
+        labels = {d.name: d.label for d in [output] + others}
         rate = self.interface.project.sample_rate if self.interface.project else 48000
-        self.busy = True
+        self.busy = self.interface.measuring = True
         self._progress = "the microphone next to it..."
         ctl.pause()
         # (the cursor kept on the line, where the progress shows)
-        self.interface.quiet_status(f"Measuring {output.label}: noise until it holds steady, "
-                                    "the microphone next to it...")
+        self.interface.quiet_status(
+            f"Measuring {' and '.join(labels.values())}: noise until "
+            + ("it holds steady, the microphone next to it..." if not others
+               else "they hold steady, the microphone next to them..."))
 
         def run():
             from .. import engine
+            def going(n, shift):
+                self.interface.call_from_thread(
+                    lambda: self._measuring(output.label, n, shift, rate))
+            measured, unsteady, error = {}, set(), None
             try:
-                frames, error = measure_input_offset(
-                    output.name, microphone, rate,
-                    progress=lambda n, shift: self.interface.call_from_thread(
-                        lambda: self._measuring(output.label, n, shift, rate))), None
-            except RuntimeError as e:
-                frames, error = None, str(e)
-            heard, drifting = engine.last_heard_db, engine.last_drifting
+                if others:
+                    measured, unsteady = measure_together(
+                        list(labels), microphone, rate,
+                        progress=lambda n, shifts: going(n, shifts[output.name]))
+                else:
+                    frames = measure_input_offset(output.name, microphone, rate, progress=going)
+                    if frames is not None:
+                        measured = {output.name: frames}
+                    elif engine.last_drifting:
+                        unsteady = {output.name}
+            except Exception as e:      # (said; else measuring for good)
+                error = str(e) or type(e).__name__
+            frames = measured.get(output.name)
+            heard = engine.last_heard_db
 
             def done():
-                self.busy = False
+                self.busy = self.interface.measuring = False
                 if frames is None:
                     # (to be read: the cursor goes to the status line)
                     self.interface.status_message = f"{output.label}: " + (
-                        error if error else engine.not_found_text(heard, "next to it", drifting))
+                        error if error else engine.not_found_text(heard, "next to it", output.name in unsteady))
                     return
-                lags = calibrate(microphone, output.name, frames, rate)
+                lags = calibrate_together(microphone, measured, rate, alone=not others)
                 ctl._input_taken = None        # (its offset changed: taken anew)
                 ctl._apply_lags()
                 # (short, the line's width: the other outputs' lags, which
@@ -573,11 +588,30 @@ class DeviceInfoMode(Mode):
                     f"{output.label}: {-frames * 1000 / rate:.1f} ms, lag {lag:.1f} ms"
                     + (f" (cut to {top:.0f})" if lag > top else "")
                     + (f", {len(lags)} outputs measured" if len(lags) > 1 else ""))
+                unheard = [label for name, label in labels.items()
+                           if name not in measured and name not in unsteady]
+                moving = [label for name, label in labels.items() if name in unsteady]
+                if moving:
+                    self.interface.status_message = (
+                        f"{output.label}: measured, but {' and '.join(moving)} came back "
+                        "later or sooner each second: measure again")
+                elif unheard:
+                    # (to be read: only a part of what was asked)
+                    self.interface.status_message = (
+                        f"{output.label}: measured, but not {' or '.join(unheard)}: "
+                        "the microphone is to hear them all")
                 self.interface.refresh()
             self.interface.call_from_thread(done)
 
         self._thread = threading.Thread(target=run, daemon=True)
         self._thread.start()
+
+    def _played_with(self) -> list:
+        """The other outputs that the project plays to, there now"""
+        from ..devices import scan, with_users
+        outputs, _ = with_users(self.interface, *scan())
+        return [d for d in outputs if d.users and d.name != self.device.name
+                and d.state != "not there"]
 
     def _measuring(self, label: str, seconds: int, shift, rate: int):
         from ..engine import progress_text
@@ -612,7 +646,7 @@ class DeviceInfoMode(Mode):
         card when it has one (a headset, an interface: what loops back
         into it), else by the master mix's device"""
         from ..devices import scan
-        if self.busy:
+        if self.interface.measuring:
             self.interface.notice("Measuring: a moment")
             return
         if self.interface.controller.recording is not None:

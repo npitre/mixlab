@@ -212,6 +212,16 @@ impl Pool {
     /// another thread is running a job of this pool).  Returns once all
     /// are done; if one panicked, then panics as it did.
     pub fn run(&self, items: usize, run: &(dyn Fn(usize) + Sync)) {
+        self.run_with(items, run, &mut || false);
+    }
+
+    /// As run, the caller doing `own` work of its own as it comes: before
+    /// each item it takes, and while it waits for the helpers' (own says
+    /// whether it did any; work coming at the end is the caller's to do
+    /// after this returns).  If own panics, it is not called again, and
+    /// this panics as it did once all items are done.
+    pub fn run_with(&self, items: usize, run: &(dyn Fn(usize) + Sync),
+                    own: &mut dyn FnMut() -> bool) {
         let inner = &*self.inner;
         let sh = &*inner.shared;
         let serial = || {
@@ -240,12 +250,25 @@ impl Pool {
         for h in &inner.helpers {
             h.thread().unpark();
         }
-        while let Some(i) = sh.take(generation) {
+        // (its panic kept until every item is done: the helpers use the
+        // job, on this stack, and what it borrows)
+        let mut own_panic = None;
+        let mut own = || {
+            own_panic.is_none() && catch_unwind(AssertUnwindSafe(&mut *own)).unwrap_or_else(|p| {
+                own_panic = Some(p);
+                false
+            })
+        };
+        loop {
+            own();
+            let Some(i) = sh.take(generation) else { break };
             sh.run(i);
         }
         // (the items helpers took, being done)
         while (sh.done.load(Ordering::Acquire) as usize) < items {
-            std::hint::spin_loop();
+            if !own() {
+                std::hint::spin_loop();
+            }
         }
         sh.job.store(std::ptr::null_mut(), Ordering::Release);
         let panicked = sh.panicked.swap(false, Ordering::AcqRel);
@@ -253,6 +276,9 @@ impl Pool {
         if panicked {
             let p = sh.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
             resume_unwind(p.unwrap_or_else(|| Box::new("a mixing thread panicked")));
+        }
+        if let Some(p) = own_panic {
+            resume_unwind(p);
         }
     }
 }
@@ -615,6 +641,36 @@ mod tests {
         }
         assert!(panics > 0, "the caller never ran an item");
         assert!(pool.helped() > 0);
+    }
+
+    #[test]
+    fn a_panic_in_the_caller_s_own_work_waits_for_the_items() {
+        let pool = Pool::new(Some(3));
+        let mut panics = 0;
+        for _ in 0..20 {
+            let running = AtomicU32::new(0);
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                pool.run_with(32, &|_| {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    busy(300);
+                    running.fetch_sub(1, Ordering::SeqCst);
+                }, &mut || {
+                    if running.load(Ordering::SeqCst) > 0 {
+                        panic!("a bug, in a bus");
+                    }
+                    false
+                })
+            }));
+            assert_eq!(running.load(Ordering::SeqCst), 0);
+            assert!(!pool.inner.shared.busy.load(Ordering::SeqCst));
+            assert!(pool.inner.shared.job.load(Ordering::SeqCst).is_null());
+            panics += r.is_err() as u32;
+        }
+        assert!(panics > 0, "no helper ran beside the caller");
+        // (still sharing out work)
+        let before = pool.helped();
+        pool.run(64, &|_| busy(300));
+        assert!(pool.helped() > before);
     }
 
     #[test]

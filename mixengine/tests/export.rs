@@ -7,12 +7,13 @@ use std::process::Command as Cmd;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use common::tmp_dir;
+use common::{tmp_dir, write_wav24};
 use mixengine::cache::{Cache, Decoders, Layout, PAGE};
 use mixengine::dsp::LIMITER_LATENCY;
 use mixengine::effects::{self, Chain, EffectSpec};
 use mixengine::envelope::Envelope;
 use mixengine::encode::{Encoding, ExportFormat, Mp3Mode};
+use mixengine::engine::{Engine, TrackSpec};
 use mixengine::export::{ExportTrack, export, export_as};
 use mixengine::mixer::{BLOCK, Command, MASTER, Mixer, Status};
 use mixengine::queue;
@@ -105,10 +106,15 @@ fn export_tracks() -> Vec<ExportTrack> {
     }).collect()
 }
 
+/// A file's two sides (a mono one's: the same twice)
 fn read_flac(path: &std::path::Path) -> (Vec<f32>, Vec<f32>) {
     let mut s = source::open(path).unwrap();
-    assert_eq!(s.channels(), 2);
     let n = s.frames() as usize;
+    if s.channels() == 1 {
+        let mut m = vec![0f32; n];
+        assert_eq!(s.read(&mut [&mut m[..]]).unwrap(), n);
+        return (m.clone(), m);
+    }
     let (mut l, mut r) = (vec![0f32; n], vec![0f32; n]);
     assert_eq!(s.read(&mut [&mut l[..], &mut r[..]]).unwrap(), n);
     (l, r)
@@ -532,5 +538,193 @@ fn a_flac_export_takes_any_rate() {
         let s = mixengine::source::open(&out).unwrap();
         assert_eq!(s.sample_rate(), rate);
         assert!(s.frames().abs_diff(4800 * rate as u64 / 48000) <= 2, "{}", s.frames());
+    }
+}
+
+#[test]
+fn an_export_does_not_replace_a_track_s_file() {
+    let dir = tmp_dir("export_over");
+    let wav = dir.join("song.wav");
+    write_wav24(&wav, 1, 48000, 4800, |_, n| n as i32 * 100);
+    let before = std::fs::read(&wav).unwrap();
+    let mut e = Engine::new(48000, 64 << 20, 2.0, 2);
+    e.set_tracks(&[TrackSpec::new(&wav)]).unwrap();
+    let wav_format = ExportFormat { encoding: Encoding::Wav { bits: 24 }, dither: false };
+    // (by another way to the same file)
+    let other = dir.join("..").join(dir.file_name().unwrap()).join("song.wav");
+    for path in [&wav, &other] {
+        let said = e.file_job(None).unwrap().run_as(path, &wav_format, &mut |_| true)
+            .expect_err("refused").to_string();
+        assert!(said.contains("a track's file"), "{said}");
+    }
+    assert_eq!(std::fs::read(&wav).unwrap(), before);
+}
+
+#[test]
+fn a_monitor_track_is_silent_in_an_export() {
+    let dir = tmp_dir("export_live");
+    let wav = dir.join("song.wav");
+    write_wav24(&wav, 1, 48000, 48000, |_, n| ((n % 100) as i32 - 50) * 50_000);
+    let monitor = TrackSpec { effects: vec![EffectSpec::new("lowpass", &[800.0])],
+                              ..TrackSpec::live() };
+    let mut files = Vec::new();
+    for tracks in [vec![TrackSpec::new(&wav)], vec![monitor, TrackSpec::new(&wav)]] {
+        let mut e = Engine::new(48000, 64 << 20, 2.0, 2);
+        e.set_tracks(&tracks).unwrap();
+        // (at another rate too)
+        for rate in [48000, 44100] {
+            let path = dir.join(format!("{}-{rate}.flac", tracks.len()));
+            e.file_job(None).unwrap().at_rate(rate).run(&path, &mut |_| true).unwrap().unwrap();
+            files.push(std::fs::read(&path).unwrap());
+        }
+    }
+    assert!(files[0] == files[2] && files[1] == files[3], "the same export without it");
+}
+
+/// The channels of a file
+fn channels_of(path: &std::path::Path) -> usize {
+    source::open(path).unwrap().channels()
+}
+
+#[test]
+fn the_file_is_mono_when_all_that_is_heard_in_it_is() {
+    use mixengine::engine::{BusSpec, Output};
+    let dir = tmp_dir("export_mono");
+    let (one, two) = (dir.join("one.wav"), dir.join("two.wav"));
+    write_wav24(&one, 1, 48000, 24000, |_, n| ((n % 100) as i32 - 50) * 50_000);
+    write_wav24(&two, 2, 48000, 24000, |c, n| ((n % (90 + 20 * c as u64)) as i32 - 50) * 40_000);
+    let fx = |kind: &str, v: &[f32]| vec![EffectSpec::new(kind, v)];
+    let track = |path: &std::path::Path, effects: Vec<EffectSpec>| TrackSpec { effects, ..TrackSpec::new(path) };
+    let send = |bus: usize| {
+        let mut s = EffectSpec::new("send", &[-6.0]);
+        s.bus = Some(bus);
+        s
+    };
+    let to_bus = |mut t: TrackSpec| { t.output = Output::Bus(0); t };
+    let to_stem = |mut t: TrackSpec| { t.output = Output::Stem("stem".into()); t };
+    let muted = |mut t: TrackSpec| { t.mute = true; t };
+    let bus = |effects: Vec<EffectSpec>| BusSpec { effects, ..Default::default() };
+    let pan = |v: f32| fx("pan", &[v]);
+    let mono = || track(&one, pan(50.0));
+    let stereo = || track(&two, Vec::new());
+    type Case = (&'static str, Vec<TrackSpec>, Vec<BusSpec>, Vec<EffectSpec>, usize);
+    let cases: Vec<Case> = vec![
+        ("mono tracks, centred", vec![mono(), mono()], vec![], vec![], 1),
+        ("one panned", vec![mono(), track(&one, pan(30.0))], vec![], vec![], 2),
+        ("a stereo file", vec![mono(), stereo()], vec![], vec![], 2),
+        ("a stereo file, muted", vec![mono(), muted(stereo())], vec![], vec![], 1),
+        ("a stereo file made mono", vec![mono(), track(&two, fx("mono", &[50.0, 50.0]))],
+         vec![], vec![], 1),
+        ("a monitor track", vec![mono(), TrackSpec::live()], vec![], vec![], 1),
+        ("a bus", vec![to_bus(mono()), mono()], vec![bus(pan(50.0))], vec![], 1),
+        ("a bus panned", vec![to_bus(mono()), mono()], vec![bus(pan(20.0))], vec![], 2),
+        ("a muted stereo file in a bus", vec![to_bus(mono()), muted(to_bus(stereo()))],
+         vec![bus(fx("lowpass", &[900.0]))], vec![], 1),
+        ("a send before a pan, to a bus alone heard",
+         vec![track(&one, [vec![send(0)], pan(50.0)].concat())], vec![bus(vec![])], vec![], 1),
+        ("a stereo track's send", vec![to_stem(track(&two, vec![send(0)]))],
+         vec![bus(vec![])], vec![], 2),
+        ("a muted stereo track's send", vec![mono(), muted(track(&two, vec![send(0)]))],
+         vec![bus(vec![])], vec![], 1),
+        ("stereo in a stem, mono in the mix", vec![mono(), to_stem(stereo())], vec![], vec![], 1),
+        ("the mix panned", vec![mono()], vec![], pan(40.0), 2),
+        ("the mix made mono", vec![stereo()], vec![], fx("mono", &[50.0, 50.0]), 1),
+        ("nothing heard", vec![muted(mono())], vec![], vec![], 2),
+    ];
+    let wav = ExportFormat { encoding: Encoding::Wav { bits: 32 }, dither: false };
+    for (what, tracks, buses, master, want) in cases {
+        let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+        e.set_tracks_and_buses(&tracks, buses).unwrap();
+        e.set_effects(MASTER, master).unwrap();
+        let out = dir.join("mix.wav");
+        let job = || e.file_job(None).unwrap();
+        let report = job().run_as(&out, &wav, &mut |_| true).unwrap().unwrap();
+        assert_eq!((report.channels, channels_of(&out)), (want, want), "{what}");
+        // What a stereo file would have held: both sides, the same when mono
+        let (l, r) = read_flac(&out);
+        for (stem, _, _, ch) in &report.stems {
+            assert_eq!((*ch, channels_of(stem)), (2, 2), "{what}: its stem");
+        }
+        let j = job();
+        let whole = dir.join("stereo.wav");
+        // (a silent stereo track more: the same mix, on two channels)
+        if want == 1 {
+            let mut more = tracks.clone();
+            more.push(TrackSpec { effects: fx("amplitude", &[0.0]), ..TrackSpec::new(&two) });
+            if what == "the mix made mono" {
+                continue;
+            }
+            let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+            e.set_tracks_and_buses(&more, j.buses.iter().map(|b| BusSpec {
+                effects: b.effects.clone(), mute: b.mute, output: b.output.clone() }).collect())
+                .unwrap();
+            let report = e.file_job(None).unwrap().run_as(&whole, &wav, &mut |_| true)
+                .unwrap().unwrap();
+            assert_eq!(report.channels, 2, "{what}");
+            assert!(read_flac(&whole) == (l, r), "{what}: not the same sound");
+        }
+    }
+}
+
+#[test]
+fn each_stem_is_mono_or_stereo_on_its_own() {
+    use mixengine::engine::Output;
+    let dir = tmp_dir("export_mono_stems");
+    let (one, two) = (dir.join("one.wav"), dir.join("two.wav"));
+    write_wav24(&one, 1, 48000, 24000, |_, n| ((n % 100) as i32 - 50) * 50_000);
+    write_wav24(&two, 2, 48000, 24000, |c, n| ((n % (90 + 20 * c as u64)) as i32 - 50) * 40_000);
+    let to = |path: &std::path::Path, output: Output| TrackSpec { output, ..TrackSpec::new(path) };
+    let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+    e.set_tracks(&[to(&one, Output::Stem("voice".into())), to(&two, Output::Stem("room".into())),
+                   to(&two, Output::Master)]).unwrap();
+    let out = dir.join("mix.flac");
+    let report = e.file_job(None).unwrap().run(&out, &mut |_| true).unwrap().unwrap();
+    assert_eq!((report.channels, channels_of(&out)), (2, 2));
+    let stems: Vec<_> = report.stems.iter().map(|s| (s.3, channels_of(&s.0))).collect();
+    assert_eq!(stems, [(1, 1), (2, 2)]);
+    assert_eq!(read_flac(&dir.join("voice.flac")).0, read_flac(&one).0);
+}
+
+#[test]
+fn a_mono_file_holds_the_same_sound_in_every_format() {
+    let dir = tmp_dir("export_mono_formats");
+    let wav = dir.join("one.wav");
+    write_wav24(&wav, 1, 48000, 96000, |_, n| ((n as f64 * 0.03).sin() * 3e6) as i32);
+    let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+    e.set_tracks(&[TrackSpec::new(&wav)]).unwrap();
+    let mut formats = vec![("a.flac", Encoding::Flac { bits: 24, level: 5 }, true),
+                           ("b.flac", Encoding::Flac { bits: 16, level: 8 }, true),
+                           ("c.wav", Encoding::Wav { bits: 16 }, true),
+                           ("d.wav", Encoding::Wav { bits: 24 }, false),
+                           ("e.wav", Encoding::Wav { bits: 32 }, false)];
+    if mixengine::encode::mp3_encoder().is_some() {
+        formats.push(("f.mp3", Encoding::Mp3(Mp3Mode::Cbr(320)), false));
+        formats.push(("g.mp3", Encoding::Mp3(Mp3Mode::Vbr(2)), false));
+    }
+    if mixengine::encode::opus_encoder().is_some() && source::opus_decoder() {
+        formats.push(("h.opus", Encoding::Opus { kbps: 160 }, false));
+        formats.push(("i.opus", Encoding::Opus { kbps: 510 }, false));
+    }
+    let (want, _) = read_flac(&wav);
+    for (name, encoding, dither) in formats {
+        let out = dir.join(name);
+        let report = e.file_job(None).unwrap()
+            .run_as(&out, &ExportFormat { encoding, dither }, &mut |_| true).unwrap().unwrap();
+        assert_eq!((report.channels, channels_of(&out)), (1, 1), "{name}");
+        let (got, _) = read_flac(&out);
+        assert_eq!(got.len(), want.len(), "{name}");
+        let (mut err, mut sig) = (0f64, 0f64);
+        for (x, y) in got.iter().zip(&want) {
+            err += ((x - y) as f64).powi(2);
+            sig += (*y as f64).powi(2);
+        }
+        let snr = 10.0 * (sig / err.max(1e-30)).log10();
+        assert!(snr > if name.ends_with("flac") || name.ends_with("wav") { 60.0 } else { 15.0 },
+                "{name}: {snr:.1} dB");
+        // Its loudness: what another meter reads in this mono file
+        if let (Some((lufs, _)), true) = (ffmpeg_ebur128(&out), name.starts_with(['a', 'c'])) {
+            let ours = report.loudness.integrated.unwrap();
+            assert!((ours - lufs).abs() <= 0.1, "{name}: {ours} vs ffmpeg {lufs}");
+        }
     }
 }

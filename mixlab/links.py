@@ -319,13 +319,14 @@ def to_data(project) -> list:
 def from_data(project, data):
     """Load the groups (after the tracks and every value), giving the
     members their first one's values; unknown parameters are skipped"""
+    from .project import parameter_name
     project.links = []
     for entry in data or []:
         members, own = [], set()
         for md in (entry or {}).get('members') or []:
             track = project.get_track_by_id(md.get('track_id'))
             effect = track.get_effect(md.get('effect_id'), md.get('instance')) if track else None
-            param = effect.get_parameter(md.get('param')) if effect else None
+            param = effect.get_parameter(parameter_name(md.get('param'))) if effect else None
             if param is None or any(m.param is param for m in members):
                 continue
             members.append(LinkMember(track, effect, param, float(md.get('a', 1.0)),

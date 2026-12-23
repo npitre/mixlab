@@ -148,7 +148,7 @@ fn opus_is_gapless_and_seeks_exactly() {
     let l: Vec<f32> = (0..frames).map(|n| sine48(0, n) as f32 / 8388608.0).collect();
     let r: Vec<f32> = (0..frames).map(|n| sine48(1, n) as f32 / 8388608.0).collect();
     let format = ExportFormat { encoding: Encoding::Opus { kbps: 160 }, dither: false };
-    let mut w = create(&path, 48000, frames, &format).unwrap();
+    let mut w = create(&path, 48000, 2, frames, &format).unwrap();
     // (in uneven chunks, as an export writes them)
     let mut at = 0;
     for chunk in [1000usize, 4096, 333].iter().cycle() {
@@ -501,7 +501,7 @@ fn an_opus_file_missing_a_page_keeps_what_follows_in_place() {
     let l: Vec<f32> = (0..frames).map(|n| sine48(0, n) as f32 / 8388608.0).collect();
     let r: Vec<f32> = (0..frames).map(|n| sine48(1, n) as f32 / 8388608.0).collect();
     let format = ExportFormat { encoding: Encoding::Opus { kbps: 160 }, dither: false };
-    let mut w = create(&whole, 48000, frames, &format).unwrap();
+    let mut w = create(&whole, 48000, 2, frames, &format).unwrap();
     w.write(&l, &r).unwrap();
     w.finish().unwrap();
     // A page in the middle taken out (a file damaged: Ogg pages start

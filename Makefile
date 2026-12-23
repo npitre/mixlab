@@ -94,7 +94,8 @@ install:
 	    echo "Nothing built yet: run make first (as yourself), then make install"; exit 1; }
 	@python3 tools/engine-interface.py $(ENGINE)
 	install -d $(DESTDIR)$(MIXLAB_LIB)/mixlab/modes $(DESTDIR)$(MIXLAB_LIB)/mixlab/widgets \
-	    $(MIXLAB_BIN) $(MIXLAB_DOC)/docs/technical $(MIXLAB_DOC)/demos $(MIXLAB_MAN)
+	    $(MIXLAB_BIN) $(MIXLAB_DOC)/docs/technical $(MIXLAB_DOC)/docs/howto $(MIXLAB_DOC)/demos \
+	    $(MIXLAB_MAN)
 	install -m 755 mixlab.py $(DESTDIR)$(MIXLAB_LIB)/
 	install -m 644 mixlab/*.py $(DESTDIR)$(MIXLAB_LIB)/mixlab/
 	install -m 644 mixlab/modes/*.py $(DESTDIR)$(MIXLAB_LIB)/mixlab/modes/
@@ -108,10 +109,11 @@ install:
 	    '$(MIXLAB_LIB)' > $(MIXLAB_BIN)/mixlab-check-plugins.new
 	chmod 755 $(MIXLAB_BIN)/mixlab-check-plugins.new
 	mv -f $(MIXLAB_BIN)/mixlab-check-plugins.new $(MIXLAB_BIN)/mixlab-check-plugins
-	install -m 644 README.md USAGE.md CHANGES.md COPYING $(MIXLAB_DOC)/
+	install -m 644 README.md USAGE.md CHANGES.md COPYING NOTICES $(MIXLAB_DOC)/
 	install -m 644 docs/*.md $(MIXLAB_DOC)/docs/
 	install -m 644 demos/README.md $(MIXLAB_DOC)/demos/
 	install -m 644 docs/technical/*.md $(MIXLAB_DOC)/docs/technical/
+	install -m 644 docs/howto/*.md $(MIXLAB_DOC)/docs/howto/
 	@# (the pages name the documents where they are installed)
 	for page in $(MAN_PAGES); do \
 	    sed 's|@DOCDIR@|$(PREFIX)/share/doc/mixlab|g' man/$$page > $(MIXLAB_MAN)/$$page && \

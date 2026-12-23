@@ -18,7 +18,7 @@ use crate::effects::{self, Buffers, Chain, EffectSpec, MAX_FRAMES, new_buffers};
 use crate::bail;
 use crate::error::{Error, Result};
 use crate::loudness::{Loudness, Meter};
-use crate::mixer::{offset_in, preroll_step, SOLO_NOTHING};
+use crate::mixer::{MASTER, offset_in, preroll_step, SOLO_NOTHING};
 use crate::routing::{Dest, Input, Ring, Routing, SendRoute, sends_of};
 use crate::source::Source;
 
@@ -29,11 +29,13 @@ const CHUNK: usize = 65536;
 pub struct ExportReport {
     /// Frames clipped (by the limiter's safety clip, or at full scale)
     pub clipped: u64,
+    /// The file's channels: 1 when all that is heard in it is mono, else 2
+    pub channels: usize,
     /// The file's loudness and peaks
     pub loudness: Loudness,
     /// The stems written (see Output::Stem): each one's file, frames
-    /// clipped (at full scale: no limiter), loudness
-    pub stems: Vec<(PathBuf, u64, Loudness)>,
+    /// clipped (at full scale: no limiter), loudness, channels
+    pub stems: Vec<(PathBuf, u64, Loudness, usize)>,
 }
 
 /// One track as exported
@@ -116,6 +118,49 @@ fn routing_of(tracks: &[ExportTrack], buses: &[ExportBus]) -> Result<(Routing, O
     Ok((routing, outs))
 }
 
+/// The channels of the export's file, and of each stem's: 1 when all that
+/// is heard there is mono (then both sides are the same), else 2.  Known
+/// from the tracks' files and the effects, before anything runs, as
+/// bus_channels; but what is muted counts for nothing here, since nothing
+/// unmutes it while the file is made.  The mix track's effects count: one
+/// giving two channels makes a stereo file, one giving one a mono file.
+fn file_channels(rt: &Routing, tracks: &[ExportTrack], buses: &[ExportBus], solo: Option<usize>,
+                 master: &[EffectSpec], devices: usize) -> (usize, Vec<usize>) {
+    let nt = tracks.len();
+    let muted = |node: usize| if node < nt { tracks[node].mute } else { buses[node - nt].mute };
+    // Each node's channels in, and out; the buses in order, what feeds
+    // one known before it
+    let mut into: Vec<usize> = tracks.iter().map(|t| t.source.channels()).collect();
+    into.resize(nt + buses.len(), 2);
+    let mut out: Vec<usize> = tracks.iter().zip(&into)
+        .map(|(t, &ch)| effects::chain_channels(&t.effects, ch)).collect();
+    out.resize(nt + buses.len(), 2);
+    for &b in &rt.order {
+        // (nothing heard going in: silence, as good as mono)
+        let mono = rt.inputs[b].iter().all(|input| match *input {
+            Input::Out(m) => muted(m) || out[m] == 1,
+            Input::Send(k) => {
+                let s = &rt.sends[k];
+                // (the mix track's: such a bus is in no file)
+                s.node != MASTER && (muted(s.node) || {
+                    let fx = if s.node < nt { &tracks[s.node].effects }
+                             else { &buses[s.node - nt].effects };
+                    effects::chain_channels(&fx[..s.fx.min(fx.len())], into[s.node]) == 1
+                })
+            }
+        });
+        into[nt + b] = if mono { 1 } else { 2 };
+        out[nt + b] = effects::chain_channels(&buses[b].effects, into[nt + b]);
+    }
+    let heard: Vec<usize> = match solo {
+        Some(s) => out.get(s).copied().into_iter().collect(),
+        None => rt.top.iter().filter(|&&n| !muted(n)).map(|&n| out[n]).collect(),
+    };
+    let mono = !heard.is_empty() && heard.iter().all(|&ch| ch == 1);
+    (effects::chain_channels(master, if mono { 1 } else { 2 }),
+     rt.outs.iter().skip(devices).map(|n| n.map_or(2, |n| out[n])).collect())
+}
+
 /// Where a stem goes: `name` beside the export's file, its extension
 pub fn stem_path(path: &Path, name: &str) -> PathBuf {
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
@@ -168,6 +213,14 @@ impl Rings {
         let sends: Vec<_> = routing.node_sends[node].iter()
             .map(|&k| (k, routing.sends[k].fx, Ring::new(capacity))).collect();
         Rings { out: if sends.is_empty() { None } else { Some(Ring::new(capacity)) }, sends }
+    }
+
+    /// Its sends gave silence for k frames (its track not processed)
+    fn silent(&mut self, k: usize) {
+        let zero = [0f32; MAX_FRAMES];
+        for (_, _, ring) in self.sends.iter_mut() {
+            ring.push(&zero[..k], &zero[..k]);
+        }
     }
 
     /// Note what a chain's sends gave in the k frames it just processed
@@ -278,14 +331,18 @@ fn render(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
           workers: usize, progress: &mut dyn FnMut(f64) -> bool)
           -> Result<Option<ExportReport>> {
     let total = end.saturating_sub(start);
-    let mut writer = crate::encode::create(part, rate, total, format)?;
-    let devices = routing_of(&tracks, buses)?.1.devices;
-    let mut stems = stem_parts.iter()
-        .map(|p| {
-            let meter = if format.integer() { Meter::new(rate) } else {
-                Meter::new(rate).keeping_overs()
-            };
-            Ok((crate::encode::create(p, rate, total, format)?, 0u64, meter))
+    let (routing, outs) = routing_of(&tracks, buses)?;
+    let devices = outs.devices;
+    let (channels, stem_channels) = file_channels(&routing, &tracks, buses, solo, master,
+                                                  devices.len());
+    let mut writer = crate::encode::create(part, rate, channels, total, format)?;
+    let mut stems = stem_parts.iter().zip(&stem_channels)
+        .map(|(p, &ch)| {
+            let mut meter = Meter::new(rate).with_channels(ch);
+            if !format.integer() {
+                meter = meter.keeping_overs();
+            }
+            Ok((crate::encode::create(p, rate, ch, total, format)?, 0u64, meter))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut limiter = Limiter::with_config(rate, effects::limiter_config(master));
@@ -300,7 +357,7 @@ fn render(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
     let integer = format.integer();
     let metering = std::thread::spawn(move || {
         let _ftz = crate::dsp::NoDenormals::new();
-        let mut meter = Meter::new(rate);
+        let mut meter = Meter::new(rate).with_channels(channels);
         if !integer {
             meter = meter.keeping_overs();
         }
@@ -331,10 +388,11 @@ fn render(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
     if !complete {
         return Ok(None);
     }
-    let mut report = ExportReport { clipped: clipped + limiter.clips, loudness, stems: Vec::new() };
-    for ((w, clips, meter), p) in stems.into_iter().zip(stem_parts) {
+    let mut report = ExportReport { clipped: clipped + limiter.clips, channels, loudness,
+                                    stems: Vec::new() };
+    for (((w, clips, meter), p), ch) in stems.into_iter().zip(stem_parts).zip(stem_channels) {
         w.finish()?;
-        report.stems.push((p.clone(), clips, meter.result()));
+        report.stems.push((p.clone(), clips, meter.result(), ch));
     }
     writer.finish()?;
     Ok(Some(report))
@@ -384,8 +442,19 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
     let mut routing = routing_of(&tracks, buses)?.0;
     let ntracks = tracks.len();
     let mut track_chains: Vec<Chain> = tracks.iter()
-        .map(|t| Chain::new(&t.effects, t.source.channels(), rate)).collect();
-    let mut bus_chains: Vec<Chain> = buses.iter().map(|b| Chain::new(&b.effects, 2, rate)).collect();
+        .map(|t| {
+            let mut c = Chain::new(&t.effects, t.source.channels(), rate);
+            c.window = t.source.window();
+            c
+        })
+        .collect();
+    let bus_ch = {
+        let ts: Vec<_> = tracks.iter().map(|t| (t.source.channels(), &t.effects[..])).collect();
+        let bs: Vec<_> = buses.iter().map(|b| &b.effects[..]).collect();
+        crate::routing::bus_channels(&routing, &ts, &bs)
+    };
+    let mut bus_chains: Vec<Chain> = buses.iter().zip(&bus_ch)
+        .map(|(b, &ch)| Chain::new(&b.effects, ch, rate)).collect();
     // Each one's lead, start and join, as playback has them
     // (Mixer::follow_latency), the latencies known now
     {
@@ -781,6 +850,26 @@ fn process_track(w: &mut Work, n: usize) {
     for b in w.input.iter_mut() {
         b[got..n].fill(0.0);
     }
+    // (its input silent: past its end, or the file's own silence)
+    let silent_in = w.input.iter().take(w.track.source.channels())
+        .all(|b| b[..n].iter().all(|&v| v == 0.0));
+    if w.chain.quiet(&[(frame, n)]) || (silent_in && w.chain.rests(&[(frame, n)])) {
+        // (outside its window, or its effects at rest on silence: silence,
+        // not processed; its sends silent)
+        w.out_l[..n].fill(0.0);
+        w.out_r[..n].fill(0.0);
+        let mut at = 0;
+        while at < n {
+            let k = (n - at).min(MAX_FRAMES);
+            w.rings.silent(k);
+            at += k;
+        }
+        if let Some(ring) = w.rings.out.as_mut() {
+            ring.push(&w.out_l[..n], &w.out_r[..n]);
+        }
+        w.cost = began.elapsed();
+        return;
+    }
     // Same block size as playback
     let mut at = 0;
     while at < n {
@@ -789,6 +878,7 @@ fn process_track(w: &mut Work, n: usize) {
             w.bufs[c][..k].copy_from_slice(&inp[at..at + k]);
         }
         let ch = w.chain.process(&mut w.bufs, &[(frame + at as u64, k)]);
+        w.chain.rest(silent_in, &w.bufs, ch, k);
         w.rings.sending(&w.chain, k);
         w.out_l[at..at + k].copy_from_slice(&w.bufs[0][..k]);
         w.out_r[at..at + k].copy_from_slice(&w.bufs[ch.min(2) - 1][..k]);

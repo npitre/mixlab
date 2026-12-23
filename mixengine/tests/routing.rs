@@ -386,17 +386,24 @@ fn the_export_through_buses_is_what_plays() {
 
 #[test]
 fn buses_mix_the_same_on_one_thread_and_several() {
-    // The tracks are processed on several threads, the buses after them:
-    // the same mix, to the bit, as on the real-time thread alone
+    // The tracks are processed on several threads, each bus as soon as
+    // what feeds it is done (1, 2 and 3 fed by tracks, one of them a
+    // send; 0 by 1 and 3): the same mix, to the bit, as on the real-time
+    // thread alone, playing and after a seek (the buses made ready first,
+    // one by one)
     let dir = tmp_dir("routing-threads");
-    let paths = timecoded(&dir, &[1, 2, 1, 2, 1, 2], 100_000);
+    let paths = timecoded(&dir, &[1, 2, 1, 2, 1, 2], 200_000);
     let g = Graph {
-        tracks: (0..6).map(|t| (vec![EffectSpec::new("highpass", &[50.0 + t as f32]),
-                                     delay(t * 7)],
-                                [Some(0), Some(1), None, Some(1), Some(2), Some(0)][t]))
-            .collect(),
+        tracks: (0..6).map(|t| {
+            let mut chain = vec![EffectSpec::new("highpass", &[50.0 + t as f32]), delay(t * 7)];
+            if t == 2 {
+                chain.push(EffectSpec::send(3, -4.0));
+            }
+            (chain, [Some(0), Some(1), None, Some(1), Some(2), Some(3)][t])
+        }).collect(),
         buses: vec![(vec![EffectSpec::new("lowpass", &[5000.0]), delay(40)], None),
-                    (vec![delay(9)], Some(0)), (vec![EffectSpec::new("gain", &[-2.0])], None)],
+                    (vec![delay(9)], Some(0)), (vec![EffectSpec::new("gain", &[-2.0])], None),
+                    (vec![EffectSpec::new("highpass", &[120.0]), delay(25)], Some(0))],
         master: Vec::new(),
     };
     let engine = |helpers| {
@@ -419,6 +426,10 @@ fn buses_mix_the_same_on_one_thread_and_several() {
         e.play().unwrap();
     }
     same(&one, &several, 100, "playing");
+    for e in [&mut one, &mut several] {
+        e.seek(120_000).unwrap();
+    }
+    same(&one, &several, 100, "after a seek");
 }
 
 #[test]
@@ -1037,6 +1048,10 @@ fn read_wav(path: &std::path::Path) -> (Vec<f32>, Vec<f32>) {
     let mut s = mixengine::source::open(path).unwrap();
     let n = s.frames() as usize;
     let (mut l, mut r) = (vec![0f32; n], vec![0f32; n]);
+    if s.channels() == 1 {
+        assert_eq!(s.read(&mut [&mut l[..]]).unwrap(), n);
+        return (l.clone(), l);      // (mono: both sides)
+    }
     assert_eq!(s.read(&mut [&mut l[..], &mut r[..]]).unwrap(), n);
     (l, r)
 }
@@ -1871,4 +1886,90 @@ fn a_stem_in_floats_reports_its_peak_over_full_scale() {
     let int24 = ExportFormat { encoding: Encoding::Wav { bits: 24 }, dither: false };
     let clipped = peak(&int24, "mix-24");
     assert!(clipped.abs() < 0.01, "24-bit: {clipped:.2} dBFS");
+}
+
+#[test]
+fn a_bus_of_mono_tracks_is_mono() {
+    // Two mono tracks to a bus: it runs on one channel, as a mono track
+    // cut into pieces did before; a track panned (stereo) makes it
+    // stereo, and back
+    let dir = tmp_dir("routing-mono-bus");
+    let paths = timecoded(&dir, &[1, 1, 2], 20_000);
+    let mut e = Engine::new(48000, 64 << 20, 2.0, 2);
+    let mut specs: Vec<TrackSpec> = paths[..2].iter().map(TrackSpec::new).collect();
+    for s in &mut specs {
+        s.output = Output::Bus(0);
+    }
+    e.set_tracks_and_buses(&specs, vec![BusSpec::default()]).unwrap();
+    assert_eq!(e.buses()[0].channels, 1);
+    // A pan off centre: that track stereo, the bus too
+    e.set_effects(0, vec![EffectSpec::new("pan", &[30.0])]).unwrap();
+    assert_eq!(e.buses()[0].channels, 2);
+    e.set_effects(0, vec![EffectSpec::new("pan", &[50.0])]).unwrap();
+    assert_eq!(e.buses()[0].channels, 1);
+    // A stereo track sent there
+    specs.push(TrackSpec { output: Output::Bus(0), ..TrackSpec::new(&paths[2]) });
+    e.set_tracks_and_buses(&specs, vec![BusSpec::default()]).unwrap();
+    assert_eq!(e.buses()[0].channels, 2);
+    // Moved to the master mix: the bus mono again
+    e.set_output(2, Output::Master).unwrap();
+    assert_eq!(e.buses()[0].channels, 1);
+}
+
+#[test]
+fn a_track_heard_in_a_window_keeps_its_length_unless_told_its_end() {
+    // Silence outside its window; its length its file's (a fade-out on a
+    // track does not shorten the project), or up to the end given (a
+    // piece's), its file read whole or not
+    let dir = tmp_dir("routing-window-length");
+    let paths = timecoded(&dir, &[1], 20_000);
+    let mut e = Engine::new(48000, 64 << 20, 2.0, 2);
+    let spec = TrackSpec { window: Some((4_000, 9_000)), ..TrackSpec::new(&paths[0]) };
+    assert_eq!(e.set_tracks(std::slice::from_ref(&spec)).unwrap()[0].frames, 20_000);
+    assert_eq!(e.frames(), 20_000);
+    for window in [spec.window, None] {
+        let piece = TrackSpec { window, ends: Some(9_000), ..spec.clone() };
+        assert_eq!(e.set_tracks(&[piece]).unwrap()[0].frames, 9_000);
+        assert_eq!(e.frames(), 9_000);
+    }
+    let past = TrackSpec { ends: Some(50_000), ..spec };
+    assert_eq!(e.set_tracks(&[past]).unwrap()[0].frames, 20_000);
+}
+
+#[test]
+fn a_bus_made_stereo_by_an_output_keeps_the_probe_and_the_sound() {
+    // A stereo track sent to a mono bus while playing: no pause, the probe
+    // kept, and the bus's effects as with the tracks given so
+    let dir = tmp_dir("routing-output-channels");
+    let paths = timecoded(&dir, &[1, 2], 60_000);
+    let bus = BusSpec { effects: vec![EffectSpec::new("gain", &[-6.0])], ..Default::default() };
+    let specs = |second: Output| [TrackSpec { output: Output::Bus(0), ..TrackSpec::new(&paths[0]) },
+                                  TrackSpec { output: second, ..TrackSpec::new(&paths[1]) }];
+    let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+    e.set_tracks_and_buses(&specs(Output::Master), vec![bus.clone()]).unwrap();
+    assert_eq!(e.buses()[0].channels, 1);
+    e.set_probe(Some((0, 0))).unwrap();
+    e.play().unwrap();
+    run(&e, 20);
+    e.set_output(1, Output::Bus(0)).unwrap();
+    assert_eq!((e.probe(), e.buses()[0].channels), (Some((0, 0)), 2));
+    let at = run(&e, 1).2[0];
+    assert_eq!(at, 20 * BLOCK as u64, "played on");
+    e.set_probe(None).unwrap();
+    let mut fresh = Engine::new(48000, 64 << 20, 1.0, 2);
+    fresh.set_tracks_and_buses(&specs(Output::Bus(0)), vec![bus]).unwrap();
+    let sound = |e: &mut Engine| {
+        e.seek(30_000).unwrap();
+        e.play().unwrap();
+        run(e, 60)
+    };
+    let (a, b) = (sound(&mut e), sound(&mut fresh));
+    // (from where both have landed)
+    let from = |x: &(Vec<f32>, Vec<f32>, Vec<u64>)| {
+        x.2.iter().position(|&p| p == 34_096).unwrap() * BLOCK
+    };
+    let (i, j) = (from(&a), from(&b));
+    for k in 0..20 * BLOCK {
+        assert!((a.0[i + k] - b.0[j + k]).abs() < 1e-6 && (a.1[i + k] - b.1[j + k]).abs() < 1e-6);
+    }
 }

@@ -196,21 +196,21 @@ def test_export_matches_automation(engine, project_dir):
     assert fractions and fractions[-1] == 100.0
     assert not (project_dir / "out.part.flac").exists()
     info = sf.info(str(out))
-    assert info.samplerate == SR and info.subtype == "PCM_24" and info.channels == 2
+    assert info.samplerate == SR and info.subtype == "PCM_24"
     x, _ = sf.read(str(out))
     ref = 0.25 / np.sqrt(2)
 
     def level(t):
         # 0.1 s centred on t
-        seg = x[int(t * SR) - 2400:int(t * SR) + 2400, 0]
+        seg = x[int(t * SR) - 2400:int(t * SR) + 2400]
         return 20 * np.log10(np.sqrt(np.mean(seg ** 2)) / ref)
 
     assert abs(level(1.0)) < 0.1               # 0 dB
     assert abs(level(2.5) + 10) < 0.1          # half way down the 1 s ramp (in dB)
     assert abs(level(3.5) + 20) < 0.1
     assert abs(level(5.0) + 6) < 0.1
-    # Left and right identical: mono track, centre
-    assert np.array_equal(x[:, 0], x[:, 1])
+    # A mono file: mono tracks, centred
+    assert info.channels == 1
 
 
 def test_cancelled_export_keeps_previous_file(engine, project_dir):
@@ -305,13 +305,14 @@ def test_the_export_says_what_it_wrote(engine, project_dir):
     assert -40.0 < result["loudness"] < 0.0
     assert result["sample_peak"] <= result["true_peak"] < 0.0
     text = describe_export(result)
-    assert text.startswith(f"{result['loudness']:.1f} LUFS, true peak ")
+    assert result["channels"] == 1
+    assert text.startswith(f"mono, {result['loudness']:.1f} LUFS, true peak ")
     assert text.endswith(" dBTP, no frames clipped")
-    silent = {"clipped": 12, "loudness": None, "true_peak": None, "sample_peak": None}
+    silent = {"clipped": 12, "channels": 2, "loudness": None, "true_peak": None, "sample_peak": None}
     assert describe_export(silent) == "silent, 12 frames clipped"
-    quiet = {"clipped": 0, "loudness": None, "true_peak": -80.0, "sample_peak": -80.0}
+    quiet = {"clipped": 0, "channels": 2, "loudness": None, "true_peak": -80.0, "sample_peak": -80.0}
     assert describe_export(quiet) == "below -70 LUFS, true peak -80.0 dBTP, no frames clipped"
-    one = {"clipped": 1, "loudness": -20.0, "true_peak": -1.0, "sample_peak": -1.2}
+    one = {"clipped": 1, "channels": 2, "loudness": -20.0, "true_peak": -1.0, "sample_peak": -1.2}
     assert describe_export(one) == "-20.0 LUFS, true peak -1.0 dBTP, 1 frame clipped"
 
 
@@ -434,6 +435,15 @@ def test_parameters_are_matched_by_name():
     assert "Lookahead" in align_parameters(newer)
     assert [(p.name, p._base_value) for p in newer.parameters] == [
         ("dB limit", -3.0), ("Wet level", 0.8), ("Residue level", 0.5), ("Lookahead", 5.0)]
+    # Its on/off is not the plugin's: not said unknown, kept last
+    switched = Effect("-el:hardLimiter", "Hard Limiter")
+    switched.add_parameter("Residue level", 0.5)
+    switched.add_parameter("dB limit", -3.0)
+    switched.ensure_on()
+    switched.on_parameter._base_value = 0.0
+    assert align_parameters(switched) is None
+    assert [(p.name, p._base_value) for p in switched.parameters] == [
+        ("dB limit", -3.0), ("Wet level", 1.0), ("Residue level", 0.5), ("On", 0.0)]
 
 
 def test_short_lv2_names():
@@ -537,7 +547,7 @@ def test_the_export_settings_give_its_range_format_and_options(engine, project_d
         out = project_dir / f"part-{bits}.{fmt}"
         assert controller.render_to_file(str(out), settings=settings)
         info = sf.info(str(out))
-        assert (info.subtype, info.samplerate, info.channels) == (subtype, SR, 2)
+        assert (info.subtype, info.samplerate, info.channels) == (subtype, SR, 1)
         assert info.frames == 2 * SR
     assert describe_format(settings) == "FLAC, 24 bits, level 5"
     settings.bits = 16
@@ -555,7 +565,7 @@ def test_the_export_settings_give_its_range_format_and_options(engine, project_d
         assert controller.render_to_file(str(out), settings=settings)
         info = sf.info(str(out))
         # (Opus is always 48 kHz: the mix resampled to it, the same length)
-        assert (info.subtype, info.samplerate, info.channels) == ("OPUS", 48000, 2)
+        assert (info.subtype, info.samplerate, info.channels) == ("OPUS", 48000, 1)
         assert abs(info.frames - 2 * 48000) <= 2
         assert describe_format(settings) == "Opus, 96 kbit/s"
 
@@ -573,10 +583,10 @@ def test_an_opus_file_is_a_track_like_the_others(project_dir):
     engine.set_tracks([str(project_dir / "tone.wav")])
     assert engine.export(str(path), format="opus", opus=128) is not None
     [track] = engine.set_tracks([str(path)])
-    assert (track['channels'], track['file_rate']) == (2, 48000)
+    assert (track['channels'], track['file_rate']) == (1, 48000)
     assert abs(track['seconds'] - 1.0) < 0.001
     assert is_audio_file(str(path))
-    assert file_details(str(path)).startswith("Opus, 48000 Hz, stereo, 0:01.0")
+    assert file_details(str(path)).startswith("Opus, 48000 Hz, mono, 0:01.0")
 
 
 @pytest.mark.parametrize("name,kind", [("live.w64", "W64"), ("long.rf64", "RF64"),

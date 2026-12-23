@@ -148,7 +148,8 @@ def test_the_controller_says_starving_and_underruns_without_flooding():
     ctl.engine.late, ctl.engine.gaps = 1, 1
     tick()
     assert said()[-1] == ("Sound interrupted 1 time: the mix took longer than the sound it "
-                          "makes (a busy machine, or too many effects for it)")
+                          "makes (a busy machine, or too many effects or "
+                          "too high a sample rate for it)")
     # A new output counts afresh: nothing taken for negative
     ctl.engine.late, ctl.engine.gaps = 0, 0
     tick()
@@ -156,7 +157,8 @@ def test_the_controller_says_starving_and_underruns_without_flooding():
     now[0] += 20.0
     tick()
     assert said()[-1] == ("Sound interrupted 3 times: the audio system skipped cycles "
-                          "(a busy machine, or too many effects for it)")
+                          "(a busy machine, or too many effects or "
+                          "too high a sample rate for it)")
 
 
 def test_the_log_keeps_its_title_and_keys_in_sight_as_it_scrolls():
@@ -222,3 +224,69 @@ def test_a_summary_is_said_quietly_the_first_time_not():
     now[0] += 10.0
     r.note(0)
     assert calls == [("quiet", "Warning: more 3")] and ui.status_message == "Warning: first 1"
+
+
+def test_the_header_keeps_its_notices_in_sight(project_dir):
+    """On 80 columns, the project's name is shortened, not what follows
+    it: [MODIFIED] and the new errors"""
+    from mixlab.interface import MixLabInterface
+    from mixlab.terminal import text_width
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        get_logger().mark_seen()
+        ui.project.name = "A very long name for a project, and then some more of it"
+        ui.project.dirty = True
+        get_logger().error("Something went wrong")
+        header = ui._get_header_text(80)
+        assert text_width(header) <= 80 and "\u2026" in header
+        assert header.endswith(" [MODIFIED] [1 new error]")
+        assert ui.project.name in ui._get_header_text(200)
+    finally:
+        get_logger().mark_seen()
+        ui.controller.disconnect()
+
+
+def test_a_long_message_takes_up_to_three_rows(project_dir, monkeypatch):
+    """The status line: as many rows as a message needs, up to three, the
+    screen giving them, the cursor at its start; its end always there"""
+    from mixlab.interface import MixLabInterface
+    from mixlab.terminal import text_width
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        get_logger().mark_seen()
+        size = [80, 25]
+        monkeypatch.setattr(ui, "_size", lambda: tuple(size))
+
+        def drawn(text):
+            """The status line's rows, and the row the cursor is on"""
+            ui.status_message = text
+            lines, (row, column) = ui._follow_cursor()
+            assert len(lines) == size[1] and column == 0
+            assert all(text_width("".join(t for _, t in line)) <= size[0] for line in lines)
+            said = ["".join(t for _, t in line) for line in lines
+                    if any(style == 'class:status' for style, _ in line)]
+            assert row == size[1] - len(said)
+            return said
+
+        ui._follow_cursor()
+        assert drawn("Track 1: Tone A") == ["Track 1: Tone A"]
+        assert drawn("x" * 80) == ["x" * 80]
+        show = ("The show: 1:02.310 to 1:24.870 taken out of 17 tracks, what follows 22.560 s "
+                "earlier; the join fitted: what follows 3.2 ms later")
+        said = drawn(show)
+        assert len(said) == 2 and " ".join(said).split() == show.split()
+        # Too long for three rows: its middle goes, not what it asks
+        said = drawn("Delete " + "a long name " * 40 + "? Press d again to confirm")
+        assert len(said) == 3 and said[0].startswith("Delete a long name")
+        assert said[-1].endswith("Press d again to confirm")
+        # The next message: one row again, the screen has the others back
+        assert drawn("Short") == ["Short"]
+        # A tiny terminal: the header and a row of the screen stay
+        size[:] = [20, 3]
+        assert len(drawn(show)) == 1
+        size[:] = [1, 3]
+        assert len(drawn(show)) == 1
+    finally:
+        ui.controller.disconnect()

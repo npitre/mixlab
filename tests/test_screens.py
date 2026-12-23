@@ -712,7 +712,7 @@ def test_a_finished_export_leaves_the_export_screen_and_says_so(project_dir):
         # Completed: the export screen is left, the result stays said
         export = ExportMode(ui, path, threading.Event())
         manager.push_mode(export)
-        export.finish({"loudness": -14.8, "true_peak": -1.0, "sample_peak": -1.2,
+        export.finish({"channels": 2, "loudness": -14.8, "true_peak": -1.0, "sample_peak": -1.2,
                        "clipped": 0}, None)
         assert manager.current_mode is below
         assert ui.status_message == ("Exported to test.flac: -14.8 LUFS, "

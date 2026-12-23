@@ -11,7 +11,7 @@ from mixlab import recovery
 from mixlab.interface import MixLabInterface
 from mixlab.project import Project
 
-from helpers import SR
+from helpers import SR, sing
 
 
 class FakeProject:
@@ -260,15 +260,9 @@ def test_a_take_cut_short_by_a_crash_is_recovered_where_it_was_played(project_di
     ui.select_track(0)
     ui.history.note(ui.project)
     ui.mode_manager.process_key('R')
-    time.sleep(0.2)
-    n = SR
-    x = (0.3 * np.sin(2 * np.pi * 220 * np.arange(n) / SR)).astype(np.float32)
-    t0 = time.monotonic_ns()
-    for k in range(0, n, 4800):
-        ui.controller.engine.push_input(x[k:k + 4800].tolist(), x[k:k + 4800].tolist(),
-                                        t0 + k * 1_000_000_000 // SR)
+    sing(ui, 1.0)
     deadline = time.monotonic() + 3
-    while not ui._take_noted and time.monotonic() < deadline:
+    while ui._take_noted_at is None and time.monotonic() < deadline:
         ui._note_take()
         time.sleep(0.05)
     take_file = ui.controller.recording["path"]
@@ -424,18 +418,12 @@ def test_a_take_stays_protected_when_the_project_is_saved_during_it(project_dir)
     ui.select_track(0)
     ui.history.note(ui.project)
     ui.mode_manager.process_key('R')
-    time.sleep(0.2)
-    n = SR
-    x = (0.3 * np.sin(2 * np.pi * 220 * np.arange(n) / SR)).astype(np.float32)
-    t0 = time.monotonic_ns()
-    for k in range(0, n, 4800):
-        ui.controller.engine.push_input(x[k:k + 4800].tolist(), x[k:k + 4800].tolist(),
-                                        t0 + k * 1_000_000_000 // SR)
+    sing(ui, 1.0)
     deadline = time.monotonic() + 3
-    while not ui._take_noted and time.monotonic() < deadline:
+    while ui._take_noted_at is None and time.monotonic() < deadline:
         ui._note_take()
         time.sleep(0.05)
-    assert ui._take_noted
+    assert ui._take_noted_at is not None
     assert ui.save_project()
     # (the ticker's next look notes it again)
     ui._note_take()

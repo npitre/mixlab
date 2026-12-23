@@ -34,8 +34,9 @@ import subprocess
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .effects import align_parameters
 from .logger import get_logger
@@ -44,7 +45,7 @@ from .project import SYSTEM_DEFAULT, Effect, EffectParameter, Project, Track
 
 # The engine's interface this code expects: mixengine's INTERFACE (see
 # mixengine/src/python.rs), raised with it
-ENGINE_INTERFACE = 19
+ENGINE_INTERFACE = 29
 
 
 def import_mixengine():
@@ -130,7 +131,8 @@ def describe_format(settings, project_rate: Optional[int] = None) -> str:
 
 def describe_export(result: dict) -> str:
     """What an export wrote, in a line: -14.8 LUFS, true peak -1.0 dBTP,
-    241 frames clipped (or no frames clipped: said either way)"""
+    241 frames clipped (or no frames clipped: said either way); mono
+    first when its file is"""
     if result["true_peak"] is None:
         text = "silent"
     else:
@@ -138,6 +140,8 @@ def describe_export(result: dict) -> str:
         lufs = result["loudness"]
         text = (f"{lufs:.1f} LUFS" if lufs is not None else "below -70 LUFS")
         text += f", true peak {result['true_peak']:.1f} dBTP"
+    if result["channels"] == 1:
+        text = f"mono, {text}"
     clipped = result["clipped"]
     text += (", no frames clipped" if not clipped
              else f", {clipped} frame{'s' if clipped != 1 else ''} clipped")
@@ -288,6 +292,159 @@ def find_offset(got, mix, lead: int, reach: int = REACH):
     return at - lead
 
 
+# A noise found among others: its peak this many times the rest's rms
+# (find_noise: unrelated sound gives 5 at most over the frames searched)
+NOISE_PEAK = 9.0
+
+
+def find_noise(got, noise, lead: int, reach: int = REACH):
+    """As find_offset, for white noise played while other noises are, some
+    of them much louder: every frequency of what was recorded counts the
+    same (whitened), so that the room, the devices' own response and a
+    louder output matter less.  `got` should be noise[lead + j]."""
+    import numpy as np
+    got = np.asarray(got, dtype=np.float64)
+    if got.ndim > 1:
+        got = got[:, 0]
+    if not len(got) or np.abs(got).max() == 0:
+        return None
+    noise = np.asarray(noise, dtype=np.float64)
+    size = 1 << int(np.ceil(np.log2(len(got) + len(noise))))
+    spectrum = np.fft.rfft(got, size)
+    spectrum /= np.abs(spectrum) + 1e-12
+    f = np.arange(len(spectrum)) / size         # (of the rate: 240 Hz to 12 kHz at 48 kHz)
+    spectrum[(f < 0.005) | (f > 0.25)] = 0
+    corr = np.abs(np.fft.irfft(np.fft.rfft(noise, size) * np.conj(spectrum), size))
+    first, last = max(lead - reach, 0), min(lead + reach, len(noise) - 1)
+    if first > last:
+        return None
+    c = corr[first:last + 1]
+    k = int(np.argmax(c))
+    others = np.concatenate([c[:max(k - PEAK_WIDTH, 0)], c[k + PEAK_WIDTH:]])
+    if not len(others) or c[k] < NOISE_PEAK * np.sqrt(np.mean(others ** 2)):
+        return None
+    return first + k - lead
+
+
+@contextmanager
+def _work_folder():
+    """A temporary folder for a measurement, removed at its end, or when
+    MixLab quits meanwhile (its thread is not waited for)"""
+    import atexit
+    import shutil
+    import tempfile
+    work = Path(tempfile.mkdtemp(prefix="mixlab-latency-"))
+
+    def remove():
+        shutil.rmtree(work, ignore_errors=True)
+    atexit.register(remove)
+    try:
+        yield work
+    finally:
+        remove()
+        atexit.unregister(remove)
+
+
+def measure_together(outputs: List[str], input: str, rate: int = 48000,
+                     level_db: float = -20.0,
+                     progress: Optional[Callable[[int, Dict[str, Optional[int]]], None]] = None
+                     ) -> Tuple[Dict[str, int], Set[str]]:
+    """Several outputs heard at once by one microphone, each playing a
+    noise of its own from one engine: the frames to move takes by through
+    each (as measure_input_offset), those not heard left out; and the
+    outputs heard, but never steadily.  Found in
+    the same recordings, their differences are the real ones of that start
+    (two microphones agree within 0.1 ms); each measured alone, from a
+    start of its own, they were up to 4 ms off.  (The next start may
+    differ: see docs/technical/DEVICES_DESIGN.md.)  With some not heard,
+    all once more, those 10 dB louder.  Plays sound; blocks for twice
+    MAX_SECONDS at most.  progress(seconds, each one's shift or
+    None) after each piece."""
+    levels = {o: level_db for o in outputs}
+    found, drifting = _together_once(levels, input, rate, progress)
+    missing = [o for o in outputs if o not in found and o not in drifting]
+    if missing:
+        louder = {o: level_db + (10 if o in missing else 0) for o in outputs}
+        again, unsteady = _together_once(louder, input, rate, progress)
+        # (another start, not to be mixed with the first: the second only
+        # if it lost none)
+        if set(again) >= set(found):
+            found = again
+        drifting = set(drifting) | set(unsteady)
+    return found, set(drifting) - set(found)
+
+
+def _together_once(levels: Dict[str, float], input: str, rate: int, progress):
+    """({output: the shift it settled at}, those found but never settled)"""
+    global last_heard_db
+    import time as _time
+    import numpy as np
+    import soundfile as sf
+    from . import mixengine
+    outputs = list(levels)
+    last_heard_db = None
+    shifts: Dict[str, List[Optional[int]]] = {o: [] for o in outputs}
+    peak = 0.0
+    take = None
+    with _work_folder() as work:
+        noises, files = {}, []
+        for i, (output, level) in enumerate(levels.items()):
+            noises[output] = (np.random.default_rng(7 + i).standard_normal(
+                int(rate * (WAKE_SECONDS + MAX_SECONDS + PIECE_SECONDS + 3)))
+                * 10 ** (level / 20) / 3).clip(-0.99, 0.99).astype(np.float32)
+            files.append(str(work / f"noise{i}.wav"))
+            sf.write(files[-1], noises[output], rate, subtype="FLOAT")
+        e = mixengine.Engine(rate, 64, 2.0, 2, 64)
+        try:
+            e.set_tracks(files, outputs=[None] + [("device", o) for o in outputs[1:]])
+            # (the input first, as in _measure_once)
+            e.start_input(input, one_clock(input, outputs))
+            _time.sleep(INPUT_FIRST_SECONDS)
+            # (where the devices land in this start is followed, as when a
+            # project plays: only what stays at each start is measured)
+            cards = output_cards()
+            e.set_cards(cards.get(outputs[0]), cards)
+            e.start_output("mixlab-latency", outputs[0])
+            e.play()
+            _time.sleep(WAKE_SECONDS)
+            began = _time.monotonic()
+            while _time.monotonic() - began < MAX_SECONDS:
+                e.record(str(work / "take.wav"), True)
+                _time.sleep(PIECE_SECONDS)
+                take = e.stop_recording()
+                if not take:
+                    break
+                got, _ = sf.read(str(take["path"]), dtype="float32")
+                if len(got):
+                    peak = max(peak, float(np.abs(got).max()))
+                    last_heard_db = 20 * np.log10(peak) if peak > 0 else -float("inf")
+                lead = round(take["start"] * rate)
+                first = max(lead - REACH, 0)
+                for o in outputs:
+                    shifts[o].append(find_noise(got, noises[o][first:lead + len(got) + REACH],
+                                                lead - first))
+                n = len(shifts[outputs[0]])
+                if progress is not None:
+                    progress(n, {o: s[-1] for o, s in shifts.items()})
+                # (one never heard is not waited for)
+                heard = [o for o in outputs if any(x is not None for x in shifts[o])]
+                if (len(heard) == len(outputs) or n >= NOT_THERE_PIECES) \
+                        and all(settled(shifts[o], TOGETHER_PIECES) is not None for o in heard):
+                    break
+            e.stop()
+        finally:
+            e.stop_input()
+            e.stop_output()
+        at = {o: settled(s, TOGETHER_PIECES) for o, s in shifts.items()}
+        if take and None in at.values():
+            _keep_failed(work / "take.wav", max(levels.values()), dict(
+                outputs=dict(levels), input=input, rate=rate, shifts=shifts,
+                take={k: v for k, v in take.items() if k != "path"}))
+        return ({o: x for o, x in at.items() if x is not None},
+                [o for o, x in at.items()
+                 if x is None and any(y is not None for y in shifts[o])])
+
+
 def measure_input_offset(output: Optional[str], input: str, rate: int = 48000,
                          level_db: float = -20.0,
                          progress: Optional[Callable[[int, Optional[int]], None]] = None
@@ -320,10 +477,11 @@ last_drifting = False
 QUIET_DB = -50.0
 
 
-def not_found_text(heard: Optional[float], where: str, drifting: bool = False) -> str:
+def not_found_text(heard: Optional[float], where: str, drifting: bool = False,
+                   output: str = "it") -> str:
     """Why the noise was not found (heard: last_heard_db; drifting:
-    last_drifting), the input `where` the output should be ("next to
-    it", "looped back into it")"""
+    last_drifting), `output` (named, unless what comes before does) being
+    `where` the input needs it ("next to it", "looped back into it")"""
     if drifting:
         return ("it came back, but later or sooner each second (the devices' clocks "
                 "not settled): measure again")
@@ -331,8 +489,8 @@ def not_found_text(heard: Optional[float], where: str, drifting: bool = False) -
         return "nothing recorded from the input"
     if heard < QUIET_DB:
         return (f"the input heard almost nothing ({max(heard, -99):.0f} dB): "
-                f"is it {where}, the output's volume up?")
-    return f"the input heard sound ({heard:.0f} dB) but not the noise: is it {where}?"
+                f"is {output} {where}, the output's volume up?")
+    return f"the input heard sound ({heard:.0f} dB) but not the noise: is {output} {where}?"
 
 
 # The input running this long before the output joins it
@@ -355,6 +513,9 @@ PIECE_SECONDS = 1.0
 # (0.5 ms at 48 kHz)
 SETTLED_PIECES = 5
 SETTLED_FRAMES = 24
+# ... in this many with several outputs at once: just started, one may
+# still jump by 6 ms against the other, 8 s in (measured)
+TOGETHER_PIECES = 10
 # Recording given up after this long (not counting WAKE_SECONDS); never
 # found in the first NOT_THERE_PIECES pieces, given up at once
 MAX_SECONDS = 40.0
@@ -367,12 +528,12 @@ def progress_text(seconds: int, shift: Optional[int], rate: int) -> str:
     return f"{seconds} s: {found}, until it holds steady..."
 
 
-def settled(shifts: List[Optional[int]]) -> Optional[int]:
+def settled(shifts: List[Optional[int]], pieces: int = SETTLED_PIECES) -> Optional[int]:
     """The shift found in each piece so far: the one it settled at (the
-    median of the last SETTLED_PIECES, all found, within SETTLED_FRAMES
+    median of the last `pieces`, all found, within SETTLED_FRAMES
     of each other), None if not yet"""
-    last = shifts[-SETTLED_PIECES:]
-    if len(last) < SETTLED_PIECES or any(x is None for x in last):
+    last = shifts[-pieces:]
+    if len(last) < pieces or any(x is None for x in last):
         return None
     if max(last) - min(last) > SETTLED_FRAMES:
         return None
@@ -406,17 +567,15 @@ def _measure_once(output, input, rate, level_db, progress=None):
     """(the shift it settled at or None, whether the noise was found at
     all): see measure_input_offset"""
     global last_heard_db, last_drifting
-    import tempfile
     import time as _time
     import numpy as np
     import soundfile as sf
     from . import mixengine
-    work = Path(tempfile.mkdtemp(prefix="mixlab-latency-"))
     last_heard_db, last_drifting = None, False
     shifts: List[Optional[int]] = []
     peak = 0.0
     take = None
-    try:
+    with _work_folder() as work:
         noise = (np.random.default_rng(7).standard_normal(
             int(rate * (WAKE_SECONDS + MAX_SECONDS + PIECE_SECONDS + 3)))
             * 10 ** (level_db / 20) / 3).clip(-0.99, 0.99).astype(np.float32)
@@ -428,7 +587,11 @@ def _measure_once(output, input, rate, level_db, progress=None):
             # take has them (see MixEngineController._take_input): an
             # output opened first and joined by the input plays later,
             # by 28 ms on USB speakers, unseen in what PipeWire reports
-            e.start_input(None if input == "none" else input)
+            # (on its own clock when a take would be: see _apart)
+            if input == "none":
+                e.start_input(None)
+            else:
+                e.start_input(input, one_clock(input, [output or ""]))
             _time.sleep(INPUT_FIRST_SECONDS)
             e.start_output("mixlab-latency", output or "")
             e.play()
@@ -468,9 +631,6 @@ def _measure_once(output, input, rate, level_db, progress=None):
                 output=output, input=input, rate=rate, level_db=level_db,
                 shifts=shifts, take={k: v for k, v in take.items() if k != "path"}))
         return None, found
-    finally:
-        import shutil
-        shutil.rmtree(work, ignore_errors=True)
 
 
 def config_dir() -> Path:
@@ -506,19 +666,28 @@ def _save_config(name: str, data: dict):
     os.replace(temp, path)
 
 
+# The inputs' measured latencies are kept in frames at this rate, whatever
+# the project's was: they are times, a device's, not a project's (settings
+# from before 1.1 have the frames of the project then open, most often
+# at this rate)
+OFFSET_RATE = 48000
+
+
 def input_offsets() -> Dict[str, int]:
-    """Per input: the frames its takes are moved by (what its latency as
-    PipeWire reports it leaves out: see measure_input_offset)"""
+    """Per input: the frames (at OFFSET_RATE) its takes are moved by (what
+    its latency as PipeWire reports it leaves out: see
+    measure_input_offset)"""
     offsets = _mapping(_config("inputs.yaml").get("offsets"))
     return {str(k): int(v) for k, v in offsets.items()
             if isinstance(v, int) and not isinstance(v, bool)}
 
 
-def save_input_offset(name: str, frames: int, output: Optional[str] = None):
-    """An input's offset, measured with the noise played by `output` (its
-    node: see take_offset)"""
+def save_input_offset(name: str, frames: int, output: Optional[str] = None,
+                      rate: int = OFFSET_RATE):
+    """An input's offset (frames at `rate`), measured with the noise played
+    by `output` (its node: see take_offset)"""
     data = _config("inputs.yaml")
-    data["offsets"] = {**input_offsets(), name: int(frames)}
+    data["offsets"] = {**input_offsets(), name: round(frames * OFFSET_RATE / rate)}
     measured_with = {str(k): str(v) for k, v in _mapping(data.get("measured_with")).items()}
     if output:
         measured_with[name] = output
@@ -536,26 +705,49 @@ def default_node(kind: str) -> str:
     return next((d.name for d in (outputs if kind == "output" else inputs) if d.default), "")
 
 
-def input_offset(name: str) -> Optional[int]:
-    """An input's offset as measured ("": the default input, the device
-    that is now; one measured as "default" before, if not)"""
+def output_cards(objects: Optional[list] = None) -> Dict[str, int]:
+    """The outputs' sound cards (ALSA's numbers), by node, "" the default
+    one's; none for those that are not a card's (Bluetooth)"""
+    from .devices import scan
+    outputs = scan(objects)[0]
+    cards = {d.name: d.card for d in outputs if d.card is not None}
+    cards.update({"": d.card for d in outputs if d.default and d.card is not None})
+    return cards
+
+
+def input_channels(name: str) -> Optional[int]:
+    """How many channels an input has ("": the default one; an output's
+    monitor: the output's), None if PipeWire does not say"""
+    from .devices import scan
+    outputs, inputs = scan()
+    if name in ("", "default"):
+        return next((d.channels for d in inputs if d.default), None)
+    every = {d.name: d.channels for d in inputs}
+    every.update({f"{d.name}.monitor": d.channels for d in outputs})
+    return every.get(name)
+
+
+def input_offset(name: str, rate: int = OFFSET_RATE) -> Optional[int]:
+    """An input's offset as measured, in frames at `rate` ("": the default
+    input, the device that is now; one measured as "default" before, if
+    not)"""
     offsets = input_offsets()
     node = default_node("input") if name in ("", "default") else name
-    if node in offsets:
-        return offsets[node]
-    if "default" in offsets and (name in ("", "default") or node == default_node("input")):
-        return offsets["default"]
-    return None
+    frames = offsets.get(node)
+    if frames is None and "default" in offsets \
+            and (name in ("", "default") or node == default_node("input")):
+        frames = offsets["default"]
+    return None if frames is None else round(frames * rate / OFFSET_RATE)
 
 
 def take_offset(name: str, heard: Optional[str], rate: int) -> int:
-    """The frames a take from input `name` moves by: its offset as
-    measured, which holds the lag of the output the noise was played by
+    """The frames (at `rate`) a take from input `name` moves by: its
+    offset as measured, which holds the lag of the output the noise was played by
     (see device_lags), made the lag of `heard` instead, the output the
     performer hears (the master mix's device; None: none).  (An output's
     monitor, what it plays: no device's lag in it, and no performer
     hearing: its offset as measured.)"""
-    offset = input_offset(name) or 0
+    offset = input_offset(name, rate) or 0
     lags = device_lags()
     node = default_node("input") if name in ("", "default") else name
     measured_with = _mapping(_config("inputs.yaml").get("measured_with"))
@@ -566,6 +758,22 @@ def take_offset(name: str, heard: Optional[str], rate: int) -> int:
     def frames(device):
         return round(lags.get(device, 0.0) * rate / 1000) if device else 0
     return offset + frames(output) - frames(heard)
+
+
+def one_clock(input: str, outputs: List[str]) -> bool:
+    """Whether an input and every one of these outputs ("": the default
+    ones) are on one sound card, which has one clock: the input then needs
+    not follow the outputs' (see Engine::start_input_apart).  HDMI has a
+    clock of its own, the screen's."""
+    from .devices import scan
+    sinks, sources = scan()
+
+    def card(devices, name):
+        device = next((d for d in devices if (d.default if name in ("", "default")
+                                              else d.name == name)), None)
+        return None if device is None or "hdmi" in device.name.lower() else device.card
+    its = card(sources, input)
+    return its is not None and bool(outputs) and all(card(sinks, o) == its for o in outputs)
 
 
 def chosen_input() -> Optional[str]:
@@ -582,31 +790,45 @@ def save_chosen_input(name: str):
 
 def calibration(input: str) -> Dict[str, int]:
     """An input's measurements through each output (calibrate): the
-    frames its takes would move by through that output (negative: later
-    than the reported latencies say), by output node"""
+    frames (at OFFSET_RATE) its takes would move by through that output
+    (negative: later than the reported latencies say), by output node"""
     data = _mapping(_mapping(_config("inputs.yaml").get("calibration")).get(input))
     return {str(k): int(v) for k, v in data.items()
             if isinstance(v, int) and not isinstance(v, bool)}
 
 
 def calibrate(input: str, output: str, frames: int, rate: int) -> Dict[str, float]:
-    """An input measured through an output (`frames`: as
+    """An input measured through an output (`frames` at `rate`: as
     measure_input_offset gives it), kept with its others; then every
     output so measured gets its lag, how much later it plays than the
     quickest of them (the input's own latency, the same in each, drops
     out; only differences matter: the engine lines outputs up on them),
     and the input its offset through that quickest one (lag 0).  The
     lags set (ms), by output."""
+    return calibrate_together(input, {output: frames}, rate, alone=True)
+
+
+def calibrate_together(input: str, frames: Dict[str, int], rate: int,
+                       alone: bool = False) -> Dict[str, float]:
+    """calibrate, of the outputs measured at once (measure_together).  The
+    outputs measured before, and not now, keep their difference with those
+    measured both times, even if only one was heard: another start moves
+    them all.  `alone`: one output measured by itself, what it is now
+    against the others as they were."""
     data = _config("inputs.yaml")
     every = _mapping(data.get("calibration"))
-    measured = {**calibration(input), output: int(frames)}
+    before = calibration(input)
+    now = {o: round(f * OFFSET_RATE / rate) for o, f in frames.items()}
+    both = [now[o] - before[o] for o in now if o in before]
+    moved = round(sum(both) / len(both)) if both and not alone else 0
+    measured = {**{o: f + moved for o, f in before.items()}, **now}
     data["calibration"] = {**{str(k): v for k, v in every.items()}, input: measured}
     _save_config("inputs.yaml", data)
     # (frames later than reported, through each: the opposite of the
     # offset, which moves takes earlier)
     late = {o: -f for o, f in measured.items()}
     quickest = min(late, key=late.get)
-    lags = {o: (t - late[quickest]) * 1000 / rate for o, t in late.items()}
+    lags = {o: (t - late[quickest]) * 1000 / OFFSET_RATE for o, t in late.items()}
     for o, ms in lags.items():
         save_device_lag(o, ms, against=(quickest, input))
     save_input_offset(input, measured[quickest], quickest)
@@ -724,7 +946,7 @@ def _pauses_more(n: int, seconds: float, _why: Optional[str]) -> str:
 
 def _xruns_first(n: int, why: Optional[str]) -> str:
     return (f"Sound interrupted {_times(n)}" + (f": {why}" if why else "")
-            + " (a busy machine, or too many effects for it)")
+            + " (a busy machine, or too many effects or too high a sample rate for it)")
 
 
 def _xruns_more(n: int, seconds: float, why: Optional[str]) -> str:
@@ -758,6 +980,8 @@ class MixEngineController:
         if self.input == "default":
             self.input = ""
         self._input_taken: Optional[str] = None
+        self._input_apart = False       # (on its own clock: see _apart)
+        self._output_fresh = False      # opened since its latency was waited for
         # The cycle the streams ask for (frames; see monitor_frames)
         self._frames = self.NORMAL_FRAMES
         self.recording: Optional[dict] = None
@@ -803,6 +1027,7 @@ class MixEngineController:
         # _watch_outputs)
         self._output_nodes: set = set()
         self._waiting: set = set()
+        self.files_reloaded = 0         # times (screens read them again then)
         self._outputs_followed = None
         self._outputs_lock = threading.Lock()
         # The buses being given to the engine (see _bus_index)
@@ -812,6 +1037,10 @@ class MixEngineController:
         # The point probed: (a track, a bus or the mix track; just before
         # its effect k, its effect count: its output), None (see set_probe)
         self.probe: Optional[tuple] = None
+        # The windows the engine has (see _windows)
+        self._given_windows: dict = {}
+        # and the ends of their lengths (see _ends)
+        self._given_ends: dict = {}
         # The passage repeated (r): (start, end), see repeat_play
         self._repeat: Optional[tuple] = None
         # The limiter's gain reductions over the last second ((time, dB)),
@@ -860,7 +1089,8 @@ class MixEngineController:
         self._input_taken = None
         self._stop_output()
         if taken is not None:
-            self.engine.start_input(None if taken == "none" else taken)
+            self._input_apart = self._apart()
+            self.engine.start_input(None if taken == "none" else taken, self._input_apart)
             self._input_taken = taken
         self._start_main(self._target)
 
@@ -875,7 +1105,7 @@ class MixEngineController:
         delay = self.engine.live_delay()
         if heard_in is None or out is None or not delay:
             return None
-        offset = input_offset(self.input or "")
+        offset = input_offset(self.input or "", self.engine.sample_rate)
         hidden = -offset / self.engine.sample_rate if offset is not None else 0.0
         return heard_in + delay + out + max(0.0, hidden)
 
@@ -886,19 +1116,24 @@ class MixEngineController:
         its input cannot be taken (left off)."""
         if on:
             for other in self.project.monitor_tracks:
-                other.monitor = other is track
+                other.monitor = False
             self.set_input(track.input or None)
+            track.monitor = True
         else:
             track.monitor = False
         self._load_tracks()
         if on:
             try:
                 self._take_input()
+                self._set_frames(self.MONITOR_FRAMES)
             except RuntimeError:
                 track.monitor = False
                 self._load_tracks()
+                try:
+                    self.let_input_go()
+                except RuntimeError as e:
+                    get_logger().error(f"The audio output, after the monitoring failed: {e}")
                 raise
-            self._set_frames(self.MONITOR_FRAMES)
             self._start_ticker()
         else:
             self.let_input_go()
@@ -955,12 +1190,20 @@ class MixEngineController:
         """The engine's effect list for a track"""
         from .services import envelope_points
 
+        from .fades import engine_spec, is_fade
+
         def specs(effect):
-            params = [float(p._base_value) for p in effect.parameters]
+            if is_fade(effect.effect_id):
+                return engine_spec(effect)
+            params = [float(p._base_value) for p in effect.engine_parameters]
             extra_keys = {}
             if effect.is_send:
                 extra_keys["bus"] = self._bus_index(self.project.send_target(effect))
-            envelopes = [envelope_points(p) for p in effect.parameters]
+            on = effect.on_parameter
+            if on is not None:
+                extra_keys["on"] = float(on._base_value)
+                extra_keys["on_envelope"] = envelope_points(on)
+            envelopes = [envelope_points(p) for p in effect.engine_parameters]
             return {"kind": effect.effect_id, "params": params, "enabled": bool(effect.enabled),
                     "envelopes": envelopes, **extra_keys}
         return [specs(effect) for effect in track.effects]
@@ -1080,7 +1323,7 @@ class MixEngineController:
         if self.engine.output_running() and target != self._target:
             self._stop_output()
         self._target = target
-        self._load_tracks()
+        self._open_files_again()            # (loaded: as they are now)
         # (a monitor track of the project before: its input let go)
         self.let_input_go()
         if not self.engine.output_running():
@@ -1104,6 +1347,7 @@ class MixEngineController:
             self.engine.start_output("mixlab", target)
             if target is not None:
                 get_logger().info(f"Playing to {target or 'the default output'}")
+        self._output_fresh = True
         self._watch_outputs()
 
     def master_target(self) -> Optional[str]:
@@ -1127,6 +1371,8 @@ class MixEngineController:
                         "is not there: playing to the system default")
         return choose_device("auto")
     def _load_tracks(self):
+        from .pieces import keep_lengths
+
         # The mix track's effects (the engine keeps them across set_tracks),
         # its sends to nowhere until the buses they name are given (the
         # engine checks them against the buses it has)
@@ -1143,15 +1389,19 @@ class MixEngineController:
         # that cannot be opened leaves it as it was)
         self._giving = buses
         try:
+            paths = [self._resolve_file(t) for t in order]
             tracks = self.engine.set_tracks(
-                [self._resolve_file(t) for t in order], [self._effect_specs(t) for t in order],
+                paths, [self._effect_specs(t) for t in order],
                 mutes[:len(order)], self._offsets(order), outputs[:len(order)],
                 [{"effects": self._effect_specs(b), "mute": mutes[len(order) + i],
                   "output": outputs[len(order) + i]}
                  for i, b in enumerate(buses)],
-                [t.is_monitor for t in order])
+                [t.is_monitor for t in order], self._windows(order),
+                self._ends(order))
         finally:
             self._giving = None
+        keep_lengths({path: (info["file_seconds"], info["file_rate"])
+                      for t, path, info in zip(order, paths, tracks) if not t.is_monitor})
         self._order = order + buses
         self._ntracks = len(order)
         self._given = outputs
@@ -1206,6 +1456,10 @@ class MixEngineController:
         heard instead of the mix (docs/technical/ROUTING_DESIGN.md, Probe).  A
         listening state: the project is left as it is."""
         self.probe = (track, fx) if track is not None else None
+        if track is not None and self.engine is not None and not self._in_window(track):
+            # (what its fades silence is heard at any point before them)
+            self.reload_tracks()
+            return
         self._apply_probe()
 
     def _apply_probe(self):
@@ -1284,9 +1538,10 @@ class MixEngineController:
     def _watch_outputs(self):
         """Follow PipeWire (the shared monitor: devices.subscribe) while
         some track or bus plays to a device of its own: the master mix
-        playing to PipeWire (else those devices have no streams), and a
-        device named (the system default is always there).  A device not
-        there waits, its stream linked to nothing (never to the default
+        playing to PipeWire (else those devices have no streams).  The
+        system default is always there, but may become another device,
+        with another card (_apply_cards).  A device named and not there
+        waits, its stream linked to nothing (never to the default
         instead), said once; the moment PipeWire announces it, its stream
         is started again (PipeWire links a stream only as it starts),
         said too.  Nothing polls; with no device of their own, PipeWire is
@@ -1296,12 +1551,16 @@ class MixEngineController:
                  if isinstance(out, tuple) and out[0] == "device" and out[1]}
         playing = (self.engine is not None and self._target is not None
                    and self.engine.output_running())
+        playing = playing and any(isinstance(out, tuple) and out[0] == "device"
+                                  for out in self._given)
+        if playing:
+            self._apply_cards()
         with self._outputs_lock:
             self._output_nodes = nodes if playing else set()
             if not self._output_nodes:
                 self._waiting = set()
             followed = self._outputs_followed
-        if not self._output_nodes:
+        if not playing:
             if followed is not None:
                 self._outputs_followed = None
                 followed.close()
@@ -1311,6 +1570,13 @@ class MixEngineController:
             self._outputs_seen(monitored_objects(), fresh=True)
             return
         self._outputs_followed = subscribe(self._outputs_seen)
+
+    def _apply_cards(self, objects: Optional[list] = None):
+        """Tell the engine the outputs' sound cards: it follows how late
+        each plays (docs/technical/DEVICES_DESIGN.md)"""
+        cards = output_cards(objects)
+        main = None if self._target in (None, SILENT) else cards.get(self._target)
+        self.engine.set_cards(main, cards)
 
     def _outputs_seen(self, objects: list, fresh: bool = False):
         """PipeWire's objects now: the devices of their own not there
@@ -1335,6 +1601,8 @@ class MixEngineController:
                 self.engine.restart_outputs(sorted(back))
             if fresh and nodes - waiting:
                 self.engine.revive_outputs()
+            # (a card plugged in again may have another number)
+            self._apply_cards(objects)
         except (RuntimeError, AttributeError):
             return
         for name in sorted(back):
@@ -1387,6 +1655,79 @@ class MixEngineController:
             if track.is_monitor:
                 self.let_input_go()
 
+    def _needed(self, track: Track) -> Optional[tuple]:
+        """The part of a track's file its sound needs (seconds; None: all):
+        what its fades leave (pieces.window); all of it while a point of
+        its chain is probed (at its output, its fades have acted: as when
+        it is not probed)"""
+        from .pieces import window
+        if self.probe is not None and self.probe[0] is track \
+                and self.probe[1] < len(track.effects):
+            return None
+        return window(track)
+
+    def _window(self, track: Track) -> Optional[tuple]:
+        """That part as the engine takes it (frames, [start, end)): it
+        reads the file there only"""
+        from .pieces import WINDOW_MARGIN
+        bounds = self._needed(track)
+        if bounds is None:
+            return None
+        # (a margin each side: a fade moved a little, by ear, stays in)
+        rate = self.engine.sample_rate
+        return (max(0, int((bounds[0] - WINDOW_MARGIN) * rate)),
+                int(max(0.0, min(bounds[1] + WINDOW_MARGIN, 1e9)) * rate) + 1)
+
+    def _windows(self, tracks) -> list:
+        """Per track, its window.  Kept, to know when what its sound needs
+        is no longer in it (see _in_window)."""
+        windows = [self._window(t) for t in tracks]
+        self._given_windows = {id(t): w for t, w in zip(tracks, windows) if w is not None}
+        return windows
+
+    def _ends(self, tracks) -> list:
+        """Per track, where its length ends (frames): a piece's, its
+        fade-out's end, so that the project ends with its last piece; None
+        for any other: its file's end"""
+        ends = [self._end(t) for t in tracks]
+        self._given_ends = {id(t): e for t, e in zip(tracks, ends) if e is not None}
+        return ends
+
+    def _end(self, track: Track) -> Optional[int]:
+        from .pieces import WINDOW_MARGIN, heard, is_pieced
+        bounds = heard(self.project, track) if is_pieced(self.project.folded_into(track)) else None
+        if bounds is None or bounds[1] == float("inf"):
+            return None
+        return int((bounds[1] + WINDOW_MARGIN) * self.engine.sample_rate) + 1
+
+    def _in_window(self, track: Track) -> bool:
+        """Whether the engine reads all that a track's sound needs of its
+        file, and has it end no sooner than it does; else the tracks are to
+        be given again"""
+        given = self._given_ends.get(id(track))
+        if given is not None:
+            from .pieces import heard
+            bounds = heard(self.project, track)
+            if bounds is None or bounds[1] * self.engine.sample_rate > given:
+                return False
+        given = self._given_windows.get(id(track))
+        if given is None:
+            return True
+        bounds, rate = self._needed(track), self.engine.sample_rate
+        return bounds is not None and bounds[0] * rate >= given[0] \
+            and min(bounds[1], 1e9) * rate <= given[1]
+
+    def _ends_sooner(self, track: Track) -> bool:
+        """Whether a piece now ends well before the end the engine has"""
+        from .pieces import WINDOW_MARGIN
+        given, end = self._given_ends.get(id(track)), self._end(track)
+        return given is not None and end is not None \
+            and given - end > WINDOW_MARGIN * self.engine.sample_rate
+
+    def _window_changed(self, track: Track) -> bool:
+        return (self._window(track) != self._given_windows.get(id(track))
+                or self._end(track) != self._given_ends.get(id(track)))
+
     def _offsets(self, tracks) -> list:
         """The tracks' offsets in frames, at the engine's rate"""
         rate = self.engine.sample_rate
@@ -1403,10 +1744,36 @@ class MixEngineController:
         self._load_tracks()
         self._prime_loop()
 
+    def reload_files(self):
+        """Open the tracks' files again, as they are on the disk now (the
+        engine keeps them open, and does not look at them otherwise); see
+        reload_tracks"""
+        if self.engine is None or not self._has_tracks():
+            return
+        self._open_files_again()
+        self._prime_loop()
+
+    def _open_files_again(self):
+        """_load_tracks, the files opened again and their lengths with
+        them; RuntimeError if one cannot be: all stay as they were"""
+        from . import pieces
+        had = pieces.forget_lengths()
+        self.engine.reload_files()
+        try:
+            self._load_tracks()
+        except Exception:
+            pieces.restore_lengths(had)
+            raise
+        self.files_reloaded += 1
+
     def rebuild_track(self, track: Track):
-        """A track's effect list changed"""
+        """A track's effect list changed (the tracks given again if that
+        changes what its sound needs of its file: see _windows)"""
         i = self.engine_index(track)
         if self.engine is None or i is None:
+            return
+        if self._window_changed(track):
+            self.reload_tracks()
             return
         try:
             missing = self.engine.set_effects(i, self._effect_specs(track))
@@ -1438,8 +1805,19 @@ class MixEngineController:
         where = self._where(track, effect)
         if where is None or param not in effect.parameters:
             return
+        from .fades import envelope, is_fade
+        if is_fade(effect.effect_id):
+            # (the engine's amplitude, its envelope the fade: see fades.py;
+            # moved out of where the file is read: the tracks given again,
+            # with their windows; so are they when the project now ends
+            # sooner, by more than the margin: not at each step by ear)
+            if not self._in_window(track) or self._ends_sooner(track):
+                self.reload_tracks()
+                return
+            self.engine.set_param(*where, 0, 1.0, envelope(effect))
+            return
         value, points = float(param._base_value), envelope_points(param)
-        self.engine.set_param(*where, effect.parameters.index(param), value, points)
+        self.engine.set_param(*where, self._param_index(effect, param), value, points)
 
     def param_value(self, track: Track, effect: Effect, param: EffectParameter,
                     seconds: float) -> Optional[float]:
@@ -1448,13 +1826,30 @@ class MixEngineController:
         where = self._where(track, effect)
         if where is None or param not in effect.parameters:
             return None
-        return self.engine.param_value(*where, effect.parameters.index(param), seconds)
+        from .fades import is_fade
+        if is_fade(effect.effect_id):
+            return None         # (the engine has an amplitude for it)
+        return self.engine.param_value(*where, self._param_index(effect, param), seconds)
+
+    @staticmethod
+    def _param_index(effect: Effect, param: EffectParameter) -> int:
+        """A parameter's index in the engine (its on/off: EFFECT_ON)"""
+        if param is effect.on_parameter:
+            return import_mixengine().EFFECT_ON
+        return effect.engine_parameters.index(param)
 
     def toggle_effect(self, track: Track, effect: Effect):
         effect.enabled = not effect.enabled
         if self.project:
             self.project.dirty = True
         where = self._where(track, effect)
+        from .fades import is_fade
+        if where is not None and (not self._in_window(track) or
+                                  is_fade(effect.effect_id) and self._window_changed(track)):
+            # (a fade, or what a fade-in after it needs: the part of the
+            # file its sound needs changes with it)
+            self.reload_tracks()
+            return
         if where is not None:
             self.engine.set_enabled(*where, bool(effect.enabled))
 
@@ -1889,7 +2284,7 @@ class MixEngineController:
                         ended = self.engine.stop_recording() or {}
                 except RuntimeError as e:
                     get_logger().error(f"Recording: {e}")
-                    ended = {}
+                    ended = {"failed": str(e)}
                 if ended is not None:
                     self.take_ended = ended
         if ended is not None and self.on_event:
@@ -2032,13 +2427,59 @@ class MixEngineController:
         nothing PipeWire reports telling which; the latencies are
         measured so (measure_input_offset), and so a take must have
         them.  (Taken while playing: left as they are, not cut.)"""
-        if self._input_taken == self.input:
+        apart = self._apart()
+        if self._input_taken == self.input and self._input_apart == apart:
             return
-        self.engine.start_input(None if self.input == "none" else self.input)
-        self._input_taken = self.input
-        if self.input != "none" and self.engine.output_running() and not self.is_playing:
+        # (the one taken closed first, whether the other opens or not)
+        self._input_taken = None
+        self.engine.start_input(None if self.input == "none" else self.input, apart)
+        self._input_taken, self._input_apart = self.input, apart
+        # (on its own clock, it changes nothing for the outputs)
+        if self.input != "none" and not apart and self.engine.output_running() \
+                and not self.is_playing:
             self._stop_output()
             self._start_main(self._target)
+
+    def _apart(self) -> bool:
+        """Whether the input is taken on its own clock: on the same card as
+        every output playing, and heard through no monitor track (its
+        sound must come in the outputs' cycles).  Else PipeWire makes it
+        follow the outputs' clock, or them its own, and what is recorded
+        slides against what is heard for some seconds."""
+        if self.input == "none" or self._target in (None, SILENT) \
+                or self.monitoring() is not None:
+            return False
+        return one_clock(self.input or "", [self._target] + [
+            out[1] for out in self._given if isinstance(out, tuple) and out[0] == "device"])
+
+    # A just-opened output's latency is taken as settled once it has held
+    # this long (three cycles of 1024 frames at 48 kHz, and a bit), and is
+    # waited for this long at most
+    LATENCY_HELD_SECONDS = 0.08
+    LATENCY_WAIT_SECONDS = 0.6
+
+    def _await_output_latency(self):
+        """Wait for a just-opened output's latency to hold.  Over its
+        first cycles the device's buffer fills and the latency PipeWire
+        reports grows (1095, 2119, then 2631 frames on a USB interface),
+        so what is heard slips later twice.  A take begun meanwhile was
+        placed by positions that then went back: seen as a jump of the
+        playback, it ended after a few ms, and in a project with nothing
+        else to play the end of the project stopped everything.  No
+        latency reported (the silent output, tests): nothing to wait
+        for."""
+        end = time.monotonic() + self.LATENCY_WAIT_SECONDS
+        last, since = None, time.monotonic()
+        while time.monotonic() < end:
+            latency = self.engine.output_latency()
+            if latency is None:
+                return
+            now = time.monotonic()
+            if latency != last:
+                last, since = latency, now
+            elif latency > 0 and now - since >= self.LATENCY_HELD_SECONDS:
+                return
+            time.sleep(0.005)
 
     def _heard_node(self) -> Optional[str]:
         """The device the master mix plays to, by node (None: silent)"""
@@ -2047,28 +2488,43 @@ class MixEngineController:
             return None
         return target or default_node("output")
 
-    def set_input(self, name: str):
-        """Record from another input (taken at the next take)"""
+    def set_input(self, name: str) -> Optional[Track]:
+        """Record from another input (taken at the next take).  A monitor
+        track on is of the input before: turned off, and returned"""
+        track = self.monitoring() if self.recording is None and name != self.input else None
+        if track is not None:
+            self.set_monitor(track, False)
+            self.project.dirty = True
         if self.recording is None and self._input_taken is not None and name != self.input:
             self.engine.stop_input()
             self._input_taken = None
         self.input = name
+        return track
 
-    def start_recording(self, path: str, track: Optional[Track], mono: bool = True):
+    def start_recording(self, path: str, track: Optional[Track]):
         """Record a take to `path`, for a track (None: a new one), playing
-        from the position if stopped.  RuntimeError if the input cannot be
-        taken."""
+        from the position if stopped: mono if the input has one channel,
+        else stereo (PipeWire gives the engine two: a mono input on both).
+        RuntimeError if the input cannot be taken."""
         if self.project is None:
             raise RuntimeError("no project")
         if self.engine is None or self.engine.sample_rate != self.project.sample_rate:
             # (a project with no tracks yet: an engine all the same, the
             # take its first track)
             self.load_project(self.project)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._take_input()
+        if self._target is not None and not self.engine.output_running():
+            # (it could not be started again earlier: nothing would play,
+            # nor be recorded)
+            self._start_main(self._target)
+        if self._output_fresh and not self.is_playing:
+            self._await_output_latency()
+        self._output_fresh = False
         # (given at every take: a device's lag may have changed since)
         self.engine.set_input_offset(take_offset(self.input, self._heard_node(),
                                                  self.engine.sample_rate))
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        mono = self.input != "none" and input_channels(self.input) == 1
         # (under the lock: the ticker would end a take seen not playing)
         with self._take_lock:
             self.take_ended = None
@@ -2083,7 +2539,8 @@ class MixEngineController:
 
     def stop_recording(self) -> Optional[dict]:
         """End the take: {"path", "start" (seconds), "frames", "track"},
-        None if nothing was recorded (or no take under way)"""
+        None if nothing was recorded (or no take under way); RuntimeError
+        if it could not be written"""
         with self._take_lock:
             if self.recording is None:
                 return None
@@ -2092,6 +2549,8 @@ class MixEngineController:
                 take, self.take_ended = self.take_ended, None
             else:
                 take = self.engine.stop_recording()
+        if take and "failed" in take:
+            raise RuntimeError(take["failed"])
         return dict(take, track=rec["track"]) if take else None
 
     def input_levels(self) -> Optional[tuple]:
@@ -2113,6 +2572,9 @@ class MixEngineController:
         decoded, evicted, cache_s = self.engine.cache_stats()
         lines.append(f"cache: {cache_s:.0f} s, {decoded} pages decoded, {evicted} rows evicted; "
                      f"{self.engine.pauses()} starvation pauses")
+        for name, late, made_up in self.engine.outputs_late():
+            lines.append(f"device {name or 'the default'}: its driver has it {1000 * late:+.1f} ms "
+                         f"after the master mix's, {1000 * made_up:+.1f} made up for")
         mutes = self._mutes() if self._order else []
         from .services import envelope_points
         master = import_mixengine().MASTER

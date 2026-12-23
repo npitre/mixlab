@@ -166,6 +166,8 @@ class MarkersView(TopView):
     - the top view keys and the global keys
     """
 
+    moves_playback = ('up', 'down')
+
     def __init__(self, interface):
         super().__init__(interface)
         self.name = "Markers"
@@ -337,7 +339,8 @@ class MarkersView(TopView):
         page.blank()
         page.line(f"Enter marker, f fine-tune, b quick key, d d delete, "
                   f"{key_above_enter()} new marker, Left/Right other views")
-        return page.view()
+        # (its stretches all listed: a long row goes on below)
+        return page.view(wrap=True)
 
     def on_enter(self):
         self.interface.status_message = "Markers - Up/Down go to a marker, Enter its screen, Left/Right other views"
@@ -669,7 +672,8 @@ class MarkerScreen(Mode):
         self.interface.prompt_text(
             f"Time for marker {self.marker.number} ({self.marker.name})",
             lambda text: move_marker(self.interface, self.marker, parse_time(text)),
-            initial=format_time(self.marker.time), prompt="Time: ", validate=validate)
+            initial=format_time(self.marker.time), prompt="Time: ", validate=validate,
+            value=True)
 
     def _move_here(self) -> bool:
         if self.marker.number == 0:
@@ -742,7 +746,7 @@ class MarkerScreen(Mode):
         self.interface.prompt_text(
             f"{which.capitalize()} ramp of the stretch in seconds (empty: the scene's or the default)",
             submit, initial="" if ramp.duration is None else f"{ramp.duration:g}", prompt="Ramp: ",
-            validate=validate)
+            validate=validate, value=True)
 
     def _ramp_side(self, side) -> bool:
         from ..layers import Ramp

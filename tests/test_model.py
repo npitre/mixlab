@@ -118,6 +118,24 @@ def test_save_as_other_dir_rebases_paths(project_dir):
     assert not again.validate_track_files()
 
 
+def test_files_inside_the_project_folder_are_saved_relative(project_dir, tmp_path_factory):
+    """A file inside the project's folder, given absolute (added, or a
+    take recorded, before the project had a file), is saved relative to
+    it; one outside stays absolute"""
+    project = load(project_dir)
+    project.filepath = None
+    outside = tmp_path_factory.mktemp("elsewhere") / "c.wav"
+    project.tracks[0].file = str(project_dir / "a.wav")
+    project.tracks[0].takes = [{"file": str(project_dir / "takes" / "a-1.flac"), "offset": 0.0}]
+    project.tracks[1].file = str(outside)
+    project.save(project_dir / "new.mixlab")
+    data = yaml.safe_load((project_dir / "new.mixlab").read_text(encoding="utf-8"))
+    tracks = [t for t in data['tracks'] if t.get('file')]
+    assert tracks[0]['file'] == "a.wav" and tracks[0]['takes'][0]['file'] == "takes/a-1.flac"
+    assert tracks[1]['file'] == str(outside)
+    assert project.tracks[0].file == "a.wav" and project.tracks[1].file == str(outside)
+
+
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
                     reason="root writes in a read-only folder (tools/test-ubuntu.sh's container)")
 def test_failed_save_as_leaves_the_paths_alone(project_dir):

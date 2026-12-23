@@ -362,17 +362,29 @@ class GlobalHotkeyHandler:
                                   "in it")
             return True
         ctl = self.interface.controller
+        if self.interface.probing:
+            # (the solo in place of the probe; set first: the whole mix is
+            # not heard between them)
+            ctl.solo_track(track, True)
+            self.interface.probing = False
+            ctl.set_probe(None)
+            self._say_solo(track, "soloed, the probe off", quiet=False)
+            return True
         ctl.solo_track(track)
         self._say_solo(track, "soloed" if track.solo else "unsoloed")
         return True
 
-    def _say_solo(self, track, status: str):
+    def _say_solo(self, track, status: str, quiet: bool = True):
         if track.mute:
             status += " (heard while soloed)" if track.solo else ", muted"
         if track.solo and track.is_monitor and not track.monitor:
             # (heard alone, as any soloed track, and it gives nothing)
             status += ": monitoring off, nothing heard (Shift+M turns it on)"
-        self.interface.row_status(f"Track {track.name} {status}")
+        text = f"Track {track.name} {status}"
+        if quiet:
+            self.interface.row_status(text)
+        else:                   # (more than its row shows)
+            self.interface.status_message = text
 
     def _linked(self, effect) -> str:
         """" (linked with ...)" when the parameter moves others too"""

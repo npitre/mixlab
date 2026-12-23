@@ -186,6 +186,179 @@ fn a_take_goes_on_through_the_mixer_starving() {
     }
 }
 
+/// Record a frame-numbered track from cycle 8 on, its sound back into the
+/// input as it is heard.  At each (cycle, frames) of `slips` the output
+/// falls that much further behind, the input going on (0.5 meanwhile); the
+/// input's cycles `lost` are never given to it.  The take, and its
+/// samples.
+fn record_with_dropouts(name: &str, slips: &[(u64, u64)], lost: std::ops::Range<u64>)
+                        -> (mixengine::record::Take, Vec<f32>) {
+    let dir = tmp_dir(name);
+    let track = frame_numbered(&dir, 2_000_000);
+    let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+    e.set_tracks(&[TrackSpec::new(&track)]).unwrap();
+    e.start_input(None).unwrap();
+    e.seek(100_000).unwrap();
+    e.play().unwrap();
+    let path = dir.join("take.wav");
+    let mut late = 0;
+    for k in 0..60 {
+        if k == 8 {
+            e.record(&path, true).unwrap();
+        }
+        if let Some(&(_, more)) = slips.iter().find(|s| s.0 == k) {
+            // (what the input gets before the output is known to be late)
+            let gap = vec![0.5; more as usize];
+            let from = k * CYCLE as u64 + late + HEARD_LATENCY as u64;
+            for (i, x) in gap.chunks(CYCLE).enumerate() {
+                e.push_input(x, x, at_frame(from + (i * CYCLE) as u64)).unwrap();
+            }
+            late += more;
+        }
+        let (mut l, mut r) = (vec![0f32; CYCLE], vec![0f32; CYCLE]);
+        assert!(e.wait_ready(8 * CYCLE as u64, Duration::from_secs(5)));
+        let at = k * CYCLE as u64 + late;
+        e.process_as_cycle(&mut l, &mut r, at_frame(at), HEARD_LATENCY).unwrap();
+        if !lost.contains(&k) {
+            e.push_input(&l, &r, at_frame(at + HEARD_LATENCY as u64)).unwrap();
+        }
+    }
+    assert!(e.recording_ended().is_none(), "the take ended by itself");
+    let take = e.stop_recording().unwrap().expect("a take");
+    let (_, x) = read(&path);
+    assert_eq!(x.len() as u64, take.frames);
+    (take, x)
+}
+
+/// The take's frames not the ones played there: (position, how many) of
+/// each stretch
+fn misplaced(take: &mixengine::record::Take, x: &[f32]) -> Vec<(u64, u64)> {
+    let mut wrong: Vec<(u64, u64)> = Vec::new();
+    for (j, &v) in x.iter().enumerate() {
+        let at = take.start + j as u64;
+        if frame_of(v) != at as i64 % (1 << 22) {
+            match wrong.last_mut() {
+                Some(last) if last.0 + last.1 == at => last.1 += 1,
+                _ => wrong.push((at, 1)),
+            }
+        }
+    }
+    wrong
+}
+
+#[test]
+fn a_take_follows_times_that_slide_and_lands_by_the_last() {
+    // Two clocks just started: the sound steady, frame for frame, but the
+    // times it is reported at settling over some seconds, by up to 34
+    // frames a cycle, past where they end and back.  No dropout, nothing
+    // left out: the take placed by the last times.  A real dropout
+    // meanwhile is still one
+    let dir = tmp_dir("record-slide");
+    let track = frame_numbered(&dir, 2_000_000);
+    for gap in [0u64, 2000] {
+        let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+        e.set_tracks(&[TrackSpec::new(&track)]).unwrap();
+        e.start_input(None).unwrap();
+        e.seek(100_000).unwrap();
+        e.play().unwrap();
+        let path = dir.join(format!("take-{gap}.wav"));
+        let mut slid = Vec::new();
+        for k in 0..240 {
+            if k == 8 {
+                e.record(&path, true).unwrap();
+            }
+            let late = if k >= 100 { gap } else { 0 };
+            if k == 100 && gap > 0 {
+                let from = k * CYCLE as u64 + HEARD_LATENCY as u64;
+                let x = vec![0.5; gap as usize];
+                e.push_input(&x, &x, at_frame(from)).unwrap();
+            }
+            let (mut l, mut r) = (vec![0f32; CYCLE], vec![0f32; CYCLE]);
+            assert!(e.wait_ready(8 * CYCLE as u64, Duration::from_secs(5)));
+            let at = k * CYCLE as u64 + late;
+            e.process_as_cycle(&mut l, &mut r, at_frame(at), HEARD_LATENCY).unwrap();
+            let t = k as f64;
+            let slide = (-900.0 * (-t / 25.0).exp() * (t / 25.0).cos()).round() as i64;
+            slid.push(slide);
+            e.push_input(&l, &r, at_frame((at + HEARD_LATENCY as u64).wrapping_add_signed(slide)))
+                .unwrap();
+        }
+        let step = slid.windows(2).skip(8).map(|w| (w[1] - w[0]).abs()).max().unwrap();
+        assert!((30..=34).contains(&step), "{step}");
+        let take = e.stop_recording().unwrap().expect("a take");
+        let (_, x) = read(&path);
+        let start = take.start as i64 + take.shift;
+        assert!(take.shift.abs() > 400, "{}", take.shift);
+        let begun = e.input_status().unwrap().take_start.load(Ordering::Relaxed);
+        assert_eq!(begun as i64, start + 1);
+        let wrong = x.iter().enumerate().filter(|&(j, &v)| frame_of(v) != start + j as i64).count();
+        if gap == 0 {
+            assert_eq!((take.pauses.len(), wrong), (0, 0));
+            assert_eq!(take.frames, 232 * CYCLE as u64);
+        } else {
+            assert_eq!(take.pauses.len(), 1, "{:?}", take.pauses);
+            assert!((take.pauses[0].1 as i64 - gap as i64).abs() <= 34, "{:?}", take.pauses);
+        }
+    }
+}
+
+#[test]
+fn a_take_goes_on_through_the_output_falling_behind() {
+    // An output interrupted (an underrun): what is heard goes on from
+    // where it was, later.  The take goes on, every frame where it was
+    // played but for as many as the interruption lasted, noted
+    for slips in [&[(20, 48)][..], &[(20, 1024)], &[(20, 3000)], &[(20, 700), (40, 5000)]] {
+        let (take, x) = record_with_dropouts("record-behind", slips, 0..0);
+        assert_eq!(misplaced(&take, &x), take.pauses, "{slips:?}");
+        assert_eq!(take.pauses.iter().map(|p| p.1).sum::<u64>(),
+                   slips.iter().map(|s| s.1).sum::<u64>(), "{slips:?}");
+        // (all of it up to the end)
+        assert_eq!(take.frames, 52 * CYCLE as u64);
+    }
+    // Again before the first is made up for: one dropout, as long as both,
+    // over the first's frames only
+    let (take, x) = record_with_dropouts("record-behind", &[(20, 3000), (21, 1000)], 0..0);
+    let at = take.start + 12 * CYCLE as u64;
+    assert_eq!((misplaced(&take, &x), take.pauses), (vec![(at, 3000)], vec![(at, 4000)]));
+}
+
+#[test]
+fn a_take_goes_on_where_the_input_lost_frames() {
+    // Silence in their place, what follows where it was played
+    let (take, x) = record_with_dropouts("record-lost", &[], 20..25);
+    let gap = 5 * CYCLE as u64;
+    assert_eq!(take.pauses, [(take.start + 12 * CYCLE as u64, gap)]);
+    assert_eq!(misplaced(&take, &x), take.pauses);
+    assert!(x[12 * CYCLE..17 * CYCLE].iter().all(|&v| v == 0.0));
+    assert_eq!(take.frames, 52 * CYCLE as u64);
+}
+
+#[test]
+fn a_take_asked_for_right_after_a_seek_starts_where_it_went() {
+    // What was heard before the seek goes on for the output's latency: a
+    // take asked for meanwhile starts over at the jump, whole from there
+    let dir = tmp_dir("record-after-seek");
+    let track = frame_numbered(&dir, 400_000);
+    let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+    e.set_tracks(&[TrackSpec::new(&track)]).unwrap();
+    e.start_input(None).unwrap();
+    e.play().unwrap();
+    play_as_heard(&mut e, 0, 20);
+    e.seek(200_000).unwrap();
+    let path = dir.join("a.wav");
+    e.record(&path, true).unwrap();
+    play_as_heard(&mut e, 20, 60);
+    assert!(e.recording_ended().is_none(), "the take ended by itself");
+    let take = e.stop_recording().unwrap().expect("a take");
+    let (_, x) = read(&path);
+    assert_eq!(x.len() as u64, take.frames);
+    // (a little early: the sound is given to the input 3 cycles late here)
+    assert!((199_000..203_000).contains(&take.start), "{}", take.start);
+    assert!(take.frames > 50 * CYCLE as u64, "{}", take.frames);
+    // (its first frames: the seek's fade in)
+    assert_eq!(misplaced(&take, &x[..]).iter().filter(|w| w.0 > take.start + 1024).count(), 0);
+}
+
 #[test]
 fn a_take_ends_when_the_playback_jumps() {
     let dir = tmp_dir("record-ends");
@@ -196,10 +369,20 @@ fn a_take_ends_when_the_playback_jumps() {
     e.play().unwrap();
     play(&mut e, 0, 4, CYCLE, 0);
     e.record(&dir.join("a.wav"), false).unwrap();
-    play(&mut e, 4, 10, CYCLE, 0);
-    // A seek: the take ends there
+    play(&mut e, 4, 30, CYCLE, 0);
+    // A seek, near or far: the take ends there (a near one is no dropout)
+    let here = e.state().position;
+    e.seek(here + 2000).unwrap();
+    play(&mut e, 34, 10, CYCLE, 0);
+    let near = (0..100).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        e.recording_ended()
+    }).expect("the take ended").unwrap().unwrap();
+    assert_eq!(near.pauses, []);
+    e.record(&dir.join("a.wav"), false).unwrap();
+    play(&mut e, 44, 30, CYCLE, 0);
     e.seek(300_000).unwrap();
-    play(&mut e, 14, 10, CYCLE, 0);
+    play(&mut e, 74, 10, CYCLE, 0);
     let ended = (0..100).find_map(|_| {
         std::thread::sleep(Duration::from_millis(10));
         e.recording_ended()
@@ -212,7 +395,7 @@ fn a_take_ends_when_the_playback_jumps() {
     // Stopped: recording waits for the playback
     e.stop().unwrap();
     e.record(&dir.join("b.wav"), true).unwrap();
-    play(&mut e, 24, 6, CYCLE, 0);
+    play(&mut e, 84, 6, CYCLE, 0);
     assert_eq!(e.stop_recording().unwrap(), None);
     assert!(!dir.join("b.wav").exists());
 }
@@ -599,18 +782,98 @@ fn a_take_that_ends_by_itself_as_it_is_stopped_is_answered_once() {
     e.play().unwrap();
     play(&mut e, 0, 4, CYCLE, 0);
     e.record(&dir.join("a.wav"), false).unwrap();
-    play(&mut e, 4, 10, CYCLE, 0);
+    play(&mut e, 4, 30, CYCLE, 0);
     e.seek(300_000).unwrap();
     // (stopped at once: the writer may not have seen the jump yet, and
     // sees it while answering the stop)
-    play(&mut e, 14, 10, CYCLE, 0);
+    play(&mut e, 34, 10, CYCLE, 0);
     let take = e.stop_recording().unwrap().expect("the take");
     assert!(take.frames > 0);
     std::thread::sleep(Duration::from_millis(300));
     assert!(e.recording_ended().is_none(), "an answer left over");
     // The next take's answer is its own
     e.record(&dir.join("b.wav"), false).unwrap();
-    play(&mut e, 24, 10, CYCLE, 0);
+    play(&mut e, 44, 10, CYCLE, 0);
     let b = e.stop_recording().unwrap().expect("the next take");
     assert_eq!(b.path, dir.join("b.wav"));
+}
+
+/// A take of `cycles` cycles of `cycle` frames at `rate`, from cycle 8 on,
+/// of what `history` says is heard, each cycle's input coming `latency`
+/// frames after it was captured, at times off by `slide(cycle)` frames;
+/// the input: each frame's own project position where the playback runs,
+/// else 0.  The take, and the frames not where they were played
+fn take_of(name: &str, rate: u32, cycle: u64, cycles: u64, latency: u64,
+           history: &mixengine::heard::History, slide: impl Fn(u64) -> f64)
+           -> (mixengine::record::Take, Vec<(u64, u64)>) {
+    use mixengine::heard::{Heard, HeardNow};
+    let path = tmp_dir(name).join("take.wav");
+    let heard = std::sync::Arc::new(Heard::default());
+    let (recorder, mut input) = mixengine::record::Recorder::start(rate, heard.clone());
+    let ns = |f: f64| (1e12 + f * 1e9 / rate as f64).round() as u64;
+    for k in 0..cycles {
+        let c = (k + 4) * cycle;
+        heard.publish(Some(HeardNow::of(history, ns(c as f64), c, c + 2 * cycle, rate)));
+        if k == 8 {
+            recorder.record(&path, true);
+        }
+        let first = c - latency;
+        let x: Vec<f32> = (first..first + cycle).map(|f| match history.at(f) {
+            Some((p, 1.0, _)) => p as f32 / 8388608.0,
+            _ => 0.0,
+        }).collect();
+        input.capture(&x, &x, ns(first as f64 + slide(k)));
+        if k % 20 == 0 {
+            // (the writer keeping up)
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let take = recorder.stop().unwrap().expect("a take");
+    let (_, x) = read(&path);
+    let wrong = misplaced(&take, &x);
+    (take, wrong)
+}
+
+#[test]
+fn a_slide_is_followed_at_any_rate_and_cycle() {
+    for (rate, cycle) in [(48000, 1024), (48000, 128), (48000, 4096), (96000, 1024),
+                          (96000, 2048), (192000, 4096)] {
+        let mut h = mixengine::heard::History::new();
+        h.push(0, 100_000.0, 1.0);
+        // (by the time: up to 33 frames per 1024 at 48 kHz)
+        let slide = |k: u64| {
+            let t = (k * cycle) as f64 * 48000.0 / rate as f64 / 1024.0;
+            -900.0 * (-t / 25.0).exp() * (t / 25.0).cos() * rate as f64 / 48000.0
+        };
+        let cycles = 240 * 1024 * (rate as u64 / 48000) / cycle;
+        let (take, _) = take_of("record-rates", rate, cycle, cycles, cycle, &h, slide);
+        assert_eq!(take.pauses, vec![], "{rate} {cycle}");
+        assert_eq!(take.frames, (cycles - 8) * cycle, "{rate} {cycle}");
+    }
+}
+
+#[test]
+fn nothing_played_before_a_pause_is_lost_however_late_the_input_comes() {
+    for (latency, pause) in [(300, 3000), (1024, 3000), (1200, 3000), (2048, 1024), (1500, 20000),
+                             (4000, 500)] {
+        let at = 60 * 1024 + 300;
+        let mut h = mixengine::heard::History::new();
+        h.push(0, 100_000.0, 1.0);
+        h.push(at, 100_000.0 + at as f64, 0.0);
+        h.push(at + pause, 100_000.0 + at as f64, 1.0);
+        let (take, wrong) = take_of("record-pause", 48000, 1024, 140, latency, &h, |_| 0.0);
+        assert_eq!(wrong, vec![], "{latency} {pause}");
+        assert_eq!(take.pauses, vec![(100_000 + at, pause)], "{latency} {pause}");
+    }
+}
+
+#[test]
+fn a_take_from_the_start_has_its_first_frame() {
+    for (start, latency) in [(0.0, 1024), (0.0, 1500), (0.0, 3000), (300.0, 2048)] {
+        let mut h = mixengine::heard::History::new();
+        h.push(0, start, 0.0);
+        h.push(20 * 1024 + 100, start, 1.0);
+        let (take, wrong) = take_of("record-zero", 48000, 1024, 100, latency, &h, |_| 0.0);
+        assert_eq!((take.start, take.shift, wrong), (start as u64, 0, vec![]), "{latency}");
+    }
 }

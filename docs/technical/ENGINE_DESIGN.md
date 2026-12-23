@@ -76,9 +76,9 @@ From a typical project, a concert recording of 21 tracks (25 channels),
   clang (for bindgen, which generates the C bindings), and the
   development files of libFLAC, mpg123, lilv, Rubber Band, PipeWire and
   libsystemd.
-- In-process: no protocol to design, export runs synchronously.  A crashing
-  plugin takes MixLab down; acceptable with a handful of well-known
-  plugins.  Moving the engine to its own process later stays possible.
+- In-process: there is no protocol to design.  A crashing plugin takes
+  MixLab down, which is acceptable with a handful of well-known
+  plugins.
 - Audio output: a PipeWire stream, through libpipewire directly (as
   libFLAC for FLAC).  The JACK API would go through PipeWire anyway
   (pipewire-jack), and does not give the device's playback position:
@@ -94,8 +94,10 @@ From a typical project, a concert recording of 21 tracks (25 channels),
     frame whose CRC-16 is valid (ending where the next header starts, or
     where the file ends) ends the file.  A frame cut short fails this
     test; zeros after the last frame do not change it.  The search stops
-    16 MB from the end: past that, the file is read as empty rather than
-    loaded whole into memory.  libFLAC seeks in such a file as in any
+    16 MB from the end: when no whole frame is found there, the file is
+    refused rather than loaded whole into memory.  A file that holds
+    fewer frames than its header says, such as an interrupted copy, is
+    read up to its last whole frame too.  libFLAC seeks in such a file as in any
     other.
   - MP3: libmpg123.  Its seeking is sample-exact once the file has been
     scanned at open (a fast pass building a frame index; without it VBR
@@ -151,24 +153,27 @@ playing, a file when exporting.
   independent of the device period.
 - Buses (see [ROUTING_DESIGN.md](ROUTING_DESIGN.md)): tracks without a
   file.  Each track and bus goes to the mix track or to a bus (no loop:
-  `routing::Routing::new` checks it); a bus sums what goes to it (stereo,
-  a mono input at unity on both sides, as into the master), then runs
-  its chain.  The tracks are processed in parallel as before, then the
-  buses on the real-time thread, each after those feeding it; the mix
-  sums the tracks, then the buses, going to it, in index order.
+  `routing::Routing::new` checks it); a bus sums what goes to it
+  (stereo, a mono input at unity on both sides, as into the master; mono
+  when all it sums is mono, see ROUTING_DESIGN.md), then runs its chain.
+  The tracks are processed in parallel, and each bus on the real-time
+  thread as soon as what feeds it is done (see Threads and
+  communication); the mix sums the tracks, then the buses, going to it,
+  in index order.
   - Sends: the builtin "send" lets the sound through and keeps a
     copy at its level (a gain's, automated as one: `builtin::SendFx`),
     which goes to the bus its spec names (`EffectSpec::bus`).  The
     routing is then a graph without loops (`Routing::new` orders the
     buses, Kahn's algorithm; a send making a loop is refused).
-  - Time (`Routing::time`, every block, consumers first): a node's
-    output is computed its lead ahead of the position mixed, the
-    largest of what its output's bus needs (that bus's lead plus its
-    latency) and what each send's bus needs (likewise, plus the latency
-    of the effects before the send, less the chain's), a track reading
-    its file that much further ahead.  A path arriving early goes
-    through a delay line of the difference (`Ring`, allocated with the
-    routing, 2^18 frames): only a node with sends has one on its output.
+  - Time (`Routing::time`, every block, consumers first): a node's output
+    is computed its lead ahead of the position mixed, the largest of what
+    its output's bus needs (that bus's lead plus its latency) and what
+    each send's bus needs (likewise, plus the latency of the effects
+    before the send, less the chain's), a track reading its file that much
+    further ahead.  A path arriving early goes through a delay line of the
+    difference (`Ring`, allocated with the routing: 2^18 frames at 48 kHz,
+    more at higher rates or when buses are deeply nested,
+    `Routing::ring_size`): only a node with sends has one on its output.
   - Starting at a position (`Mixer::prime_tracks`): each node must give
     out first what its consumers need first (its start: at most the
     position, before it by the latency after a send), so each joins a
@@ -194,88 +199,95 @@ playing, a file when exporting.
     or an output of its own (`Dest::Out`): a device or a stem.  A device
     or a stem has one source at most (`export::outs_of` refuses two):
     sounds are summed in buses only, so sharing one is a bus's job, and
-    each device gets one stream.
+    each device gets one stream.  A send in the mix track's effects feeds
+    a bus of its own, computed after the mix track, which goes to a
+    device, or nowhere until one is chosen (`Output::Nowhere`; see
+    ROUTING_DESIGN.md, The master mix sent to a bus).
   - A device (`Output::Device`, a headphone mix; empty: the system
     default, PipeWire's default sink, which may move while playing): a
-    track or bus going there is not in the mix; at the position played,
-    as the mix, and when the mix plays it (rendered with the mix, ahead
-    by the mix track's latency, and not through the limiter: its block
-    goes through a delay line of both latencies, the fade with it).
-    Each block forward, its block is written to its feed (`feed.rs`: a
-    lock-free ring, one writer, one reader, holding 341 ms at any
-    rate), faded as the mix, silence
-    for what is not mixed forward (stopped, backward, through the
-    stretcher): a cycle's worth each cycle.  The engine's streams share a
+    track or bus going there is not in the mix; at the position played, as
+    the mix, and when the mix plays it (rendered with the mix, ahead by
+    the mix track's latency, and not through the limiter: its block goes
+    through a delay line of both latencies, the fade with it).  Each block
+    forward, its block is written to its feed (`feed.rs`: a lock-free
+    ring, one writer, one reader, holding 341 ms at any rate), faded as
+    the mix, silence for what is not mixed forward (stopped with no live
+    track on, backward, through the stretcher, or a loop playing from its
+    rendering): a cycle's worth each cycle.  The engine's streams share a
     `node.group`: PipeWire drives them with one driver, the other device
-    following it (resampled), so they do not drift apart.  Each is a
-    client of its own, though, run in its own thread: the main stream
-    before the feed's in some cycles, after it or alongside in others.
-    So the feed's stream (a second PipeWire stream, playing the feed) does
-    not read by how much is there, which then varies by a cycle (a fill
-    of 2048 frames kept put a track there 45 ms late in one take, 64 ms
-    in another, beyond the device's own latency), but by the cycles'
-    times: PipeWire gives every stream it runs in a cycle the same time
+    following it (resampled), so they do not drift apart.  The feeds'
+    streams also set `node.lock-quantum`: the cycle keeps its length while
+    a second device plays.  Otherwise, another program asking for shorter
+    cycles (a screen reader's speech) put the two devices 5.3 ms apart at
+    once (256 frames) and up to 10 ms a few seconds later, measured with
+    two microphones on a Raspberry Pi 5; the latencies PipeWire reports do
+    not show it.  Each is a client of its own, though, run in its own
+    thread: the main stream before the feed's in some cycles, after it
+    or alongside in others.  So the feed's stream (a second PipeWire
+    stream, playing the feed) does not read by how much is there,
+    which then varies by a cycle, but by the cycles' times: PipeWire
+    gives every stream it runs in a cycle the same time
     (`pw_time.now`, the driver's), the mixer marks in each feed which
-    frame its cycle starts at (`Feed::mark`), and the feed's stream reads
-    the frames written a cycle of its own and 128 frames before its
-    cycle (`Feed::read_at`): those of the cycle before, all written by
-    then, whichever ran first.  It reads on from where it was while
-    within 48 frames of that (the cycles' wake-ups are a little off), and
-    jumps there otherwise (at first, after running dry).  That delay
-    (`Feed::delay`, growing only, as the cycles do) is counted in the
-    output's lag (`out_ahead`; see DEVICES_DESIGN, a device's lag): the
-    mix is held back by it.  Checked with the microphone of a headphone
-    adapter, next to its earbud and to USB speakers, the master mix on
-    one and a track on the other, both ways (the louder one turned down
-    30 dB to hear the other), each track found in the take a second at a
-    time: within 77 frames (1.6 ms) of where it was played, as with one
-    output, against 2190 to 3075 frames late before.  Without the
-    cycles' times (the tests reading the feeds) it keeps 2048 frames
-    there instead, waiting for them at first and after running dry,
-    dropping what goes beyond twice that.  Two streams on one device
-    would play a feed's delay apart: hence one source per device, and a
-    named device and the system default being the same one is the one
-    case not caught (they are told apart: the default may move).
-    Checked on two devices (a USB DAC and the laptop's, through dmix),
-    30 s: the tones each got, nothing dry, nothing dropped.  The silent output has
-    no such streams (the feeds are written all the same: tests read
-    them).  To silence the master mix while devices of their own play,
-    the main stream is linked to nothing instead
-    (`Engine::start_unlinked_output`: no autoconnect,
+    frame its cycle starts at (`Feed::mark`), and the feed's stream
+    reads the frames written before its cycle by the longer of the two
+    streams' cycles, and 128 frames more (`Feed::read_at`): those of
+    the cycle before, all written by then, whichever ran first.  It
+    reads on from where it was while within 48 frames of that (the
+    cycles' wake-ups are a little off), and jumps there otherwise (at
+    first, after running dry).  That delay (`Feed::delay`, growing only,
+    as the cycles do) is counted in the output's lag (`out_ahead`; see
+    DEVICES_DESIGN, A device's lag): the mix is held back by it.  It
+    includes 5 ms in reserve, which the reader uses to go ahead when its
+    device plays later than the main one, as the sound card's driver has
+    it (`Feed::set_late`; see DEVICES_DESIGN, Following where the devices
+    land): it slides there, 3 frames in a thousand, between frames by a
+    cubic (`Feed::copy_stretched`).  Checked with the
+    microphone of a headphone adapter, next to its earbud and to USB
+    speakers, the master mix on one and a track on the other, both ways
+    (the louder one turned down 30 dB to hear the other), each track found
+    in the take a second at a time: within 77 frames (1.6 ms) of where it
+    was played, as with one output.  Without the cycles' times (the tests
+    reading the feeds) it keeps 2048 frames there instead, waiting for
+    them at first and after running dry, dropping what goes beyond twice
+    that.  Two streams on one device would play a feed's delay apart:
+    hence one source per device, and a named device and the system default
+    being the same one is the one case not caught (they are told apart:
+    the default may move).  Checked on two devices (a USB DAC and the
+    laptop's, through dmix), 30 s: the tones each got, nothing dry,
+    nothing dropped.  The silent output has no such streams (the feeds are
+    written all the same: tests read them).  To silence the master mix
+    while devices of their own play, the main stream is linked to nothing
+    instead (`Engine::start_unlinked_output`: no autoconnect,
     `node.always-process`): PipeWire still runs it, by the driver of its
     group.  Checked on a Raspberry Pi 5 (PipeWire 1.4), a track to a null
     sink, 6 s: the main stream linked to nothing and running, the null
-    sink getting the tone at its level, nothing dry, nothing dropped.
-    A device named that is not there, or goes away, must not be played
+    sink getting the tone at its level, nothing dry, nothing dropped.  A
+    device named that is not there, or goes away, must not be played
     elsewhere (WirePlumber links such a stream to the default device
     instead: a cue mix on the speakers): its stream has
     `node.dont-fallback`, and waits linked to nothing.  WirePlumber links
     it only when it starts, so the stream must be started again once the
     device is there.  MixLab follows PipeWire's announcements for this,
-    with no polling (`mixlab/engine.py`, `_watch_outputs`).  While a
-    track or bus plays to a device of its own, it follows the PipeWire
-    monitor that the devices screens share (`devices.subscribe`, see
+    with no polling (`mixlab/engine.py`, `_watch_outputs`).  While a track
+    or bus plays to a device of its own, it follows the PipeWire monitor
+    that the devices screens share (`devices.subscribe`, see
     DEVICES_DESIGN.md).  When a device it waits for appears,
-    `Engine::restart_outputs` starts its stream again at once.  Just
-    after the streams were started, `Engine::revive_outputs` starts
-    again those whose feeds were not read since (`Feed::asked`), should
-    a device have appeared meanwhile.  `revive_outputs` alone was not
-    enough: a stream that ran before its device was unplugged was not
-    one it started again when the device came back.  It used to be
-    called every 2 s while playing, which hid that.  Checked on a
-    machine with null sinks, while playing: the device missing, nothing
-    linked; a sink of that name loaded, linked within a second;
-    unloaded, nothing linked; loaded again, linked again, three times
-    over.  Checked earlier on the Raspberry Pi 5 with the 2 s retry: the
-    backlog was dropped once when the device was linked.
-    Every stream to a device named (the master mix's too) also has
-    `node.dont-move`: linked to the device that is the default,
-    WirePlumber 0.5 marks it "follow the default" in its metadata, which
-    then overrides its target.  The stream would move with the default
-    (a device named must not), and one with `node.dont-fallback` is
-    destroyed on the next rescan, leaving its client and no node: a
-    track sent to the default device by name played nowhere (found on
-    Fedora 44, WirePlumber 0.5.19).
+    `Engine::restart_outputs` starts its stream again at once.  Just after
+    the streams were started, `Engine::revive_outputs` starts again those
+    whose feeds were not read since (`Feed::asked`), should a device have
+    appeared meanwhile.  `revive_outputs` does not start again a stream
+    that ran before its device was unplugged, so `restart_outputs` is
+    needed when the device comes back.  Checked on a machine with null
+    sinks, while playing: the device missing, nothing linked; a sink of
+    that name loaded, linked within a second; unloaded, nothing linked;
+    loaded again, linked again, three times over.  Every stream to a
+    device named (the master mix's too) also has `node.dont-move`: linked
+    to the device that is the default, WirePlumber 0.5 marks it "follow
+    the default" in its metadata, which then overrides its target.  The
+    stream would move with the default (a device named must not), and one
+    with `node.dont-fallback` is destroyed on the next rescan, leaving its
+    client and no node: a track sent to the default device by name played
+    nowhere (found on Fedora 44, WirePlumber 0.5.19).
   - Stems (`Output::Stem`): a track or bus whose output is a file of its
     own, an output of its own as a device is (not in the mix, at the
     position played; not played).  The export writes each in the same
@@ -302,7 +314,7 @@ playing, a file when exporting.
     pre-rolls included), so it is on its frame from a start on; soloing
     while playing, the first frames of its lead are silent.
 - Tracks are mono or stereo, following their source file.  Files with more
-  than two channels are refused (or downmixed, if ever needed).
+  than two channels are refused.
 - A track keeps its channel count through its inserts, as long as they
   allow it.  A pan makes it stereo, except a pan left centered and not
   automated on a mono track: the track stays mono, which sounds the same
@@ -311,9 +323,8 @@ playing, a file when exporting.
   Moving that pan off centre, or automating it (even centered), changes
   the channels after it: the track's chain is rebuilt.  The master is
   stereo.
-- Pan: on a mono track, places the signal between left and right (pan
-  law to decide); on a stereo track, acts as a balance, attenuating one
-  side.
+- Pan: on a mono track, places the signal between left and right; on a
+  stereo track, acts as a balance, attenuating one side.
 - Pan law: a linear balance, as ecasound's `-epp` (checked against it):
   the far side is attenuated, the near side stays at unity; at the centre
   both sides are at unity.  A mono track feeds both sides at unity.
@@ -322,16 +333,16 @@ playing, a file when exporting.
 
 The sum of the tracks goes through a track of its own, the mix track
 (track 0 in the project file, "Master" to the user): its inserts, then its
-volume and pan, then the master limiter, always last.  Unlike the other
-tracks, its volume and pan come after the inserts, as a console's master
-fader does: a fade of the mix volume is then not undone by a bus
-compressor, and the volume drives the limiter directly.  Nothing can be
-deleted or moved but the inserts; the limiter can be bypassed.  The
+volume and pan, then the master limiter, always last.  Unlike a track's,
+its volume and pan come after the inserts, as a plain bus's do and as a
+console's master fader does: a fade of the mix volume is then not undone
+by a bus compressor, and the volume drives the limiter directly.  Nothing
+can be deleted or moved but the inserts; the limiter can be bypassed.  The
 engine knows nothing of that order: the project pins it
-(`Track.ensure_builtin_effects`).  To the engine it is `mixer::MASTER`, a track index the effect
-calls accept (`set_effects`, `set_param`, `set_envelope`, `set_enabled`);
-its effects belong to the engine, not to a session, so they outlive
-`set_tracks` and can be set before it.
+(`Track.ensure_builtin_effects`).  To the engine it is `mixer::MASTER`, a
+track index the effect calls accept (`set_effects`, `set_param`,
+`set_envelope`, `set_enabled`); its effects belong to the engine, not to a
+session, so they outlive `set_tracks` and can be set before it.
 
 - Its chain runs on the sum, before the output cache (`Mixer::render`;
   in the export and a loop's rendering, `export::mix`, by the same blocks
@@ -372,17 +383,19 @@ its effects belong to the engine, not to a session, so they outlive
   little higher before a peak, which would otherwise let loud noise reach
   0.015 dB over the ceiling.  Measured
   after it: -1.013 dBTP at worst for a -1 ceiling.
-- Denormals are flushed to zero (FTZ and DAZ, `dsp::NoDenormals`) in
+- On x86-64, denormals are flushed to zero (FTZ and DAZ,
+  `dsp::NoDenormals`, which does nothing on other processors) in
   the real-time callback, the decoding and rendering workers, the export
   threads and the LV2 worker: a plugin's tail fading out reaches them,
   and each operation on one costs about 100 cycles.  The mode is put
   back where a thread is not the engine's own (the caller's, during an
   export or a loop render).
-- Whatever the limiter does, the output is clipped at full scale where
-  it becomes integers, and what was clipped is counted: by the export's
-  conversion to 24 bits, and for playback (the audio server converts) at
-  the end of each callback, after the stretcher (`dsp::clip_output`).
-  Both counts are reported (`Status::clips`, the export's result).
+- Whatever the limiter does, the output is clipped at full scale where it
+  becomes integers, and what was clipped is counted: by the export, in
+  every format but 32-bit float WAV, which keeps what is beyond full
+  scale, and for playback (the audio server converts) at the end of each
+  callback, after the stretcher (`dsp::clip_output`). Both counts are
+  reported (`Status::clips`, the export's result).
 
 ## Effects
 
@@ -390,19 +403,19 @@ its effects belong to the engine, not to a session, so they outlive
   alike (so both stay identical); the mix track's last effect (see "The
   mix track").  Its gain reduction is reported to the UI so that an
   overshooting mix shows instead of being silently squashed.
-- Built-ins written in Rust (`effects/builtin.rs`): gain (dB);
-  amplitude, a plain multiplier from 0 to 1, whose ramps are linear in
-  amplitude and so reach silence; pan; lowpass and highpass (biquads);
-  clip; limiter, which only holds the mix track's limiter settings (see
-  "The mix track"); truepeak-limiter, the same limiter on any track
-  (below); and delay, for tests only (not in the catalog).
-  There is no peak meter effect: the mixer measures each track's peak
-  as it sums the tracks.  Gain, amplitude and pan are evaluated per
-  sample.  The algorithms of gain, pan, the filters and clip are
-  ecasound's (same formulas and float arithmetic), so that projects
-  made with MixLab's earlier, ecasound-based version sound the same;
-  such projects' effect ids (`-eadb`, `-el:sc4`...) are translated when
-  loaded (`mixlab/effects.py`).
+- Built-ins written in Rust (`effects/builtin.rs`): gain (dB); amplitude,
+  a plain multiplier from 0 to 1, whose ramps are linear in amplitude and
+  so reach silence; pan; lowpass and highpass (biquads); clip; limiter,
+  which only holds the mix track's limiter settings (see "The mix track");
+  truepeak-limiter, the same limiter on any track (below); time-delay and
+  mono (below); send (see Signal flow); and delay, for tests only (not in
+  the catalog).  There is no peak meter effect: the mixer measures the
+  peak of each track and bus once it is processed.  Gain, amplitude, pan,
+  mono and a send's level are evaluated per sample.  The algorithms of
+  gain, pan, the filters and clip are ecasound's (same formulas and float
+  arithmetic), so that projects made with MixLab's earlier, ecasound-based
+  version sound the same; such projects' effect ids (`-eadb`,
+  `-el:sc4`...) are translated when loaded (`mixlab/effects.py`).
 - Plugins behind one interface: an array of control ports, audio inputs and
   outputs, `run(frames)`.  Channel adaptation:
   - mono plugin (1 in, 1 out) on a stereo track: one instance per channel,
@@ -480,31 +493,32 @@ its effects belong to the engine, not to a session, so they outlive
     frames before: after a start, a seek, a new chain or a change of
     latency (its next input is not where the last ended,
     `TrackState::next_in`), it is first given the L frames from the
-    position, what comes out dropped (`Mixer::prime`).  Before a start (a
-    play, a seek's landing, a faded loop's wrap), that is done for a
-    share of each block's time at most (`prime_tracks`, 40%), resumed in
-    the next blocks, left silent meanwhile (`Status::primings` counts
-    them): long latencies on many tracks would otherwise take longer than
-    a block (16 tracks of 8192 frames took 6 ms, a block lasting 5.3).  A
-    chain replaced while playing is primed at once (one track).  The mix is then
-    exact from the first frame.  Reading ahead follows the loop, as many
-    times round as needed; what is decoded before mixing (`Mixer::ready`)
-    covers the tracks' largest latency.  The decoders read as much further
-    ahead (`View::latency`: the largest track's and the mix track's
-    latencies, every effect counted, enabled or not, plus two blocks; the
-    old position kept during a seek as well), so that latencies longer
-    than the read-ahead window still play.  Those are the latencies when
-    the chains were made, or as the mixer finds them at each block
-    (`Status::reads_ahead`), whichever is longer: a plugin's latency may
-    follow a parameter (a lookahead setting).  The export does the same per
-    track (`export::process_track`): its first chunk is preceded by the L
-    frames from the start, dropped, and its source then goes on L ahead.
-    Tested with time-coded sources (a ramp of its own slope per track, a
-    spike every 1009 frames) through chains of delays of different
-    lengths and numbers, against the same project without them: the same
-    frames, played, after a seek, in a loop shorter than a delay, backward,
-    with a delayed mix track, and exported; and gains automated before,
-    between and after delays land on their frames, played and exported
+    position, what comes out dropped (`TrackState::prime`).  Before a
+    start (a play, a seek's landing, a faded loop's wrap), that is done
+    for a share of each block's time at most (`prime_tracks`, 40%),
+    resumed in the next blocks, left silent meanwhile (`Status::primings`
+    counts them): long latencies on many tracks would otherwise take
+    longer than a block (16 tracks of 8192 frames took 6 ms, a block
+    lasting 5.3).  A chain replaced while playing is primed at once (one
+    track).  The mix is then exact from the first frame.  Reading ahead
+    follows the loop, as many times round as needed; what is decoded
+    before mixing (`Mixer::ready`) covers the tracks' largest latency.
+    The decoders read as much further ahead (`View::latency`: the largest
+    latency of a track and the buses after it, and the mix track's, every
+    effect counted, enabled or not, plus two blocks; the old position kept
+    during a seek as well), so that latencies longer than the read-ahead
+    window still play.  Those are the latencies when the chains were made,
+    or as the mixer finds them at each block (`Status::reads_ahead`),
+    whichever is longer: a plugin's latency may follow a parameter (a
+    lookahead setting).  The export does the same per track
+    (`export::process_track`): its first chunk is preceded by the L frames
+    from the start, dropped, and its source then goes on L ahead.  Tested
+    with time-coded sources (a ramp of its own slope per track, a spike
+    every 1009 frames) through chains of delays of different lengths and
+    numbers, against the same project without them: the same frames,
+    played, after a seek, in a loop shorter than a delay, backward, with a
+    delayed mix track, and exported; and gains automated before, between
+    and after delays land on their frames, played and exported
     (`tests/engine.rs`, `tests/export.rs`).
 - "truepeak-limiter" ("Track limiter" in the catalog, apart from the
   Mix track's "Limiter"): the master limiter (`dsp::Limiter`) as an
@@ -528,6 +542,37 @@ its effects belong to the engine, not to a session, so they outlive
 - "mono" ("Stereo to mono"): left × left-% + right × right-%, one
   channel out (`builtin::Mono`; a mono input is taken as both sides),
   automated frame by frame.  What follows it sees a mono track.
+- On and off along the song (`EffectSpec::on`, `on_envelope`;
+  `effects::run_switched`): off, what an effect gets goes through; in
+  between, its output crossfades to it.  An effect that reports a
+  latency has a delay line for its input, so that off it is as late as
+  on.  Off, it runs unheard, so that it does not give out what it held
+  once back on; bypassed (`enabled`), it is not run.
+
+### Chains at rest
+
+A track whose input is silence (the cache's zero page: a piece's track
+between its passages, a file's own silence) need not run its effects
+once their tails have died away.  After each block, a chain is told
+whether its input was silent (`Chain::rest`); once silence in has given
+silence out (below -140 dB, its sends and its probe too) for its latency
+and a margin more, it is at rest: the mixer then gives silence for it
+without reading, processing or summing it, as for a track outside its
+window, until its input sounds again.  The export still reads its file,
+to know when it sounds, but does not process it.  The margin covers what
+an effect holds without reporting it as a latency: 4096 frames for
+builtin effects, plus 2 s with a Delay (its time is not a latency: what
+it holds comes out up to 2 s later, perhaps after a pause), and 10 s as
+soon as a plugin is in the chain (an echo's next repeat after a pause, a
+long reverb's tail: what a plugin holds is unknown).  An effect that
+makes sound of silence (a generator) never lets its chain rest; one
+brought in later (its On or its level automated or set by hand, or an
+Amplitude after it) wakes it: with a plugin in the chain, an automated
+value other than when it came to rest does, and so does any setting
+changed.  Buses do not rest: their input is a sum, not a page.  Resting
+changes no sample above -140 dB: the exports of a concert project came
+out the same to the decibel, and its playback took a third less during
+the talks, where its separated vocal files are silent.
 
 ## Automation
 
@@ -546,7 +591,7 @@ its effects belong to the engine, not to a session, so they outlive
   lock and no freeing in the real-time path, and editing never
   interrupts audio.
 - Evaluation:
-  - gain, amplitude and pan: per sample;
+  - gain, amplitude, pan, mono and a send's level: per sample;
   - the other effects (the filters, clip, and plugins, which take one
     value per `run()` call) get their parameters at the start of each
     sub-block: blocks are split every 32 frames of the project timeline
@@ -576,21 +621,24 @@ float, so it is streamed through a cache.
    FLAC seek lands on a frame start.  MP3 frames (1152 samples) do not
    align; mpg123 decodes from the preceding frame, a small cost.
 2. Rows: since every track always plays at the same position, the cache
-   is organised in rows: row p is page p of every track, the same 0.34 s of
-   the project timeline.  Pages are positioned on the project timeline at
-   the project rate (after resampling, and after a start offset if tracks
-   ever get one), so a row is always one instant for all tracks.  Muted
-   tracks are decoded too (and tracks left out by a solo): otherwise
-   unmuting one would have to wait for its pages, pausing all the others.
+   is organised in rows: row p is page p of every track, the same 0.34 s
+   of the project timeline.  Pages are positioned on the project
+   timeline at the project rate (after resampling, and after the track's
+   offset), so a row is always one instant for all tracks.  Muted tracks
+   are decoded too (and tracks left out by a solo): otherwise unmuting
+   one would have to wait for its pages, pausing all the others.
 3. Row table: an array indexed by row number (about 28,000 rows for the
    2 h 40 min of the project above at 48 kHz), with one atomic 64-bit
-   word per row (`state`) that packs two numbers: the index of the row's
-   buffer ("none" when the row is not cached) and the count of tracks
-   whose page is decoded.  A row is complete when the count reaches the
-   number of tracks.  Packing both in one word means a reader can never
-   pair a stale count with a reused buffer.
-   The real-time thread only reads complete rows: one atomic load per row,
-   whatever the number of tracks, without a lock and never waiting.  Tracks
+   word per row (`state`) that packs two numbers: the row's generation
+   (advanced each time it is evicted) and the count of tracks whose page
+   is decoded.  A row is complete when the count reaches the number of
+   tracks.  Each row also has one entry per channel, naming the page of
+   the pool that holds it, or the shared zero page (see Memory below).
+   The real-time thread only reads complete rows: one atomic load per row
+   to find it complete, and per channel read, the entry and the state
+   again (a row evicted meanwhile reads as silence, so that a reader can
+   never pair a complete row with pages taken for its next generation);
+   without a lock and never waiting.  Tracks
    always stay in sync: the playhead only advances when the next row is
    complete (see Transport, "Starvation").  Tracks shorter than the project
    get zero-filled pages past their end, so rows always complete.  A page
@@ -600,15 +648,15 @@ float, so it is streamed through a cache.
 4. Read-ahead in order of need: there is no job queue.  Each time a
    decoder thread looks for work, it computes the rows wanted from the
    current transport state (the `View`: playhead, pending seek target,
-   loop, pins), most urgent first (`wanted_rows`, `next_job`), and takes
-   the first page not decoded whose track is free.  After a seek, the
-   rows from the target come first, each row's pages decoded in
-   parallel; the old position's current row and the rest follow.  Seek
-   latency therefore does not depend on the read-ahead window.  The
-   window is small, 2 s by default (6 rows), and may never exceed half
-   the cache budget: the cache is meant to hold minutes, the read-ahead
-   only enough to ride over a slow disk read.  Play starts once the
-   first row is complete.
+   loop, pins, and how far the mixer reads beyond and before the
+   position), most urgent first (`wanted_rows`, `next_job`), and takes the
+   first page not decoded whose track is free.  After a seek, the rows
+   from the target come first, each row's pages decoded in parallel; the
+   old position's current row and the rest follow.  Seek latency therefore
+   does not depend on the read-ahead window.  The window is small, 2 s by
+   default (6 rows), and may never exceed half the cache's capacity: the
+   cache is meant to hold minutes, the read-ahead only enough to ride over
+   a slow disk read.  Play starts once the first row is complete.
 5. Decoder reuse: workers keep their decoders open and know their position.
    The next page in sequence needs no seek.
 6. Seek coalescing: since the order is computed afresh for each page, a
@@ -617,16 +665,34 @@ float, so it is streamed through a cache.
    Each seek gets a sequence number, which the mixer publishes once it
    has switched to the target, so the decoders know when the target has
    become the playhead.  Scrubbing decodes around where it stops only.
-7. Eviction: within a configurable budget, whole rows at a time, least
+7. Eviction: within a configurable budget, a row's pages at a time, least
    recently used first, so going back a few seconds or minutes hits the
    cache.  Never evicted: the page playing (or about to, at a seek's
-   target), the frames a loop's rendering holds (see 8), the
-   read-ahead window, the whole loop region while looping, and the ranges
-   given to `Engine.set_pins` (meant for about 1 s around the current
-   marker and its neighbours in the marker modes; MixLab does not call
-   `set_pins` so far), in that order, three quarters of the cache at most
-   (`wanted_rows`), a row wanted twice counted once (the read-ahead within
-   a loop, a rendering's hold over its loop).  Details below.
+   target), the frames a loop's rendering holds (see 8), the rows just
+   before the position that the mixer reads to start there, the read-ahead
+   window, the old position's page during a seek, the whole loop region
+   while looping, and the ranges given to `Engine.set_pins` (meant for
+   about 1 s around the current marker and its neighbours in the marker
+   modes; MixLab does not use it), in that order, three quarters of the
+   cache at most (`wanted_rows`), a row wanted twice counted once (the
+   read-ahead within a loop, a rendering's hold over its loop).  Details
+   below.
+   The files stay open, with their decoders, from one set of tracks to
+   the next (`source/shared.rs`): a change to the tracks (one added,
+   a take ended, a monitor track turned on) opens only the files that no
+   track had.  A track's source is a place in a file, and borrows a
+   decoder of that file for each read: the one already at that place, or
+   else one more, up to as many as the file has tracks (8 at most), or
+   else the one unused the longest.  The pieces of a track made of
+   pieces, mostly of the same few files, share them.  When each source
+   opened its file anew, a concert of 243 pieces, of 25 files, took 7.7 s
+   over sshfs on a Raspberry Pi 5 at each change.  A file already open is
+   not looked at again: `reload_files` has the next `set_tracks` open
+   them all again (loading a project, and MixLab's `:reload-files`).
+   MixLab keeps the lengths it knows of the files as long
+   (`pieces.file_seconds`).  A file found changed when one more decoder
+   is not mixed with the old one: the decoders already open go on alone.
+   Exports open the files themselves.
 8. Export bypasses the cache: it opens its own decoders and reads each
    file sequentially, in its own threads (see Export).  The files are
    opened, and sought to the start, all at once (over a network each
@@ -653,83 +719,99 @@ A lock-free linked list would be complex and fragile.  Instead, recency is
 recorded with timestamps and the least recently used rows are found by an
 occasional scan, done by the decoder workers.
 
-- Row buffers: all tracks' pages of a row live in one buffer, planar, at
-  fixed offsets: the stride.  A mono track takes one channel of 16384
-  float32 (64 KB), a stereo track two, so a row takes as many channels as
-  the project has: 25 for the project above (17 mono and 4 stereo
-  files), 1.6 MB, 4.8 MB per second of project.  The cache only holds
-  source channels: what plugins do to the channel count later does not
-  matter here.
+- Pages: the pool is cut into pages of one channel, 16384 float32
+  (64 KB).  A row names a page of the pool for each channel that sounds
+  in it: a mono track takes one, a stereo track two.  A silent page takes
+  none: its entry names the shared zero page, one static page of zeros
+  that every reader gets as an ordinary slice (nothing to fill, nothing to
+  free).  A track's pages are silent outside its window (a track with fades,
+  a piece above all: named at once, no job, no decoding) and when they
+  decode to pure silence (checked after decoding, the pages then given
+  back to the pool at once).  The memory a row takes is that of the
+  channels that sound in it: 25 channels for the project above (17 mono
+  and 4 stereo files), 1.6 MB, 4.8 MB per second of project, at most;
+  a project of 250 pieces of which 28 sound at a time takes about the
+  same, not ten times that.  The cache only holds source channels: what
+  plugins do to the channel count later does not matter here.
 - Memory: the budget is allocated as one zeroed block when the tracks
   are set (the system maps its pages only once written, so a large
-  budget costs nothing until used), and cut into as many row buffers as
-  fit (at least 4).  No allocation happens afterwards, so no
-  fragmentation, and the budget is exact.  Free row buffers sit on a free
+  budget costs nothing until used), and cut into as many pages as fit
+  (at least 4 rows of every channel).  No allocation happens afterwards,
+  so no fragmentation, and the budget is exact.  Free pages sit on a free
   list owned by the decoder side.  The budget is set in bytes, and shown as
-  the playing time it holds for the current project: 1 GB holds 655 rows,
-  about 3.7 minutes for the project above; 4 GB about 15 minutes.
+  the playing time it holds for the current project, its capacity: the
+  rows it holds when each takes as many pages as the most any row may
+  need (the channels of the tracks whose windows overlap it, from the
+  sources' windows when the tracks are set).  The read-ahead, loops and
+  holds are measured against that capacity, so that what is pinned
+  always fits; rows with fewer pages (silence decoded, or fewer pieces
+  sounding) let the cache keep more than its capacity says.  1 GB holds
+  655 rows, about 3.7 minutes for the project above; 4 GB about 15
+  minutes.
 - Reconfiguration: any change to the tracks (`set_tracks`: adding or
   removing a track, replacing a source file, changing its offset) can
-  change the stride or what the pages hold.  The simplest correct thing
-  is done: a new cache, decoder pool and mixer
+  change the number of channels in a row or what the pages hold.  The
+  simplest correct thing is done: a new cache, decoder pool and mixer
   are built and swapped in, and decoding starts at the playhead, which
   plays on from there as after a seek (a few ms).  The old mixer is
   freed once the real-time thread has started two more callbacks.  Such
   changes are rare and interactive.  (The project rate is fixed when the
   `Engine` is created.)
-- Limits: the read-ahead window is clamped to half the budget.  Pinned
-  ranges (read-ahead, loop region, pins) must leave room to evict: loops
-  are at most 60 s (MixLab's repeat; 290 MB for the project above, of the
-  1 GB default) and marker neighbourhoods, if pinned, a few seconds.  At most
-  three quarters of the cache's buffers are pinned: past that, the least
-  urgent rows are left out, the pins (added last) first.
-- Row records: one per row number: the atomic `state` (buffer index and
-  completion count, above) and the atomic `last_used` (u64).  Recency is
+- Limits: the read-ahead window is clamped to half the cache's capacity.
+  Pinned ranges (read-ahead, loop region, pins) must leave room to
+  evict: loops are at most 60 s (MixLab's repeat; 290 MB for the project
+  above, of the 1 GB default) and the ranges given to `set_pins` must be a few
+  seconds at most.  At most three quarters of the cache's capacity is
+  pinned: past that, the least urgent rows are left out, the pins (added
+  last) first.
+- Row records: one per row number: the atomic `state` (generation and
+  completion count, above), the atomic `last_used` (u64), and the row's
+  entries (an atomic u32 per channel).  Recency is
   accounted per row, in project timeline terms: all tracks of a row are
   used together, so per-page accounting would only multiply the work.
 - Touching: the real-time thread keeps a tick counter (incremented once per
   callback).  For each block it mixes, it stores the current tick in the
   `last_used` of the row(s) the block came from: a few relaxed atomic
   stores per callback, whatever the number of tracks.  A row gets the
-  current tick when its buffer is taken (its first page), so read-ahead
+  current tick when it takes its first page of the pool, so read-ahead
   rows do not look ancient before being played.
 - Pinning is computed, not stored: each time a job is chosen, a row is
-  pinned if it is within the read-ahead window, in the loop region, in a
-  pinned range, or needed by a pending seek (`wanted_rows`).  These
+  pinned if it is one of those listed in 7 above (`wanted_rows`).  These
   ranges come from the `View` (playhead, loop, pins, seek target),
   refreshed from what the real-time thread published before each choice.
   Nothing has to be cleared when they change.
-- Eviction runs when a worker needs a row buffer and the free list is
-  empty: it scans the row records (one per row of the project, about
-  28,000 for the project above: a short pass), skips pinned and empty rows and
-  rows still being written, and selects the oldest `last_used` ones (a
-  partial selection, `select_nth_unstable`, not a full sort) until 5% of
-  the cache's buffers are free or waiting to be (`Sched::alloc`).  A row
-  is evicted whole: its one buffer holds every track.  Evicting in
-  batches keeps scans rare.  Only one worker scans at a time (under the
+- Eviction runs when a worker needs pages and the free list has too
+  few: it scans the row records (one per row of the project, about
+  28,000 for the project above: a short pass), skips pinned rows, rows
+  naming no page of the pool (silent rows cost nothing kept) and rows
+  still being written, and evicts the oldest `last_used` ones until 5%
+  of the pool's pages are free or waiting to be (`Sched::alloc`).  A row
+  is evicted whole, all its tracks' pages: how many that frees depends
+  on how many channels sound in it.  Evicting in batches keeps scans
+  rare.  Only one worker scans at a time (under the
   scheduler's lock); the others carry on with the pages they are
   decoding.
-- Freeing safely (deferred reclamation): an evicted row is first
-  unlinked, its `state` atomically set to "no buffer", so the real-time
-  thread can no longer find it.  The real-time thread may still be reading
-  it in the current callback, so the buffer is retired with the current
-  tick and returns to the free list only once the real-time thread has
-  started a later callback (its tick has advanced past the retirement tick
-  by 2, which means the callback that might have loaded the old state
-  is over).  (Envelopes and effect chains are not retired this way: they
-  come back through the garbage queue, see Automation.)
-- Filling a row: a worker takes a free buffer for a row when it decodes
-  the first page of that row, and publishes its index in the row's
-  `state` at once, with a count of 0.  Other workers then write their
-  tracks' pages into the same buffer, concurrently, at disjoint offsets,
-  and increment the count (release ordering); the real-time thread loads
-  the state (with an ordering at least as strong as acquire) before
-  touching the samples.  A complete row is never written
+- Freeing safely (deferred reclamation): an evicted row first gets its
+  next generation, no track decoded, so the real-time thread can no
+  longer find it complete, and its entries name no page.  The real-time
+  thread may still be reading it in the current callback, so its pages
+  are retired with the current tick and return to the free list only
+  once the real-time thread has started a later callback (its tick has
+  advanced past the retirement tick by 2, which means the callback that
+  might have loaded the old state is over).  (Envelopes and effect
+  chains are not retired this way: they come back through the garbage
+  queue, see Automation.)
+- Filling a row: a worker takes free pages for its track's channels,
+  names them in the track's entries, writes them, and increments the
+  row's count (release ordering); workers fill a row's tracks
+  concurrently, each in its own pages.  The real-time thread loads the
+  state (with an ordering at least as strong as acquire) before loading
+  an entry and touching the samples.  A complete row is never written
   again until it is evicted.
 - Why the real-time thread can never lose a page it needs: pinning covers
   the read-ahead window, so only rows away from the playhead are evicted.
-  If that were ever wrong (a bug), the real-time thread would see a row
-  with no buffer or an incomplete one, which is the ordinary
+  If that were ever wrong (a bug), the real-time thread would see an
+  incomplete row, which is the ordinary
   missing-page case: the mix pauses (see Transport), never a crash or
   wrong samples.
 - When playback is stopped, the callback still runs (outputting silence)
@@ -755,9 +837,8 @@ worker is decoding page 3 of some track when a seek to a sample inside page
    aborted, and goes into the cache: it is useful if playback comes back.
 3. When its worker hands that track back, the first page wanted for the
    track is page 100: the decoder seeks (about 1 ms) and decodes it (about
-   0.9 ms).  Other workers do the same for the other tracks.  21 tracks on
-   14 workers take about two rounds: about 5 ms until every track has page
-   100.
+   0.9 ms).  Other workers do the same for the other tracks: with a
+   worker for each of the 21 tracks, they are all decoded at once.
 4. Meanwhile the real-time thread keeps playing the old position from pages
    0 to 2 (about 1 s of audio, far more than needed).
 5. Once every track has page 100 (and 101 if needed), the real-time thread
@@ -798,9 +879,12 @@ export's own.  MixLab
 loads such files like any other.
 
 A track's offset is applied after resampling, so it is exact in project
-frames (`source/offset.rs`): positive, the file starts that late, silence
-before; negative, its start is dropped.  The track's length, hence the
-project's, follows.  Export shifts its sources the same way.
+frames (`source/offset.rs`): positive, the file starts that late,
+silence before; negative, its start is dropped.  The track's length,
+hence the project's, follows.  The same source holds the track's window
+(`with_window`): silence outside it, without reading the file.  A
+piece's length ends where `ends` says, whatever its window.  Export
+shifts its sources the same way.
 
 Requirement: output sample n must be the same whether it was reached by
 playing sequentially or by seeking anywhere.  Otherwise a page decoded after
@@ -866,30 +950,51 @@ or a synthetic one, `Engine::push_input`, for tests) measures its level
 and, while armed, hands what it gets to a writer thread through a
 lock-free queue of blocks allocated up front, each placed: the position
 heard when its first frame entered the input (the cycle's time less the
-input's latency, the published heard position followed back: exact
-while playing on), plus an offset for what the input's latency as
+input's latency, among the runs published, which go back 200 ms: see
+What is heard), plus an offset for what the input's latency as
 reported leaves out (`Engine::set_input_offset`).  The writer makes a
-take of it: a 24-bit FLAC file (mono: the first channel; WAV if the
-file name says so), from the first block placed while playing forward
-at speed 1, ending when stopped or when the playback stops or jumps.
-After a crash, the file is read up to its last whole frame (see
-"Supported source formats").  The queue holds about 5 s of input at
-any rate: 256 blocks at 48 kHz, and more above, as the cycles are
-counted in frames.  A full queue loses frames, counted.  A
-write that fails (a full disk), or the flush each second failing, ends
-the take at once, the same way a jump of the playback does.  The take
-keeps what was written, `Take.error` says why, and MixLab announces it
-without waiting for the stop.
+take of it: a 24-bit FLAC file (WAV if the file name says so), stereo or
+mono as asked: MixLab asks for mono when the input has one channel, and
+a mono take keeps the first of the two that PipeWire gives.  It begins
+with the first block placed while playing forward at speed 1.  It ends
+when `Engine::stop_recording` is called, or by itself when the playback
+jumps, goes backward or changes speed.
 
-The writer thread, `mixengine-takes`, sleeps until there is something
-to do.  The input's side wakes it once it has queued 1024 frames, about
-21 ms at 48 kHz, however short the input's cycles are.  A start or stop
-of a take wakes it too, and during a take it also wakes once a second to
-bring the file up to date.  While the input is open without a take, as
-when monitoring, the input's side queues nothing and the writer doesn't
-wake at all.  It used to poll every 5 ms, 200 times a second.  Waking it
-from the real-time thread is an unpark: no lock, and a futex wake only
-when the writer is asleep.
+- A jump is told from an output that has fallen behind by the stretch of
+  playback that what is heard belongs to (`Run::leg`, see "What is
+  heard"), whose number changes at each jump.
+- A jump in the take's first half second does not end it: the take
+  starts over from there (`SETTLING`), because a seek made just before
+  recording is only heard after the output's latency.
+- While the playback is stopped or paused, the take waits.  MixLab ends
+  it when the playback stops.
+- A take goes on through an interruption of the sound, each frame
+  staying where it was played.  `Take.pauses` lists where each
+  interruption was and how long it lasted.
+- While a take is recorded, the playback goes on past the end of the
+  project, in silence (`Command::PastEnd`).
+- A WAV take ends at 4 GB, the most its header can state.
+
+[RECORDING_DESIGN.md](RECORDING_DESIGN.md) says more on where a take goes
+in time.
+
+After a crash, the file is read up to its last whole frame (see "Supported
+source formats").  The queue holds about 5 s of input at any rate: 256
+blocks at 48 kHz, and more above, as the cycles are counted in frames.  A
+full queue loses frames: they are counted, and silence takes their place
+in the take.  A write that fails (a full disk), or the flush each second
+failing, ends the take at once, the same way a jump of the playback does.
+The take keeps what was written, `Take.error` says why, and MixLab
+announces it without waiting for the stop.
+
+The writer thread, `mixengine-takes`, sleeps until there is something to
+do.  The input's side wakes it once it has queued 1024 frames, about 21 ms
+at 48 kHz, however short the input's cycles are.  A start or stop of a
+take wakes it too, and during a take it also wakes once a second to bring
+the file up to date.  While the input is open without a take, as when
+monitoring, the input's side queues nothing and the writer doesn't wake at
+all.  Waking it from the real-time thread is an unpark: no lock, and a
+futex wake only when the writer is asleep.
 
 The writer never waits for the disk.  Once a second it hands what it
 wrote to the system, so that the file is whole if MixLab crashes.
@@ -900,19 +1005,21 @@ it and wakes it from its sleep without waiting for it: it calls
 fdatasync one last time, over the whole take, and ends.  A disk slow to
 sync only spaces the syncs out.  An fdatasync waits for everything the
 system has to write: on a Raspberry Pi 5's SD card, with 800 MB
-pending, it took over 10 s.  When the writer itself waited for it, the
-input was lost meanwhile and the stop was given up on.
+pending, it took over 10 s.  If the writer waited for it, the queue would
+fill up and lose input, and stopping the take would have to wait too.
 
 The heard position is shared by the sessions (`Engine::heard`): a
 rebuild does not leave the input placing by an old one.
 
-- Tests (`tests/record.rs`): the output fed back into the synthetic
-  input as heard, the take holds the frame-numbered track's frames at
-  the positions it is placed at, every frame (in pieces other than the
-  output's cycles, after a seek, arriving later with the offset set);
-  a take ends at a seek, waits while stopped; readable while recording;
-  levels and clips.  Each checked to fail with the placement one frame
-  off, or the offset ignored.
+- Tests (`tests/record.rs`): the output fed back into the synthetic input
+  as heard, the take holds the frame-numbered track's frames at the
+  positions it is placed at, every frame (in pieces other than the
+  output's cycles, after a seek, arriving later with the offset set); a
+  take ends at a seek but starts over at one it has just begun with, goes
+  on past the project's end, waits while stopped, goes on through the
+  playback starving, the output falling behind and the input losing
+  frames; readable while recording; levels and clips.  Each checked to
+  fail with the placement one frame off, or the offset ignored.
 - Through PipeWire (a null sink, MixLab playing into it, its monitor
   taken as the input: no hardware): 3 s recorded, nothing lost, every
   frame one cycle (1024 frames) off, a constant the null sink's latency
@@ -954,19 +1061,37 @@ what the input got is not the project's, and is never played back.
 - Real-time thread: the PipeWire stream's process callback, run by
   PipeWire's data thread with real-time priority (`mixengine/src/output.rs`).
   The stream asks for cycles of 1024 frames (`node.latency` 1024/rate) at
-  the project's rate (`node.rate`).  The silent output ("none", for
+  the project's rate (`node.rate`), or as many as
+  `Engine::set_stream_frames` says: MixLab asks for 128 while a monitor
+  track is on (RECORDING_DESIGN.md).  The silent output ("none", for
   tests) runs it from a thread of its own at the same pace, in cycles of
-  1024 frames too.  Applies pending commands, runs every track's
+  1024 frames too, each timed when it was due, not when the thread woke:
+  a clock as steady as a device's.  The streams always start at full
+  volume (`state.restore-props` false): WirePlumber otherwise gives a
+  stream the volume it remembers for its `media.role`, the one of the
+  last music player turned down, and mixers do not show it.  Applies pending commands, runs every track's
   chain, the sum and the master, publishes position and meter peaks.  No
   allocation, no lock, no I/O, no Python.
-- Mixing threads (`mixengine/src/parallel.rs`): the tracks of a block
-  are processed by the callback and a pool of helper threads (the cores
-  but one, at most 7; `Engine::set_mix_threads`), each taking the next
-  track not taken (one atomic word: the job's generation, its size and
-  the next track), each track into its own buffers; the callback then
-  sums them in track order, so the mix is the same, bit for bit, as on
-  one thread (`tests/parallel.rs`).  The callback works too and waits
-  only for tracks a helper has already taken: a helper waking late finds
+- Mixing threads (`mixengine/src/parallel.rs`): the tracks of a block are
+  processed by the callback and a pool of helper threads (the cores but
+  one, at most 7; `Engine::set_mix_threads`), each taking the next track
+  not taken (one atomic word: the job's generation, its size and the next
+  track), each track into its own buffers; the callback then sums them in
+  track order, so the mix is the same, bit for bit, as on one thread
+  (`tests/parallel.rs`).  A bus starts as soon as what feeds it is done
+  (`mixer::Flow`): each track, once rendered, is noted by its thread
+  (level, sends, delay lines) and counts down the inputs of the buses it
+  feeds; a bus with none left is listed ready, and the callback processes
+  the ready buses before each track it takes and while it waits for the
+  helpers' last ones, rather than all of them after the tracks.  The buses
+  stay on the callback's thread: run on whichever thread gave their last
+  input, their plugins' state moving between cores, they took 60% longer
+  (the pitch correctors of a concert project), and the callback spun
+  meanwhile.  Each bus sums its inputs in its fixed order: the same mix to
+  the bit.  With a solo or a probe (one delay line for it), or a bus to
+  make ready first (after a seek: see `render_bus`), the buses are
+  processed after all the tracks.  The callback works too and waits only
+  for tracks a helper has already taken: a helper waking late finds
   nothing left.  As a helper that has taken a track could be preempted,
   helpers take part in a real-time callback only once they run at its
   priority, asked of PipeWire as for its own threads (RealtimeKit if need
@@ -981,50 +1106,51 @@ what the input got is not the project's, and is never played back.
   (`Status::rt_refused`, logged once by MixLab).  The helpers are the
   engine's, shared by its successive mixers (`set_tracks`), so they are
   neither started nor made real-time again each time; a second caller
-  while one runs a job (never, as mixers play one at a time) mixes
-  alone.  A thread is made real-time through the thread utilities of
-  the PipeWire context of an output playing, if any (module-rt's:
-  RealtimeKit, or the process's own rights; `pw_thread_utils_acquire_rt`,
-  the global ones, does nothing since PipeWire 1.0); module-rt acts only
-  on PipeWire's own threads (since PipeWire 1.6 at least), so when it
-  refuses, or with no output, RealtimeKit is asked directly over D-Bus
-  (`pwshim.c`, libsystemd's sd-bus).  An output stopping waits for a
-  request in progress.  Through RealtimeKit
-  the request is answered later: the helper waits (up to 1 s) to find
-  itself real-time.  A track that panics (a bug) is counted done wherever it ran: the block ends as any other, then the
-  panic goes on from the callback (a helper lives on).  Between
-  blocks the helpers spin 50 µs (the next block of the cycle follows:
-  16 per cycle at 4 times the speed), then sleep until woken.  On a
-  Raspberry Pi 5 with a 27-track project (13 reverbs, 17 compressors),
-  the longest cycle of 21.3 ms took 16.6 ms at 4 times the speed rather
-  than 26.5 (underruns), 12.1 at twice rather than 17.7, helpers not
-  real-time (the callback was not either); all real-time (RealtimeKit,
-  priority 20), 13 to 15 ms at 4 times the speed.  The mix track's
-  chain, the limiter and the stretcher stay on the callback.
+  while one runs a job (never, as mixers play one at a time) mixes alone.
+  A thread is made real-time through the thread utilities of the PipeWire
+  context of an output playing, if any (module-rt's: RealtimeKit, or the
+  process's own rights; `pw_thread_utils_acquire_rt`, the global ones,
+  does nothing since PipeWire 1.0); module-rt acts only on PipeWire's own
+  threads (since PipeWire 1.6 at least), so when it refuses, or with no
+  output, RealtimeKit is asked directly over D-Bus (`pwshim.c`,
+  libsystemd's sd-bus).  An output stopping waits for a request in
+  progress.  Through RealtimeKit the request is answered later: the helper
+  waits (up to 1 s) to find itself real-time.  A track that panics (a bug)
+  is counted done wherever it ran: the block ends as any other, then the
+  panic goes on from the callback (a helper lives on).  Between blocks the
+  helpers spin 50 µs (the next block of the cycle follows: 16 per cycle at
+  4 times the speed), then sleep until woken.  On a Raspberry Pi 5 with a
+  27-track project (13 reverbs, 17 compressors), the longest cycle of 21.3
+  ms took 16.6 ms at 4 times the speed rather than 26.5 (underruns), 12.1
+  at twice rather than 17.7, helpers not real-time (the callback was not
+  either); all real-time (RealtimeKit, priority 20), 13 to 15 ms at 4
+  times the speed.  The mix track's chain, the limiter and the stretcher
+  stay on the callback.
 - Decoder pool: a number of workers set with the tracks, at normal
   priority: twice the cores, never more than the tracks (a thread beyond
   them has nothing to do).  From storage slow to answer they mostly wait
   for their reads, and a seek, which wants a page of every track, lands
   sooner the more wait together; more than twice the cores only shares
   them, the pages wanted first waiting their turn (measurements in
-  engine.rs, decoder_threads).  Each track
-  owns one decoder (libFLAC, mpg123 and the WAV reader are not thread-safe
-  per stream), and a worker checks a track out for the duration of a job,
-  so jobs of one track run one at a time while different tracks decode in
-  parallel.  A worker takes the first page wanted (in the order computed
-  afresh from the `View`, see "Disk streaming and cache") whose track is
-  not checked out.  The workers sleep until something wakes them, and a
-  worker taking a job wakes another, so that work spreads over the pool.
-  The control side wakes them when it changes what is wanted.  What the
-  real-time thread publishes (the playhead, a seek done, how far the
-  mixer reads) wakes them through a bell (`cache::Bell`).  At the end of
-  each cycle, the real-time thread compares what it published with what
-  it published when it last rang.  It rings when the playhead has moved
-  by 2048 frames, when a seek is done, when a read distance changes, or
-  when buffers the decoders retired have come free.  Ringing unparks a
-  thread of its own, the watcher (`mixengine-watch`), which wakes a
-  worker.  This takes no lock in the real-time thread, and the futex
-  wake behind it happens only when the watcher is asleep.
+  engine.rs, decoder_threads).  Each track's source borrows a decoder of
+  its file for each read (see "Disk streaming and cache"), and one thread
+  at a time uses it (libFLAC, mpg123, libopusfile and the WAV reader are
+  not thread-safe per stream).  A worker checks a track out for the duration of a job, so jobs of
+  one track run one at a time while different tracks decode in parallel.
+  A worker takes the first page wanted (in the order computed afresh from
+  the `View`, see "Disk streaming and cache") whose track is not checked
+  out.  The workers sleep until something wakes them, and a worker taking
+  a job wakes another, so that work spreads over the pool.  The control
+  side wakes them when it changes what is wanted.  What the real-time
+  thread publishes (the playhead, a seek done, how far the mixer reads)
+  wakes them through a bell (`cache::Bell`).  At the end of each cycle,
+  the real-time thread compares what it published with what it published
+  when it last rang.  It rings when the playhead has moved by 2048 frames,
+  when a seek is done, when a read distance changes, or when pages the
+  decoders retired have come free.  Ringing unparks a thread of its own,
+  the watcher (`mixengine-watch`), which wakes a worker.  This takes no
+  lock in the real-time thread, and the futex wake behind it happens only
+  when the watcher is asleep.
 
   Nothing changing, nothing wakes: a stopped engine's decoders don't
   wake at all.  Playing, the watcher wakes about 25 times a second at
@@ -1032,31 +1158,36 @@ what the input got is not the project's, and is never played back.
   within 2048 frames, far less than the read-ahead itself, which is at
   least a page of 16384 frames.
 
-  The bell replaced polling.  First every worker polled every 5 ms,
-  which woke them 4300 times a second and cost 11 % of a core while
-  idle.  Then one worker polled, every 5 ms while playing and every
-  100 ms when stopped.  A test that relied on that delay to make the
-  mixer starve now uses a cycle longer than the read-ahead instead.
+  The workers do not poll, because polling would wake them all the time:
+  every 5 ms, it takes 11 % of a core while idle.
 
   Why a pool and not one thread per track: with one thread per track the
   kernel sees dozens of equal threads and cannot know that the first page
   of every track after a seek matters more than the read-ahead of another
   one.  The pool serves the most urgent pages first, across all tracks, and
-  its size does not grow with the number of tracks.  Seek latency stays
-  about one page decode per track spread over the workers (a few ms for 21
-  tracks on 14 workers).
+  its size never exceeds twice the cores, however many tracks there are.
+  Seek latency stays about one page decode per track spread over the
+  workers (a few ms for 21 tracks).
 
-  Decoding includes resampling, and the workers also put retired row
-  buffers back on the free list once the real-time thread is past them
+  Decoding includes resampling, and the workers also put retired
+  pages back on the free list once the real-time thread is past them
   (deferred reclamation), keeping that work off the real-time thread.
-- Python threads: the UI's.  The slow calls release the global
-  interpreter lock (loading tracks and plugins, setting effects and
-  parameters, exports, loop renderings, `track_loudness`, the effect
-  catalog); the quick ones keep it.  A call never waits for the
-  real-time thread, except when the command queue is full: then
-  `Session::cmd` retries every millisecond for up to 500 ms, and drops
-  the command if the queue is still full.  (Without an output, it
-  applies the queued commands itself instead.)
+- Python threads: the UI's.  The slow calls release the global interpreter
+  lock (loading tracks and plugins, setting effects and parameters,
+  exports, loop renderings, `track_loudness`, the effect catalog); the
+  others keep it, which includes starting an output or an input and
+  stopping a take, although these can wait for PipeWire or for the take's
+  writer.  A call waits for the real-time thread in two cases only:
+  - The command queue is full.  `Session::cmd` retries every millisecond
+    for up to 500 ms, then keeps the command in a backlog.  The backlog
+    is sent, in order, before any later command and whenever the state is
+    read, so no command is lost.  (Without an output, `Session::cmd`
+    applies the queued commands itself.)
+  - `set_tracks` is called while playing.  It waits for the old mixer to
+    fade out, 200 ms at most.
+- The follower (`mixengine/src/follow.rs`), while outputs of their own
+  play: it reads from the sound cards' drivers how late each device plays
+  (DEVICES_DESIGN.md).
 - Export threads: an export runs alongside playback (the call waits for
   it, without the GIL or the engine's lock).  The graph runs in chunks
   of 65536 frames (`CHUNK`): for each chunk, as many scoped threads as
@@ -1067,18 +1198,21 @@ what the input got is not the project's, and is never played back.
   loudness of each chunk while the next one is mixed.  Decoding is sequential per
   track, with the export's own decoders and no cache.  libFLAC encodes
   on one thread, as described below.
-- Python to engine: commands (play, stop, seek, loop, set parameter, swap
-  envelope, replace a chain, mute) through a lock-free single-producer
-  single-consumer queue of 1024 commands.  What the real-time thread
-  replaces (chains, envelopes, stretchers, loop renderings) comes back
-  through a second such queue, the garbage queue, and the control side
-  frees it whenever it sends a command.
-- Engine to Python: position, per-track peaks and the starvation pause
-  count in a shared structure the UI reads.
+- Python to engine: commands (such as play, stop, seek, loop, set
+  parameter, swap envelope, replace a chain, mute, solo) through a
+  lock-free single-producer single-consumer queue of 1024 commands.  What
+  the real-time thread replaces (chains, envelopes, stretchers, loop
+  renderings) comes back through a second such queue, the garbage queue,
+  and the control side frees it whenever it sends a command.
+- Engine to Python: what the UI reads, such as the position, the peaks,
+  the limiter's reduction and the count of starvation pauses, in a shared
+  structure.
 
 ## Transport
 
 - Position in samples.
+- At the end of the project, playback stops, except while a take is
+  recorded: it then goes on in silence.
 - All tracks share one playhead and always play together: no track ever
   plays while another one waits for its samples.
 - Readiness is checked one block ahead: before rendering a block, the
@@ -1110,6 +1244,20 @@ what the input got is not the project's, and is never played back.
   as since.  A pause of 2 s or more between two cycles is the stream
   stopped and started again, not counted.  `Engine.xruns()` gives both
   counts for the main output.
+- A mix that does not keep up plays with gaps, and MixLab lives on
+  (`mixengine/src/rest.rs`).  RealtimeKit gives its priority only with a
+  limit (`RLIMIT_RTTIME`, 200 ms): the kernel kills the whole process,
+  saying nothing, once a real-time thread has run that long without
+  sleeping.  A callback always late finds the next cycle already due,
+  and never sleeps.  It therefore asks the kernel at each block how long
+  it has worked since it last slept (`getrusage`: its processor time and
+  its voluntary context switches), and after 50 ms it sleeps for 10 ms.
+  The interface and the decoders get the processor meanwhile, so that
+  what was asked can be undone.  The mixing threads sleep when the
+  callback does.  A callback that keeps up sleeps at each cycle and never
+  rests this way.  On a Raspberry Pi 5, a project at 192 kHz played below
+  speed 1 is such a mix: Rubber Band alone takes more than the callback's
+  time there.
 - Export never pauses: it decodes what it needs itself, in its own
   threads, before mixing each chunk.
 - Loop (`LoopKind::Exact`): the real-time thread wraps from the end sample
@@ -1145,10 +1293,17 @@ too.
   N on, project position P moving by R per frame (1 forward, -1
   backward, the speed through the stretcher, 0 still: silence, a pause,
   a stop, a seek not heard yet).  Consecutive runs that continue each
-  other merge.
+  other merge.  Each run also has the number of the stretch of playback
+  it belongs to (`Run::leg`).  A jump, such as a seek or a loop's wrap,
+  starts a new number; a pause or a stop does not.  Recording uses it to
+  tell a jump, which ends a take, from an output that has fallen behind,
+  which does not.
 - Each output cycle it publishes, with the cycle's start time
   (monotonic clock), the runs from the frame heard then (the cycle's
-  first frame less its latency, below) up to what is mixed.  The control
+  first frame less its latency, below) up to what is mixed.  With them
+  go the runs of the 200 ms before (`heard::BEFORE`), if there is room,
+  for recording only: the input's sound comes its latency after it was
+  captured, and what is heard may have changed since.  The control
   side reads the clock when asked and extrapolates within those runs:
   the position is exact to the frame, between cycles as well.
 - A seek shows its target at once, still until its frames are heard
@@ -1183,11 +1338,13 @@ periods of 1024: 1024 frames.
   read when the driver wakes up, and paired with the cycle's smoothed
   time.  Adding it to `pw_time.delay` counts the device's buffer twice
   (positions then come out 21 ms early).
-- PipeWire does not see what a device delays after its playback pointer
-  (a codec, a FIFO: what ALSA's `snd_pcm_delay` adds to the buffer
-  fill): its timing comes from the space free in the buffer.  Such a lag
-  counts only once declared to PipeWire, as a latency offset on the
-  device; MixLab then follows it.
+- PipeWire does not see what a device delays after its playback pointer (a
+  codec, a FIFO: what ALSA's `snd_pcm_delay` adds to the buffer fill): its
+  timing comes from the space free in the buffer.  For the position
+  reported, such a lag counts only once it is declared to PipeWire, as a
+  latency offset on the device.  The lag set in MixLab's Devices view is
+  another thing: it lines the outputs up with each other
+  ([DEVICES_DESIGN.md](DEVICES_DESIGN.md), A device's lag).
 - Checked against a device in `tests/device.rs`: a private PipeWire, its
   ALSA driver playing to a fake device (`tests/device/pcm_mixtest.c`)
   whose pointer moves at exactly the sample rate and which tells when it
@@ -1298,10 +1455,12 @@ forward.  Playing backward therefore replays the mix computed while
 playing forward, from an output cache (`mixengine/src/outcache.rs`):
 
 - Forward playback writes every clean block of the mix to it, before the
-  master limiter: no fade (seek, start, stop, starvation) and no loop
-  wrap.  Backward playback reads it in reverse, still through the master
-  limiter, and computes nothing: no decoding, no effects.  Forward
-  playback never reads it.
+  master limiter.  A block with a fade (a seek, a start, a stop, a
+  starvation) is not written; one in which an exact loop wraps is, both
+  sides of the wrap.  Nothing is written while a live track is on.
+  Backward playback reads it in reverse, still through the master limiter,
+  and computes nothing: no decoding, no effects.  Forward playback does
+  not read it, except in a rendered loop (below).
 - Pages of 4096 stereo frames, each with the range of frames it holds.  A
   write next to or across the range extends it; a write elsewhere in the
   page replaces it (the newest wins).  Rewriting a cached page evicts
@@ -1310,11 +1469,11 @@ playing forward, from an output cache (`mixengine/src/outcache.rs`):
   48 kHz).  No read-ahead: only what was played can be played backward.
 - Only the mixer (real-time thread) uses it: no locks, no atomics, all
   memory allocated when the mixer is built (zeroed: mapped lazily).
-- Any change to the mix (parameter, envelope, effect chain, bypass, mute)
-  flushes it at once by bumping a generation number; a new set of tracks
-  builds a new mixer, hence a new cache.  During backward playback a
-  change goes forward again from there (the flush waits for the
-  backward fade-out, which still reads the cache).
+- Any change to the mix (parameter, envelope, effect chain, bypass, mute,
+  solo, probe, routing) flushes it at once by bumping a generation number;
+  a new set of tracks builds a new mixer, hence a new cache.  During
+  backward playback a change goes forward again from there (the flush
+  waits for the backward fade-out, which still reads the cache).
 - Turning backward: the forward playback fades out over one block without
   moving, then backward playback fades in from the last frame heard.
   Turning forward: the backward playback fades out, then forward playback
@@ -1330,23 +1489,25 @@ playing forward, from an output cache (`mixengine/src/outcache.rs`):
   seamlessly.  Forward playback caches both sides of the loop's wrap
   (what was heard there), so once the loop has played through,
   backward playback has all of it.
-- Rendered loops (`Engine::set_loop(Some(region), LoopKind::Rendered)`; MixLab's marker
-  fine-tune uses only these): the mixer plays the loop from the output
-  cache in both directions and writes nothing there, so that every pass
-  sounds as when playing through, whichever the direction.  The region
-  is rendered by `Engine::loop_prime_job` (the export's rendering, from
-  3 s before the loop so that reverb tails and compressor envelopes are
-  as when playing; under 0.1 s for a 5 s loop of a 20-track
-  project); its last 5 ms fade into the frames before its start, so the
-  wrap goes on as the song does into the start.  `Engine::prime` hands
-  it to the mixer (`Command::Prime`), which stores it in the output
-  cache.  Until then the loop waits in silence (a loop that replaces
-  playback fades the mix out first).  A change to the mix fades the loop
-  out, flushes the cache, and waits again, in the same direction, for a
-  new rendering: `Engine::loop_needs_prime` tells (the mix and the loop
-  as last rendered), and MixLab's ticker renders it.  A rendering is
-  discarded if the mix or the loop changed since it started (a
-  generation number, bumped by every change); one that arrives while
+- Rendered loops (`Engine::set_loop(Some(region), LoopKind::Rendered)`;
+  MixLab's marker fine-tune uses only these): the mixer plays the loop
+  from the output cache in both directions and writes nothing there, so
+  that every pass sounds as when playing through, whichever the direction.
+  The region is rendered by `Engine::loop_prime_job` (the export's
+  rendering, from 3 s before the loop so that reverb tails and compressor
+  envelopes are as when playing; under 0.1 s for a 5 s loop of a 20-track
+  project), which reads the tracks from the decoded-audio cache when it
+  can.  Its last 5 ms fade into the frames before its start, so the wrap
+  goes on as the song does into the start.  `Engine::prime` hands it to
+  the mixer (`Command::Prime`), which stores it in the output cache.
+  Until then the loop waits in silence (a loop that replaces playback
+  fades the mix out first).  A change to the mix fades the loop out,
+  flushes the cache, and waits again, in the same direction, for a new
+  rendering: `Engine::loop_needs_prime` tells (the mix and the loop as
+  last rendered), and MixLab's ticker has it rendered in a background
+  thread.  While a probe is on, a loop is not rendered: it plays as mixed.
+  A rendering is discarded if the mix or the loop changed since it started
+  (a generation number, bumped by every change); one that arrives while
   playback fades out before a flush is stored after the flush.  Python:
   `Engine.prime_loop()` (without the GIL or the engine lock).
 - A loop played by the mixer (not rendered) can be primed too before
@@ -1364,7 +1525,8 @@ target only once the export is complete (`export.rs`; the formats in
   32-bit float with its fact chunk: the samples unrounded; a plain RIFF
   file, refused beyond 4 GB), MP3 (a constant bit rate or
   LAME's variable one, V0 to V9) and Opus (a variable bit rate around
-  the one asked, 32 to 510 kbit/s).  Stereo, at the project's rate unless
+  the one asked, 32 to 510 kbit/s).  Mono or stereo (see Mono or stereo
+  below), at the project's rate unless
   the export asks for another (`ExportJob::at_rate`: the range, the
   tracks' offsets and the envelopes are scaled to it, the files are
   opened at it, and the effects and the limiter run at it).  MixLab
@@ -1372,28 +1534,39 @@ target only once the export is complete (`export.rs`; the formats in
   engine leaves the resampling to libopusenc.  The
   master limiter keeps the mix within full scale, and the conversion to
   integers clamps whatever is left (counted, and reported if any).
+- An export ignores the solo, which is for listening.  It refuses to
+  write over a file that a track plays, and so does each stem.
+- Mono or stereo (`export::file_channels`): the file has one channel when
+  everything heard in it is mono, else two, and each stem likewise.  It
+  is known before anything runs, from the tracks' files and what each
+  chain gives (`effects::chain_channels`), as a bus's channels are
+  (ROUTING_DESIGN.md, Channels), since a writer needs it to start.  Two
+  things differ from a bus's channels.  A muted track or bus counts for
+  nothing, as nothing unmutes it during the export, and a monitor track
+  neither, being silent there.  The mix track's effects count: a pan off
+  centre or a reverb makes the file stereo, a "Stereo to mono" makes it
+  mono.  The sound is not looked at: a stereo file with the same sound on
+  both sides makes a stereo export.  The mix runs on two channels all the
+  same, both alike when it is mono, and the left one is written, so the
+  file holds what plays.
 - Dither (FLAC and WAV, asked for at 16 bits): triangular (TPDF), one
   step peak, the sum of two uniform values added before rounding; its
   generator (xorshift64*) starts from the same seed at every export, so
   a file does not depend on when it was made.  Not needed at 24 bits.
 - libFLAC writes a seek table, so that the export itself seeks quickly
   when played back or reused as a source.
-- libFLAC encodes on one thread.  libFLAC 1.5 can encode on several,
-  and the engine used to ask for up to 8, but that never made an export
-  faster.  The encoding runs alongside the mixing and the limiter, and
-  it never held them up.  Measured with 8 threads and with one, the
-  times were the same within noise.  On an AMD Ryzen 9 8945HS, a FLAC
-  export took as long as a WAV export, about 196 ms for two minutes of
-  one track.  On a Raspberry Pi 5, FLAC at level 8 took 50 to 80 ms more
-  than WAV either way.  libFLAC alone was six times faster with 8
-  threads, but that never showed in an export.  The request also never
-  took effect under Python, because its lookup searched the global
-  scope, where Python leaves libFLAC invisible.  It was removed rather
-  than fixed.  libFLAC 1.4, Ubuntu 24.04's, has no threads anyway.
+- libFLAC encodes on one thread.  libFLAC 1.5 can encode on several, but
+  that does not make an export faster: the encoding runs alongside the
+  mixing and the limiter, and never holds them up.  Measured with 8
+  threads and with one, the times are the same within noise.  On an AMD
+  Ryzen 9 8945HS, a FLAC export takes as long as a WAV export, about 196
+  ms for two minutes of one track.  On a Raspberry Pi 5, FLAC at level 8
+  takes 50 to 80 ms more than WAV either way.  libFLAC 1.4, Ubuntu
+  24.04's, has no threads anyway.
 - MP3: libmp3lame (`libmp3lame.so.0`) is opened with dlopen when first
   used (`encode::mp3_encoder`, `Engine.mp3_encoder()`: its version, None
   when it is not there), and given the float samples
-  (`lame_encode_buffer_ieee_float`), joint stereo, quality 2.  The LAME
+  (`lame_encode_buffer_ieee_float`), mono or joint stereo, quality 2.  The LAME
   tag (the encoder delay and padding: gapless) is written over the
   first frame once the file is complete, so a decoder that honours it
   (ours, ffmpeg) gives back exactly the frames exported.
@@ -1421,22 +1594,30 @@ target only once the export is complete (`export.rs`; the formats in
   chunk while the next is mixed): integrated loudness (ITU-R BS.1770-4:
   K-weighting, 400 ms blocks, absolute and relative gates), true peak
   (4x oversampling) and sample peak, returned with the frames clipped
-  (`ExportReport`).  Checked against ffmpeg's ebur128 filter, on a test
+  (`ExportReport`).  A mono file is measured as one: its loudness is what
+  any meter reads in it, 3 dB lower than the same sound on two channels.
+  Checked against ffmpeg's ebur128 filter, on a test
   mix and on a 2 h project (same loudness to 0.1 LU, same true peak).
 - Speed: bound by decoding and plugins (5 zita-reverbs dominate on the
   project above): about 216 times real time there (see Measurements).
 
 ## Python interface
 
-Times in seconds.  Tracks and effects are addressed by index: track i is
-the project's track i, effect j its effect j.
+Times in seconds.  Tracks and effects are addressed by index.  Track i is
+the i-th track given to `set_tracks`: MixLab gives only the tracks that
+play something, and keeps the correspondence (`engine_index` in
+`mixlab/engine.py`).  Bus b is the node that comes b places after the last
+track, and `MASTER` is the mix track.  Effect j is the track's effect j
+in the project.
 
 The module (`mixengine/src/python.rs`) holds the class `Engine`, the
-class `State`, the constant `MASTER` (the mix track's index), the
+class `State`, the constants `MASTER` (the mix track's index),
+`EFFECT_ON` (an effect's on/off, as a parameter's index) and
+`SOLO_NOTHING` (a solo on a track the engine does not have), the
 function `delay_max(rate)` (the longest latency compensated at that
-rate, in frames, which is also the most an output's lag is made up
-for) and the constant `INTERFACE`: the number of this interface, raised with every
-change MixLab must know of (a method, an argument, a result or a
+rate, in frames, which is also the most an output's lag is made up for)
+and the constant `INTERFACE`: the number of this interface, raised with
+every change MixLab must know of (a method, an argument, a result or a
 meaning added or changed), together with `ENGINE_INTERFACE` in
 `mixlab/engine.py`.  MixLab refuses a module whose number is not its
 own, an engine not rebuilt after an update ("run make"), which could
@@ -1446,14 +1627,16 @@ otherwise fail without a word:
 # Setting up
 eng = Engine(sample_rate=48000, cache_mb=1024, readahead=2.0, workers=0, reverse_mb=256)
 eng.sample_rate                       # (a property)
-eng.set_tracks(paths, effects=None, mutes=None, offsets=None, outputs=None, buses=None, live=None)  # per track: {path, channels, seconds, file_rate, missing}; offsets in frames (see "Resampling"); outputs: bus or None; buses: as set_buses, in the same rebuild; live: per track, monitoring the input
+eng.set_tracks(paths, effects=None, mutes=None, offsets=None, outputs=None, buses=None, live=None, windows=None, ends=None)  # per track: {path, channels, seconds, file_rate, file_seconds, missing}; offsets in frames (see "Resampling"); outputs: bus or None; buses: as set_buses, in the same rebuild; live: per track, monitoring the input; windows: per track, (start, end) frames where it is heard at all, None for all of it (silence outside, its file not read); ends: per track, the frame its length ends at, None for its file's end
 eng.set_buses([{"effects": [...], "mute": False, "output": None}, ...])  # rebuilds; per bus: effects missing
 eng.set_output(node, output)          # where a track or bus (tracks + index) goes: None (the mix track), a bus, ("device", node), ("stem", name) or "nowhere"; a send in the mix track's effects feeds a bus computed after it (docs/technical/ROUTING_DESIGN.md)
 eng.set_solo(node_or_None)            # only that track's or bus's output to the mix track
+eng.set_cards(main, outs)             # the outputs' sound cards (ALSA's numbers: main's or None; {device: card}): where each device plays is followed (see DEVICES_DESIGN.md)
+eng.outputs_late()                    # per output of its own: (device, s later than the main output as its driver has it, s made up for)
 eng.set_lags(main, outs)               # the devices' own lags (frames): the main output's, each output of its own's in their order; every output lined up on what is heard (docs/technical/DEVICES_DESIGN.md)
 eng.set_probe(node_or_None, fx=0)     # what a chain (MASTER: the mix track's) has just before its effect fx (its effect count: its output) heard instead of the mix, through the limiter; eng.probed(): (node, fx) or None
 eng.outsides()                        # the outputs of their own: [(node, times dry, frames dropped)]
-# a bus's "stem": a name: the export writes it beside its file; export() then has "stems": [{path, clipped, loudness, true_peak, sample_peak}]
+# a bus's "stem": a name: the export writes it beside its file; export() then has "stems": [{path, clipped, channels, loudness, true_peak, sample_peak}]
 eng.length()                          # project length in seconds
 
 # Output
@@ -1478,6 +1661,10 @@ eng.set_effects(t, [{"kind": "gain", "params": [5.0]},
                     {"kind": "ladspa:sc4", "params": [...], "enabled": True,
                      "envelopes": [None, [(0.0, -12.0), (242.0, -6.0)], ...]}])  # [(index, why)] not loaded
 eng.set_param(t, fx, p, value, envelope=None)   # value, and envelope [(seconds, value)] or None
+# An effect's on/off (1 on, 0 off: its input through, as late as its
+# latency; in between, crossfading): "on" and "on_envelope" in its dict,
+# p = mixengine.EFFECT_ON in set_param and param_value.  Off, it runs
+# unheard, so that it does not give out what it held once back on.
 eng.set_enabled(t, fx, False); eng.set_mute(t, True)
 eng.param_value(t, fx, p, seconds)    # None if no such parameter
 eng.master_missing()                  # the mix track's effects not loaded: [(index, why)]
@@ -1490,23 +1677,26 @@ eng.clips(); eng.nonfinite(); eng.pauses()
 eng.xruns()                           # the main output's (cycles done late, gaps between cycles)
 eng.nonfinite_at()                    # (node, effect) of the last non-finite samples, or None
 eng.take_cycle_time()                 # longest output cycle since the last call (seconds)
+eng.reload_files()                    # the next set_tracks opens the files again (changed on the disk)
 eng.set_mix_threads(helpers=None)     # mixing threads besides the real-time one, from the next set_tracks
 eng.helped(); eng.rt_refused()        # tracks' blocks mixed by the helpers; their real-time refusals
 eng.errors()                          # decoding errors since the last call
 eng.cache_stats()                     # (pages decoded, rows evicted, cache size in seconds)
+eng.set_profiling(on)                 # time the real-time thread's work (off by default)
+eng.profile()                         # {part: seconds} since last asked: "callback" (all of it), "commands", "latency" (following the latencies), "render", within it "tracks" (its own share and waiting for the mixing threads'), "gave", "buses", "sum", "master"; "track-work" (all threads' time on tracks), "track-work-rt"; "frames" mixed
 
 # Export
 eng.export(path, start=None, end=None, progress=None, format="flac", bits=24,
            level=5, dither=False, mp3="320", opus=160, rate=None)
     # format "flac", "wav", "mp3" or "opus"; mp3 "V0".."V9" too; opus: kbit/s
     # rate: the file's, 8000 to 384000 Hz (None: the engine's; see ExportJob::at_rate)
-    # None if cancelled, else {clipped, loudness, true_peak, sample_peak}
+    # None if cancelled, else {clipped, channels, loudness, true_peak, sample_peak, stems}
 
 # Recording (docs/technical/RECORDING_DESIGN.md)
-eng.start_input(target)               # a PipeWire node ("" the default), or None: a synthetic input (push_input)
+eng.start_input(target, apart=False)  # a PipeWire node ("" the default), or None: a synthetic input (push_input); apart: on its own clock, not in the outputs' group (see RECORDING_DESIGN.md, Clocks)
 eng.stop_input()
 eng.record(path, mono=True)           # a take, FLAC or WAV by its name, placed where it is played
-eng.stop_recording()                  # {path, start, frames, pauses}, or None if nothing was recorded
+eng.stop_recording()                  # {path, start, frames, pauses, error}, or None if nothing was recorded
 eng.recording_ended()                 # a take that ended by itself (with its "error" if a write failed), or None
 eng.take_start()                      # where the take begins, seconds; None before it has
 eng.input_levels()                    # (peak left, peak right, clipped, lost, recorded); None without an input
@@ -1529,7 +1719,7 @@ Engine.effect_text_value(kind, index, text)     # a text as the plugin reads it,
 
 - An effect that cannot be loaded (plugin not installed, unknown id)
   keeps its place in the chain and passes the audio through, so the
-  indices are always the project's; `set_tracks` and `set_effects` say
+  effects' indices are always the project's; `set_tracks` and `set_effects` say
   which (and why).
 - `state()` is consistent with every call made before it: until the
   real-time thread has applied the commands sent (it counts them), it
@@ -1544,28 +1734,33 @@ Engine.effect_text_value(kind, index, text)     # a text as the plugin reads it,
 Design for testability:
 
 - Decoding behind a trait, `Source { seek(frame), read(buf) }`; the FLAC,
-  MP3 and WAV decoders in production.  Tests use a synthetic source whose sample n is a function
-  of n (a ramp encodes the position exactly: float32 holds integers up to
-  2^24), so a page from the wrong place or at an offset is an exact
-  mismatch.  The synthetic source (`source/synth.rs`) counts seeks and
-  reads, and can be made slow (a delay per read); it cannot be made to
-  fail, but one cache test wraps it in a source whose first read fails.
+  MP3, Opus and WAV decoders in production.  Tests use a synthetic source
+  whose sample n is a function of n (a ramp encodes the position exactly:
+  float32 holds integers up to 2^24), so a page from the wrong place or at
+  an offset is an exact mismatch.  The synthetic source
+  (`source/synth.rs`) counts seeks and reads, and can be made slow (a
+  delay per read); it cannot be made to fail, but one cache test wraps it
+  in a source whose first read fails.
 - No hidden clock: the scheduler takes the playhead (its `View`) as
   input.
 - Scheduling logic separate from threads: plain single-threaded code that
   tests step through deterministically.
 
 The tests are the unit tests in the sources (`cargo test` runs them:
-cache, resampler, envelopes, effects, the limiter and other DSP,
-loudness, the output cache, what is heard, the stretcher, the queue,
-LV2, the mixing threads) and the files in `mixengine/tests/`: `sources.rs` (decoders),
-`mixer.rs` (transport and mixing), `engine.rs` (the engine end to end,
-offline), `export.rs`, `lv2.rs`, `stress.rs` (concurrency),
-`parallel.rs` (mixing on several threads, the same to the bit),
-`ecasound_parity.rs` (skipped without ecasound) and `device.rs` (a
-private PipeWire, skipped without it).
+cache, resampler, envelopes, effects, the limiter and other DSP, loudness,
+the output cache, what is heard, the stretcher, the queue, LV2, CLAP, the
+feeds to the devices, the takes' queue and files, the mixing threads) and
+the files in `mixengine/tests/`: `sources.rs` (decoders), `mixer.rs`
+(transport and mixing), `engine.rs` (the engine end to end, offline),
+`export.rs`, `lv2.rs`, `stress.rs` (concurrency), `parallel.rs` (mixing on
+several threads, the same to the bit), `routing.rs` (buses, sends, solo
+and probe), `record.rs` (takes), `live.rs` (monitor tracks),
+`loopstart.rs` and `preroll.rs` (how a start is prepared), `check.rs` (the
+plugin checker), `ecasound_parity.rs` (skipped without ecasound) and
+`device.rs` (a private PipeWire, skipped without it).
 
-Cache tests (`cache.rs`):
+Cache and transport tests (`cache.rs`, `effects/mod.rs` for the chains
+at rest, `tests/mixer.rs`, `tests/engine.rs`):
 
 - Correctness: rows hold exactly the synthetic samples, across page
   boundaries and past the end of a file; tracks of different lengths
@@ -1575,8 +1770,15 @@ Cache tests (`cache.rs`):
   half the cache and following the playhead.
 - Worked example above, step by step, with the expected jobs, decoder
   seeks and cache contents after each step.
-- Reclamation: a retired row buffer is never reused before the real-time tick
-  has advanced by 2 (simulated callbacks).
+- Reclamation: a retired page is never reused before the real-time tick
+  has advanced by 2 (simulated callbacks); a row evicted while a reader
+  holds it reads as silence.
+- Silence: a track outside its window and a page decoded as
+  pure silence take no page of the pool; a chain rests once a burst
+  through a filter and a delay has died away (not before its delay's
+  latency and the margin more), a plugin's chain after 10 s; the capacity counts the most
+  pages a row may need, and a project of pieces played through fits
+  where its full rows would not.
 - Eviction: budget never exceeded, with a mix of mono and stereo tracks;
   pinned rows (a loop region, pins) never evicted; the rows just played
   stay cached; a region looped many times is decoded once; a loop longer
@@ -1585,9 +1787,10 @@ Cache tests (`cache.rs`):
 - Workers: real decoder threads fill the cache, seek after seek.
 - Mute: muted tracks are decoded like the others; unmuting never pauses
   the mix.
-- Reconfiguration: adding and removing tracks (mono and stereo) drops the
-  cache, recomputes the stride and gives exact samples afterwards; rows
-  with tracks shorter than the project complete, zero-filled.
+- Reconfiguration: adding and removing tracks (mono and stereo) drops
+  the cache, recomputes the channels of a row and gives exact samples
+  afterwards; rows with tracks shorter than the project complete,
+  zero-filled.
 - Starvation: a slow source on one track pauses the whole mix (every track
   stops at the same sample, silence out, counted), never blocks the
   real-time thread and never gives wrong samples.  Playback resumes at the
@@ -1597,38 +1800,38 @@ Cache tests (`cache.rs`):
 - Seek: the old position keeps playing until every track has the new one,
   then all switch at the same block.
 - Concurrency: `tests/stress.rs`, a multithreaded stress test: the real
-  decoder threads on a cache of 12 rows (constant eviction and buffer
+  decoder threads on a cache of 12 rows (constant eviction and page
   reuse) while the mixer plays at about 50 times real time with random
   seeks and loops; every block played in full is checked sample by
   sample (about 36000 blocks and 1200 evictions per run).  The mixing
   threads (`tests/parallel.rs`): two engines on the same project of 12
   tracks (mono and stereo, resampled, every builtin effect, automation,
-  delays to compensate and prime, a muted track, a mix track with a delay
-  and its limiter), one mixing alone and one with 3 helpers (7 for 12
-  tracks, then for 1), give the same frames, bit for bit: playing, after
-  a seek, in exact, faded and rendered loops, after changes while playing
-  (a chain replaced, a value, an envelope, a bypass, mutes), at 4 times
-  the speed, backward, and exported; it fails when the callback does not
-  wait for the helpers' tracks or a helper runs a track twice.  The
-  helpers take part, are kept from one mixer to the next (the same
-  threads), replaced when their number changes, and go with their
-  engine (none left after ten engines of five mixers each).  The pool alone (`parallel.rs`): every
-  item run once whatever the helpers and items; a job waits for the
-  items helpers took; a real-time caller uses helpers only once they run
-  at its priority, also when it becomes real-time later, or its priority
-  changes while they are still getting the first; a helper refused asks
-  again later; two callers at once each run their job; a panic on a helper
-  reaches the caller, and one on the caller returns only once no item of
-  its job can run any more.  There is no model checking with `loom`, no run under
-  ThreadSanitizer, and no property-based test (`proptest` is listed as a
-  dev-dependency, unused).
-- Real files (`tests/sources.rs`): small FLAC, MP3 and WAV files
-  generated by the tests (a ramp encoded with the flac and lame tools,
-  or written directly) to check seek accuracy, block alignment, MP3
-  delay and padding removal, and end of file; also a WAV as Reaper
-  writes it, RF64, BW64 and Wave64 files built byte by byte, and malformed or unsupported files (refused or played, not
-  a crash).  MP3 is lossy: its checks compare positions (by correlation),
-  not exact values.
+  delays to compensate and prime, a muted track, a mix track with a
+  delay and its limiter), one mixing alone and one with 3 helpers (7 for
+  12 tracks, then for 1), give the same frames, bit for bit: playing,
+  after a seek, in exact, faded and rendered loops, after changes while
+  playing (a chain replaced, a value, an envelope, a bypass, mutes), at
+  4 times the speed, backward, and exported; it fails when the callback
+  does not wait for the helpers' tracks or a helper runs a track twice.
+  The helpers take part, are kept from one mixer to the next (the same
+  threads), replaced when their number changes, and go with their engine
+  (none left after ten engines of five mixers each).  The pool alone
+  (`parallel.rs`): every item run once whatever the helpers and items; a
+  job waits for the items helpers took; a real-time caller uses helpers
+  only once they run at its priority, also when it becomes real-time
+  later, or its priority changes while they are still getting the first;
+  a helper refused asks again later; two callers at once each run their
+  job; a panic on a helper reaches the caller, and one on the caller
+  returns only once no item of its job can run any more.  There is no
+  model checking with `loom` and no run under ThreadSanitizer.
+- Real files (`tests/sources.rs`): small FLAC, MP3, Opus and WAV files
+  generated by the tests (a ramp encoded with the flac and lame tools, or
+  written directly) to check seek accuracy, block alignment, MP3 delay and
+  padding removal, and end of file; also a FLAC cut short, read up to its
+  last whole frame, a WAV as Reaper writes it, RF64, BW64 and Wave64 files
+  built byte by byte, and malformed or unsupported files (refused or
+  played, not a crash).  MP3 is lossy: its checks compare positions (by
+  correlation), not exact values.
 - Benchmark, outside the normal test run: `examples/bench.rs`, seek
   latency, decoding throughput and export speed on a real project.  The
   other examples: `decode` (decodes a file with the engine's decoders and
@@ -1671,15 +1874,16 @@ Rest of the engine:
 - Export (`tests/export.rs`): a FLAC written by the engine decodes back
   (with our own FLAC decoder) to exactly the samples playback renders,
   quantized to 24 bits, and the flac tool finds it valid; a cancelled
-  export leaves the previous file as it was and no temporary file
-  behind; frames beyond full scale are counted; the loudness measured
-  agrees with ffmpeg's.  A 24-bit WAV holds the same samples as the
-  FLAC, a 16-bit one the same rounded (FLAC at 16 bits too); dither
-  moves samples by one step at most, often, centred, the same at every
-  export; a 32-bit float WAV holds exactly what playback renders; an
-  MP3 (constant and variable) decodes back to as many frames
-  as the mix, more than 20 dB above its difference with it; formats out
-  of range are refused.
+  export leaves the previous file as it was and no temporary file behind;
+  frames beyond full scale are counted; the loudness measured agrees with
+  ffmpeg's.  A 24-bit WAV holds the same samples as the FLAC, a 16-bit one
+  the same rounded (FLAC at 16 bits too); dither moves samples by one step
+  at most, often, centred, the same at every export; a 32-bit float WAV
+  holds exactly what playback renders; an MP3 (constant and variable)
+  decodes back to as many frames as the mix, more than 20 dB above its
+  difference with it; formats out of range are refused.  Also an Opus
+  file, an export at another rate, mono and stereo files and stems, a
+  monitor track silent, and the refusal to write over a track's file.
 - Playing backward (`tests/mixer.rs`, `tests/test_mixengine.py`): exact
   reversed samples, cache exhaustion, mix changes, seeks backward.
 - Playback speed (`stretch.rs`, `tests/engine.rs`): half speed takes
@@ -1691,6 +1895,11 @@ Rest of the engine:
   loop's wrap, after a seek, backward, through the stretcher; stopping
   goes back to it.  Through a real output: `tests/device.rs` (see "What
   is heard"), at half speed and at 4 as well.
+- A device followed (`feed.rs`, `follow.rs`): a sine through a feed whose
+  device becomes later or sooner, at cycles of 128 to 1024 frames: the
+  frames exactly where they should be before and after, no step or bend
+  beyond a sine's while sliding; the driver's status text read; the looks
+  between two writes left out.  Against real devices, by microphone only.
 - Against ecasound (`tests/ecasound_parity.rs`, skipped when it is not
   installed), on mono and stereo noise: the builtins gain, pan, lowpass,
   highpass and clip against ecasound's `-eadb`, `-epp`, `-efl`, `-efh`
@@ -1710,40 +1919,46 @@ feature, would replace it in `target/release/`); `mixlab/mixengine.so`,
 a symbolic link in the repository, points to it.
 
 `mixlab/engine.py` (MixEngineController) translates the project model:
-effects by id, envelopes with the base value before the first point (as
-ecasound's -klg), mute and solo, loops, seeks, meters, export.  Effects
-the engine cannot load (a plugin not installed) pass the audio through,
-with a warning.  Parameters are matched with the plugin's by name when a
-project loads (`effects.align_parameters`): a plugin that gained or
-reordered ports still gets each value on the right control.
+effects by id, envelopes, with the base value held until the first point
+(`services.envelope_points` adds the points for it, as the engine alone
+would hold the first point's value), mute and solo, loops, seeks, meters,
+export.  Effects the engine cannot load (a plugin not installed) pass the
+audio through, with a warning.  Parameters are matched with the plugin's
+by name when a project loads (`effects.align_parameters`): a plugin that
+gained or reordered ports still gets each value on the right control.
 
-Effect ids are the engine's: `gain`, `amplitude`, `pan`, `lowpass`,
-`highpass`, `clip`, `limiter` (the mix track's), `truepeak-limiter`,
-`ladspa:LABEL`, `lv2:URI`, `clap:ID`.
+Effect ids are the engine's: `gain`, `amplitude`, `pan`, `mono`,
+`time-delay`, `send`, `lowpass`, `highpass`, `clip`, `limiter` (the mix
+track's), `truepeak-limiter`, `ladspa:LABEL`, `lv2:URI`, `clap:ID`.
+`fade-in` and `fade-out` are MixLab's own: the engine gets each as an
+`amplitude` (`mixlab/fades.py`).
 
-The output plays to the PipeWire sink ALSA's default goes to when there
-is one, else PipeWire's default sink: that is the "auto" output,
-MixLab's default (`mixlab/engine.py`, `choose_device`); "none" plays
-silently (`mixlab.py --list-outputs`, `--output DEVICE`).  When the
-audio server runs at another rate than the project, PipeWire converts:
-the stream gives audio at the project's rate (and asks the graph for it,
-`node.rate`); if the device runs at another rate, PipeWire's converter
-resamples (`output.rs`).
+The master mix plays to the device given with `--output`, else to the one
+chosen in the project, else to the "auto" output (`master_target` and
+`choose_device` in `mixlab/engine.py`): the PipeWire sink ALSA's default
+goes to when there is one, else PipeWire's default sink.  "silent"
+silences the master mix while the devices of tracks and buses still play.
+"none" uses no PipeWire at all.  `mixlab.py --list-outputs` lists the
+devices.  When the audio server runs at another rate than the project,
+PipeWire converts: the stream gives audio at the project's rate (and asks
+the graph for it, `node.rate`); if the device runs at another rate,
+PipeWire's converter resamples (`output.rs`).
 
 ## Effect catalog
 
 `Engine.effect_catalog()` lists every usable effect in one call, in the
-process (a few seconds: see below): builtins; LADSPA plugins with
-audio inputs and outputs; LV2 plugins whose ports and required features
-the host supports; CLAP effects (not instruments) with audio ports.  Per parameter: range (LADSPA sample-rate hints and
-LV2 lv2:sampleRate bounds scaled to the rate), default, kind
-(continuous, toggle, integer, choice from LV2 lv2:enumeration with its
-scale points), logarithmic hint, unit (LV2 units).  lilv's and plugins'
-messages on stderr are silenced while scanning.  One exception to the
-plugins' defaults: LSP's switches of the spectrum analyses its own
-window shows ("Input FFT graph enable"...), which MixLab never shows,
-default to off; on, they take most of the time of LSP's equalizers
-(`display_only` in `effects/lv2.rs`).
+process (a few seconds: see below): builtins; LADSPA plugins with audio
+inputs and outputs; LV2 plugins whose ports and required features the host
+supports; CLAP effects (not instruments) with audio ports.  Per parameter:
+range (LADSPA sample-rate hints and LV2 lv2:sampleRate bounds scaled to
+the rate), default, kind (continuous, toggle, integer, choice from LV2
+lv2:enumeration with its scale points), logarithmic hint, unit (LV2
+units).  lilv's and plugins' messages on stderr are silenced while
+scanning.  One exception to the plugins' defaults: LSP's switches of the
+spectrum analyses its own window shows ("Input FFT graph enable"...),
+which MixLab never shows, default to off; on, they take most of the time
+of LSP's equalizers (`lsp_display_switch` in `effects/lv2.rs`, for their
+LV2 and CLAP versions).
 
 The LV2 host supports urid map/unmap, options, bounded block length,
 the worker and atom ports; the SWH plugins give the same output as their
@@ -1794,26 +2009,29 @@ milliseconds) rather than the whole catalog (seconds).  A full check
 took 37 s for 1057 effects on an AMD Ryzen 9 8945HS (8 cores, 16
 threads), most of it the 30 s timeout of the plugins that hang.
 
-The child sends its result line through a descriptor of its own,
-written in one go before the effect is freed.  The plugins' stdout goes
-to /dev/null, because their C library buffers what they print and could
-flush it in the middle of the result line.  The child's output goes to
-a file, not a pipe, so a plugin printing a lot cannot block it.  Each
-child is a session of its own, ended with whatever it started when it
-hangs or the check is stopped.  Its core size limit is 0: a crashing
-plugin leaves no core dump.  A failure of the check itself (the engine
+The child sends its result line through a descriptor of its own, written
+in one go before the effect is freed.  The plugins' stdout goes to
+/dev/null, because their C library buffers what they print and could flush
+it in the middle of the result line.  The child's output goes to a file,
+not a pipe, so a plugin printing a lot cannot block it.  Each child is a
+session of its own, and whatever it started is ended with it.  Its core
+size limit is 0 and it is not dumpable (`PR_SET_DUMPABLE`): a crashing
+plugin leaves no core dump, and the kernel does not start the system's
+crash reporter, which the limit alone would not prevent (Ubuntu's apport
+takes over a second a crash).  A failure of the check itself (the engine
 not loading) is an ERROR, not a crash.
 `mixengine/tests/plugins/faulty.c` provides LADSPA effects with each
-fault, which the tests run the check on.  On Fedora 44 (837 effects): 748 fine, 10 silent (meters, a
-vocoder without its modulator...), 79 failing, almost all LSP and SWH
-plugins: crashes (LSP clipper, SWH revdelay), hangs (LSP art and slap
-delays as LADSPA), NaN at their defaults (SWH bf2quad, pitchScale,
-singlePara), blow-ups.  `tools/compare-plugin-hosts.py` compares the
-engine's output with lv2apply and applyplugin on the same input: where
-the comparison means something, identical (at lv2apply's one-frame
-blocks, to the bit); the differences are block-size-dependent plugins,
-random modulation, plugins reading uninitialized state (SWH dcRemove's
-activate is empty) and lv2apply not scaling lv2:sampleRate defaults.
+fault, which the tests run the check on.  On Fedora 44 (837 effects): 748
+fine, 10 silent (meters, a vocoder without its modulator...), 79 failing,
+almost all LSP and SWH plugins: crashes (LSP clipper, SWH revdelay), hangs
+(LSP art and slap delays as LADSPA), NaN at their defaults (SWH bf2quad,
+pitchScale, singlePara), blow-ups.  `tools/compare-plugin-hosts.py`
+compares the engine's output with lv2apply and applyplugin on the same
+input: where the comparison means something, identical (at lv2apply's
+one-frame blocks, to the bit); the differences are block-size-dependent
+plugins, random modulation, plugins reading uninitialized state (SWH
+dcRemove's activate is empty) and lv2apply not scaling lv2:sampleRate
+defaults.
 
 Since a plugin can still produce NaN (some only at some settings), a
 chain replaces non-finite samples with silence and counts them

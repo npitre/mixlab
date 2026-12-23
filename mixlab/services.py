@@ -306,6 +306,10 @@ class ParameterService:
         """Where an edit of a parameter can go at a time, in the order
         Shift+E goes through them: each enclosing stretch (top first) and
         its scene, the controlling point automation, the base value"""
+        from .fades import is_fade
+        if is_fade(effect.effect_id):
+            # (never automated: see automation_ui._automatable)
+            return [Target(self, track, effect, param, "base", time=time)]
         options = []
         for stretch in self.covering(time):
             options.append(Target(self, track, effect, param, "stretch", stretch, time=time))
@@ -395,6 +399,10 @@ class ParameterService:
         sync(self.project, param, self._push)
 
     def _push(self, track, effect, param):
+        from .fades import LENGTH, is_fade
+        if is_fade(effect.effect_id) and param.name == LENGTH:
+            from .pieces import keep_cut
+            keep_cut(self.project, track, effect)
         rebuild_parameter_envelope(param, self.project)
         self.project.dirty = True
         if self.controller:

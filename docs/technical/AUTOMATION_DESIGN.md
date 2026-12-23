@@ -1,9 +1,9 @@
-# Automation: stretches, ramps and scenes (design)
+# Automation: stretches, ramps and scenes
 
-## The problems
+## Why stretches and scenes
 
-Point automations alone (fixed values set at markers) leave these
-problems, taken from a real concert project of 75 markers:
+With point automations alone (fixed values set at markers), a real
+concert project of 75 markers had these problems:
 
 1. **Coming back means storing a value.**  Markers 3 and 4 dip the lead's
    highpass to 50 Hz and "restore" 400 Hz.  The restore is a copy of the
@@ -69,9 +69,9 @@ then arrive together with the Talk's inner exit.
 
 Each stretch is a layer with a *weight* w(t) from 0 to 1: 0 outside the
 stretch and its outer ramps, rising linearly over the entry ramp, falling
-over the exit ramp (with ramps longer than the stretch, the smaller of the
-two: a short stretch may never reach 1).  For each parameter the stretch
-sets:
+to 0 over the exit ramp, from the weight reached there.  In a stretch
+shorter than its ramps, the weight may never reach 1.  For each parameter
+the stretch sets:
 
     value(t) = below(t) × (1 − w(t)) + stretch value × w(t)
 
@@ -117,7 +117,7 @@ version 2.
 project:
   automation_defaults:          # all optional
     ramp: 1.2                   # version 1: default_automation_step_ramp
-    point_side: after           # step automations: after | before
+    point_side: after           # step automations: before (default) | after
     entry: {side: outer}        # stretches: side and/or ramp
     exit: {side: inner}
 
@@ -139,6 +139,16 @@ scenes:
       params: {Output mix: 0}
 
 markers:
+- number: 3
+  time: 390.20
+  stretches:
+  - until: 4
+    exit: {ramp: 0.3}
+    automations:
+    - track_id: 15
+      effects:
+      - effect_id: highpass
+        params: {cutoff-freq: 50.0}
 - number: 15
   time: 610.93
   automations: [...]            # point automations, as in version 1
@@ -150,16 +160,6 @@ markers:
       effects:
       - effect_id: gain
         params: {gain-db: 12.0}
-- number: 3
-  time: 390.20
-  stretches:
-  - until: 4
-    exit: {ramp: 0.3}
-    automations:
-    - track_id: 15
-      effects:
-      - effect_id: highpass
-        params: {cutoff-freq: 50.0}
 ```
 
 Marker numbers are those of the file (markers are saved in time order and
@@ -183,7 +183,7 @@ automation keeps `type`/`ramp_period` and may say `side`.
 ### Where an edit goes
 
 Every value change goes to the **edit target**, which the status line
-names with the change: `Lead gain 9 dB (Talk at M15 only)`.  The target
+names with the change: `Lead: volume +9.0 dB (Talk at M15 only)`.  The target
 is chosen by the position:
 
 - inside a stretch (its span, the innermost if nested) giving the
@@ -194,9 +194,10 @@ is chosen by the position:
   automation**;
 - otherwise **the base value**.
 
-Shift+E cycles the target among those that apply here: the stretch, its scene
-(`Talk scene: all uses`), the stretch below, the point automation, the base.
-The choice stays until the position leaves the stretch.  So Talk's level
+Shift+E cycles the target among those that apply here: the stretch, its
+scene (`Talk scene: all uses`), the stretch below, the point automation,
+the base.  The choice stays until the position leaves the stretch or,
+outside any stretch, until it passes to another marker.  So Talk's level
 for everybody is changed once, at any use, after one Shift+E.
 
 ### Making stretches
@@ -208,25 +209,28 @@ for everybody is changed once, at any use, after one Shift+E.
 | Shift+S | Apply a scene from the current marker until a marker (choose the scene, then the end as for Shift+U) |
 | Shift+E | Cycle the edit target |
 | Shift+X | Remove the edit target's value for this parameter (an override: back to the scene's value) |
+| Shift+L | Link the parameter to others, or unlink it (see Linked parameters) |
 
 Shift+A and Shift+U put back what the adjustment touched on the way (the
 base value, typically), so the value dialed in goes into the new
 automation or stretch only.
 
 The marker screen lists the stretches starting there (scene or "values",
-until, ramps), and those ending there, with their values below; `i`/`o` toggle the selected ramp
-inner/outer, `p` its duration, as `p` does for steps.  The markers
-view shows a stretch column (`Talk -> 16`).
+until, ramps), and those ending there, with their values below; on a
+ramp's line, `i` makes it inner, `o` makes it outer, and Enter types its
+duration.  The ramp of a step automation has a line of its own, where
+Enter types its duration.  The markers view shows a stretch column
+(`Talk -> 16`).
 
 ### Scenes
 
-A third top view after tracks and markers (Left / Right go from one to
-the next): the scenes, how many values each has, how many uses and where
-(M3 M15...).  Enter on a
-scene: its ramps and values (Enter adjusts or types one, `d d`
-removes it; `i`/`o`/`p` its ramps).  Adding values to a scene: set the
-edit target to the scene (Shift+E at one of its uses) and adjust,
-hearing it in place.
+The third top view, after tracks and markers and before the devices (Left
+/ Right go from one to the next): the scenes, how many values each has,
+how many uses and where (M3 M15...).  Enter on a scene: its ramps and
+values (Enter adjusts or types one, `d d` removes it; on a ramp, `i` and
+`o` make it inner or outer, and Enter types its duration).  Adding values
+to a scene: set the edit target to the scene (Shift+E at one of its uses)
+and adjust, hearing it in place.
 
 `:scene-from-marker` makes a scene of a marker's point automations, the
 marker becoming a use of it; the scenes view's `n` makes an empty scene.
@@ -261,15 +265,6 @@ formula y = a g + b, so any member stands for the group.
   (`links.followers`, `links.derived`).  Deleted effects and tracks drop
   their members; a group left with one is gone.
 
-## Idea: converting point automations
-
-Not built: `:convert-to-stretches` would find markers whose automations
-put back the values in force before an earlier marker and offer each
-pair as a stretch, then the pairs with the same set of parameters as
-uses of one scene, the differing values as overrides.  It would never
-write over the original file, but to a new one, its export compared
-with the old one's.
-
 ## Turning a track off: the amplitude effect
 
 A gain cannot say "off": -20 dB or -100 dB is arbitrary, and a scene
@@ -290,9 +285,30 @@ without touching its gain, and back to 1 finds the gain that was there.
 
 An effect of its own, inserted where wanted, as many as wanted: at the
 end of the chain to switch a mic off, before a reverb so that its tail
-rings on, on the Mix track for a fade-out of the whole.  Tracks do not get
+rings on, on the master mix for a fade-out of the whole.  Tracks do not get
 one by themselves: it is offered first in the list of effects to
 insert.
 
 It is not the `m` key's mute: mute and solo remain the listening tools,
 instant and never automated.
+
+## Switching an effect off for a passage: its On
+
+Every effect added to a chain has one more parameter, last, of MixLab's
+own: **On**, 1 or 0 (`Effect.on_parameter`).  It is automated by point
+automations, stretches and scenes, and linked, as any parameter; while a
+ramp runs, the effect's output crossfades to its input.  The bypass
+(`b`) holds everywhere, as a mute does, and is never automated.  A
+track's own volume and pan, a fade, a send, the limiter and a plugin
+with an On parameter of its own have none.
+
+The settings of a fade and of the limiter can't be automated.
+
+## Later
+
+Converting point automations: `:convert-to-stretches` would find markers
+whose automations put back the values in force before an earlier marker,
+and offer each pair as a stretch, then the pairs with the same set of
+parameters as uses of one scene, the differing values as overrides.  It
+would never write over the original file, but to a new one, its export
+compared with the old one's.

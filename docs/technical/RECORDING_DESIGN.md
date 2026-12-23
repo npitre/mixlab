@@ -1,99 +1,97 @@
-# Recording: overdubs (design)
+# Recording: takes and monitoring
 
-Built: the engine's input and takes (ENGINE_DESIGN.md, Recording), and
-in MixLab Shift+R (a take replacing a track's file, or a new track),
-`:input`, `:measure-latency` (noise through a loopback cable), the cue mix
-as a bus to a device, monitor tracks (Shift+M: the input heard through a
-track, see Monitoring).  Not yet: punch in/out, two inputs at once, take
-choice and comping.
-
-The plan for recording one or two inputs at a time
-while the project plays (a part redone, a voice added, a voice-over),
-and the tests that must pass before it ships.  It builds on the routing
-design (ROUTING_DESIGN.md): buses, sends, outputs.
+How MixLab records an input while the project plays (a part redone, a
+voice added, a voice-over), and lets the person recorded hear
+themselves.  The engine's part is in `mixengine/src/record.rs`, and
+[ENGINE_DESIGN.md](ENGINE_DESIGN.md) (Recording, Live tracks) goes into
+its details.  MixLab's is in `mixlab/interface.py` (`record_toggle`,
+`finish_take`, `monitor_toggle`) and `mixlab/engine.py`
+(`start_recording`, `set_monitor`, `measure_input_offset`).  Punch in and
+out, and two inputs at once, are not built: see Later.
 
 ## What the user does
 
-- **Arm a track**: a new one, or an existing one whose part is redone.
-  Choose its input: a channel of the interface (mono), or a pair
-  (stereo).  One key arms or disarms it.  While armed, the status line
-  gives the input's level and says when it clips, so that the gain can
-  be set before recording.
-- **Record** from the position, or a passage again (punch in/out, see
-  below).  The header says RECORDING, as it says REPEATING.
-- **Each pass is a take**: a new file beside the project, never one
-  overwritten.  The track plays the new take; its file line lists the
-  takes, Enter chooses one; Ctrl+Z goes back to the previous one (the
-  take's file stays on disk).
-- **Listen while recording** (monitoring): through MixLab, or directly
-  on the interface with MixLab's monitoring off.
-- **Two pairs of headphones**: the operator hears the master mix; the
+- **Choose the input**, in the Devices view or with `:input`.  It is kept
+  for every project on this machine.  Without a choice, it is the
+  system's default input.
+- **Record**: Shift+R records from the position, the project playing
+  along, and Shift+R again or Space stops.  Nothing is armed beforehand.
+  The header says RECORDING.  The status line gives the time recorded and
+  the input's level, then the frames clipped and the frames lost, if any.
+- **Each take is a new track**, playing a new file in `takes/` beside the
+  project.  The track it was made from is left as it is, and no file is
+  ever overwritten.  Ctrl+Z removes the take's track; its file stays on
+  the disk.
+- **Choose between takes** by muting the others or deleting them, or play
+  a passage from one with `:comp` (see
+  [PIECES_DESIGN.md](PIECES_DESIGN.md)).
+- **Listen while recording**: Shift+M makes a monitor track, the input
+  heard through MixLab.  An interface's own direct monitoring works too,
+  without one.
+- **Two pairs of headphones**: the operator hears the master mix, and the
   person recorded hears a *cue mix* of their own (see below).
 
-Not while playing backward, at another speed or repeating: recording
-stops those first.
+The remote control can read all this, and stop everything (`panic`), but
+has no command to record: recording is the user's act.
 
-## A track recorded
+A take is placed only while the project plays forward at normal speed.
+Shift+R while playing backward, at another speed or repeating a passage
+leaves those first (`_play_plainly`): the take starts from the position
+reached, and the status line says what changed for its first 5 seconds.
 
-A recording track is a track whose source, while it records, is an
-input instead of a file.  What the input brings is written to a new
-file (the take); once stopped, the track plays that file as any track:
-its effects apply then.  The take itself is always the input as it
-came, dry.
+During a take, only the keys that leave the playback alone work
+(`ModeManager.RECORDING_KEYS`): those that stop it (Shift+R, Space,
+Ctrl+Space), `?`, those that go through the screens and their lines,
+volume, pan, mute, and the new marker key.  Any other key is refused, said
+on the status line, the project untouched:
 
-### Punch in/out with markers, a scene and takes (planned)
+- a seek, a repeat, another speed or playing backward would end the take;
+- so would anything that gives the engine its tracks again: adding,
+  moving, cutting or deleting one, or undoing that;
+- a solo or the probe would change what is played along with.  The probe,
+  if it is on, stays where it is while the selection moves.
 
-Not built.  Redoing a passage of a track (a line sung wrong) with what
-MixLab has: markers, the Amplitude effect, stretches and scenes, and
-takes as tracks.  Nothing is joined into a file: the old track is
-silenced over the passage and a take heard there instead, the stretch's
-ramps the crossfades, all of it adjustable afterwards.
+Up/Down go to what they select in the markers and in a track's pieces, so
+they are refused there (`Mode.moves_playback`).  A take is not started
+while a value is being adjusted, text typed or a point tuned by ear, as
+the keys that finish it would then be refused.  The remote control is
+refused too, but for reading and for `panic`.
 
-What the user does:
+## A take and its track
 
-1. Select the track to redo and turn on the punch setup mode (a key or
-   `:punch`).  The status line says what it waits for: "Punch on
-   Vocals: place the pre-roll marker".
-2. Play, seek, pause as usual, and place three new markers with the
-   marker key, listening: the pre-roll (where each pass starts), the
-   punch-in, the punch-out ("Punch 1 pre-roll", "Punch 1 in", "Punch 1
-   out").  A marker before the previous one is refused, said, the mode
-   staying on.
-3. At the third, everything is set up: an Amplitude effect on the
-   track if it has none, first in its chain (its reverb's tail rings on
-   past the punch-in); a scene, "Punch 1", used between the in and out
-   markers, the track's Amplitude at 0% (its ramps: the crossfades); a
-   monitor track from the track, as Shift+M makes one.
-4. One key then goes to the pre-roll marker and records a pass, the
-   monitor track on or off (off: the input taken for recording only,
-   not heard).  The performer hears the old track until the punch-in,
-   then not, then again after the punch-out.  Space stops, as usual:
-   nothing stops by itself.
-5. Each pass is a take, a track of its own, its Amplitude at 0% but in
-   the scene, at 100%: the scene switches to the latest take, the old
-   track and it crossfading at the markers.  The earlier takes stay,
-   silent.
-6. The key again during a pass: the pass stops (kept as a take), back
-   to the pre-roll marker, a new pass recorded at once.
-7. Ctrl+Z during a pass stops it and drops it; after, drops the last
-   take, the scene back to the take before (or to the old track alone).
-   A dropped take's file stays on disk, as always.
-8. Afterwards the three markers are markers like any: moving them moves
-   the pre-roll, the punch points and the crossfades.
+- **The file is the input as it came**, dry.  The effects are the
+  track's, applied when it plays.
+- **It has the input's channels**: mono if the input has one, else stereo
+  (`input_channels`, from what PipeWire says).  PipeWire gives the engine
+  two channels whatever the input has: one channel comes on both, so a
+  mono take keeps the first, and more than two are mixed down to two.
+  An interface whose inputs PipeWire lists one by one gives mono takes.
+  To keep one side of a stereo input, Stereo to mono on the take, or on
+  the monitor track, chooses it (its left and right percentages): the
+  file keeps both.
+- **Its name and place** are decided as it starts (`take_plan`,
+  `take_after`): "<name> take <n>", or "Take <n>" from the Master, after
+  the track it is recorded from or the last of its series.  The tracks
+  view shows it there at once, in a "rec" row whose meter is the input's.
+  The selection starts on that row (a braille display shows it) and
+  Up/Down go through it.
+- **Its effects and output** are given as it ends (`take_track`): those
+  of the track selected then, which the selection may have moved to
+  meanwhile, with their values, automations, stretch and scene values.
+  If the selection is still on the "rec" row, they are those of the track
+  recorded from.  From the Master, it gets the built-in effects only.
+  The fades are left out: at their own times, they would silence a take
+  made elsewhere.  A device or a stem takes one source, so a take of a
+  track going to one goes to the master mix.
+- **From a piece**, all of this is that of the track the piece belongs
+  to.  A track made of pieces is recorded from as any track.  A plain bus
+  is refused.
+- **Its `takes` list** keeps the file and where it was recorded, so that
+  `:comp` plays it at the right time.
 
-Escape, selecting another track, Shift+R, Shift+M, Ctrl+Space or
-opening another project cancels the setup mode, the markers placed so
-far removed; playing, seeking and changing screens do not.  The mode is
-refused on the Master, a bus or a monitor track.
+A monitor track is made from a track in the same way.
 
-To decide: the key.  Shift+P on a track could start the setup when it
-has no punch and record a pass when it has one, the punch nearest the
-position (the one it is in or just before), `:punch` always starting a
-new setup (a second passage on the same track); or Shift+P always for
-the latest punch.  Comping (choosing a take per passage) would come
-from the same scene: pointing its 100% at another take.
-
-### Where a take goes in time
+## Where a take goes in time
 
 The person recorded hears the project late by the output latency, plays
 along, and their sound reaches MixLab late by the input latency: what
@@ -109,64 +107,90 @@ played:
 - So the round trip, the cycles' sizes, a seek or a pre-roll need no
   rule of their own: each frame is placed by the time it was played.
   What the input gets is cut where what is heard changes (a stop, a
-  pause, a seek), each piece placed by its own first frame's time.
-- A jump (a seek, a loop's wrap) ends the take.  A pause where the take
-  is, the playback going on from there (the mixer starved for decoded
-  audio: a dropout), does not: what the input got meanwhile, which heard
-  none of the project, is left out, the take going on on the frame where
-  the playback does (a frame or two the rounding of times put off, put
-  right there).  The take reports each pause, where and how long; MixLab
-  logs it as a warning and says it on the status line.  A stop looks
-  the same to the writer: MixLab ends the take when the playback stops.
-- The take's track is decided as it starts (take_plan: its name, "<name>
-  take <n>" or "Take <n>", and its place, after the track recorded from
-  or the last of its series), shown there at once in the tracks view, a
-  "rec" row, its meter the input's.  As it ends, the new track takes
-  the effects (their values, automations, stretch and scene values) and
-  the output of the track selected then (the Mix row: the built-in
-  effects only), which the selection may have moved to meanwhile.
-  The selection starts on the "rec" row (a braille display shows it),
-  Up/Down go through it, no track being current there; stopped on it,
-  the take is set up as the track recorded from.
+  pause, a seek), each piece placed by its own first frame's time.  The
+  input's sound comes late, by its latency, so what was heard up to
+  200 ms before is known too.
+- A jump (a seek, a repeated passage starting over) ends the take, as
+  a take is one stretch of time.  The interface allows none during a
+  take, but one made just before it (a seek, a repeat left) is only heard
+  after the output's latency.  So a jump in the take's first half second
+  makes it start over from there (`SETTLING` in `record.rs`).
+- A dropout does not: the take goes on, every frame where it was played
+  but for those of the dropout.  There are three kinds:
+  - the mixer starves for decoded audio, and the playback pauses where it
+    is: what the input gets meanwhile, which heard none of the project,
+    is left out;
+  - the output is interrupted (an underrun): what is heard goes on from
+    where it was, later than thought.  What the input got meanwhile is in
+    the take already, so as much of what comes next is left out;
+  - frames of the input are lost (the disk too slow, the input
+    interrupted): silence takes their place.
+
+  A jump is told from a dropout by the mixer: what is heard is published
+  with the stretch of playback it is in, whose number changes at each
+  jump (`Run::leg` in `heard.rs`).  A block of the input in the same
+  stretch, but more than 32 frames off where the take is, is a dropout
+  (more at higher rates and in longer blocks: `tolerance`).
+  Within 32 frames, it is the rounding of times, or their slow slide
+  just after the devices were opened (see Clocks), and the sound is left
+  as it is.
+  The take reports each dropout, where and how long; MixLab logs it as a
+  warning and says it on the status line.
+- A stop looks like a pause to the writer: MixLab ends the take when the
+  playback stops.
 - The end of the project does not stop a take: while one is being
   recorded, playing goes on past the end, in silence, until stopped
   (Command::PastEnd: a take longer than the tracks; a project with no
   tracks yet, the take its first, the engine made for it, a new project
   at 48 kHz).  Shift+R at the end records from there.
-- What PipeWire does not see (a converter's delay inside the
-  interface) is measured once with a loopback cable: `:measure-latency`
-  plays noise and finds it in the input, a second at a time (its peak
-  of correlation, of either polarity, standing twice above every other
-  shift: an acoustic loop, an earbud by its microphone, comes back
-  colored and noisy, a room adds its echo), until five seconds in a
-  row find it within 24 frames (0.5 ms).  Two devices of their own
-  clocks (a USB microphone, USB speakers), just opened: PipeWire brings
-  the one following the other's clock to its buffer's target by bending
-  its rate, unseen in the latencies it reports; measured, for about 10 s
-  the noise comes back up to 40 frames a second later or sooner (not
-  found: smeared), then lands, 4 ms apart from one opening to the next,
-  then wanders by a ms or so over minutes.  A take moves as much: such
-  a pair is known to a ms or two, whatever is measured.  And which
-  opened first matters: an output opened before the input, the input
-  joining it, plays later than one joining the input already running,
-  by 28 ms on USB speakers with a USB microphone (53 ms against 25),
-  nothing reported telling them apart.  So the measurement opens the
-  input first, the output joining it, and a take does the same: the
-  input taken while stopped, the outputs are opened anew after it
-  (MixEngineController._take_input; taken while playing, they are left
-  as they are, not cut).  40 s at most,
-  the seconds and what each found on the status line; never found in
-  the first 15, once more 10 dB louder; the output given 1.5 s to wake
-  first.  It then keeps the
-  difference, by the input's node, with the output it was played by.
-  A take then moves by it, plus that output's own lag, minus the lag of
-  the device the master mix plays to, the one the performer hears (see
-  DEVICES_DESIGN.md), as a setting of the machine and interface, not of
-  the project (`~/.config/mixlab/inputs.yaml`, by input).  A take of
-  what an output plays (its monitor) moves by the offset alone: no
-  device's lag in it, no performer hearing.
 
-### Writing safely
+### Measuring what PipeWire does not see
+
+A converter's delay inside the interface is in no latency PipeWire
+reports.  It is measured once per input, with a loopback cable, or an
+earbud or a speaker held next to the microphone: `:measure-latency`, or
+Latency in the input's details.
+
+- **How**: MixLab plays noise and finds it in the input, a second at a
+  time.  It is found where the correlation peaks, of either polarity,
+  at least twice above every other shift: an acoustic loop comes back
+  colored and noisy, and a room adds its echo.
+- **Until when**: five seconds in a row must find it within 24 frames
+  (0.5 ms), in 40 s at most.  The status line gives the seconds and what
+  each found.  If the first 15 never find it, it is tried once more,
+  10 dB louder.  The output is given 1.5 s to wake first.
+- **Why wait**: two devices with clocks of their own (a USB microphone,
+  USB speakers) drift when just opened.  PipeWire brings the one
+  following the other's clock to its buffer's target by bending its
+  rate, unseen in the latencies it reports.  Measured, for about 10 s
+  the noise came back up to 40 frames a second later or sooner.  Then it
+  landed, 4 ms apart from one opening to the next, and wandered by a ms
+  or so over minutes.  A take moves as much, so such a pair is known to a
+  ms or two, whatever is measured.
+- **The input is opened first**, the output joining it.  The order
+  matters: USB speakers opened before a USB microphone played 28 ms later
+  than when they joined it already running (53 ms against 25), and
+  nothing reported tells the two apart.  A take does the same: when it
+  opens the input with the playback stopped, the outputs are opened anew
+  after it (`MixEngineController._take_input`).  While playing, they are
+  left as they are, not cut; nor are they opened anew for an input on its
+  own clock (see Clocks).  The measurement takes the input on its own
+  clock when a take would.
+- **The outputs' latency is waited for.**  Over the first cycles of an
+  output just opened, the device's buffer fills and the latency PipeWire
+  reports grows, so what is heard slips later (1095, 2119, then 2631
+  frames on a USB interface).  A take begun meanwhile would lose those
+  frames at its start.  So the take plays once the latency has held for
+  80 ms, or after 0.6 s at most (`_await_output_latency`), whatever
+  opened the outputs: the take's input, a monitor track, the project.
+- **What a take moves by** (`take_offset`): the difference measured, plus
+  the lag of the output the noise was played by, minus the lag of the
+  device the master mix plays to, the one the performer hears (see
+  [DEVICES_DESIGN.md](DEVICES_DESIGN.md)).  A take of what an output plays
+  (its monitor) moves by the difference alone, since nobody performs to
+  it.
+
+## Writing safely
 
 - The real-time thread hands the captured frames to a writer thread
   through a ring buffer of a few seconds; it never touches the disk.  A
@@ -217,31 +241,65 @@ played:
   was written.  MixLab says at once where the take stops and why,
   without waiting for the person recording to stop.
 
-### Clocks
+## Clocks
 
-Recording from the interface MixLab plays to, the usual case for
-overdubs, shares one clock: no drift.  From another device, the clocks
-drift apart; PipeWire resamples one stream to follow the graph's
-driver.  The take is placed by time as above either way.
+An interface that MixLab both records from and plays to has one clock:
+no drift.  From another device, the clocks drift apart; PipeWire
+resamples one stream to follow the graph's driver.  The take is placed
+by time as above either way.
+
+PipeWire does not see that two streams share a clock.  Run by one driver
+(the engine's streams are in one `node.group`), it resamples one of them
+to follow the other all the same.  When the devices have just been
+opened, it takes about 6 s to settle, and what is recorded slides
+meanwhile: by up to 15 ms against what was played, on a Scarlett 2i2 and
+on a headphone adapter.  `pw-play` and `pw-record` slide as much when
+given one group, and not at all without.  So:
+
+- **On one card, the input is on its own** (`one_clock`, `_apart`,
+  `Engine::start_input_apart`): when the input and every output playing
+  are on the same ALSA card, the input's stream is not in the group.
+  Nothing is resampled, and the outputs need not be opened anew.  HDMI is
+  left out, as its clock is the screen's.
+- **Otherwise it is in the group:** with an output on another card, the
+  clocks do differ; and a monitor track reads the input in the outputs'
+  cycles.  A take started within a few seconds of that slides as above.
+- **The times slide too, at first.**  Each device's time, as PipeWire
+  reports it, settles over the same few seconds, while the sound itself
+  is steady.  The writer follows a slow slide (up to 32 frames from one
+  block to the next, or as much more as the last one slid, 64 at most;
+  twice that at 96 kHz or in blocks of 2048 frames, and so on)
+  without touching the sound, and the take is placed by the last times,
+  the settled ones (`Take::shift`).  This may put its first frames before
+  the project's start: its offset is then negative.  A sudden step is
+  still a dropout.
+
+Checked on a Raspberry Pi 5 with the two devices above, each recording
+what it plays, the first take of a new session: takes of 8 s landed
+within 10 frames of where they were played, from end to end.  Takes of
+2.5 s, ended before the times had settled, were 2.4 ms late, steadily.
+A take from a monitor track, whose input is in the group, may be 1 to
+2 ms off.
 
 ## Monitoring: hearing oneself through MixLab
 
-Built: monitor tracks.  A monitor track (`Track.input`, `is_monitor`)
-is a track whose source is an input instead of a file: in the engine a
-live track (ENGINE_DESIGN, Live tracks), what the input gets read as it
-comes, through the track's chain, sends and output like any track's.
-So the person recorded hears themselves through the effects their take
-will have, in the master mix or a cue mix, and the probe on its first
-effect is the input as it comes in.
+A monitor track (`Track.input`, `is_monitor`) is a track whose source is
+an input instead of a file: in the engine a live track
+(ENGINE_DESIGN.md, Live tracks), what the input gets read as it comes,
+through the track's chain, sends and output like any track's.  So the
+person recorded hears themselves through the effects their take will
+have, in the master mix or a cue mix, and the probe on its first effect
+is the input as it comes in.
 
 - **Made from a track**: Shift+M on a track makes a monitor track from
   it (`monitor_toggle`, through `take_track`: its effects and their
-  values, its output; on the Mix row the built-in effects only), after
-  it or its series of takes, "<name> monitor", on, the input chosen
-  (`ctl.input`, else the default one) taken.  On a monitor track,
+  values, its output; on the Master's row the built-in effects only),
+  after it or its series of takes, "<name> monitor", on, the input
+  chosen (`ctl.input`, else the default one) taken.  On a monitor track,
   Shift+M turns it on or off (`switch_monitor`, `set_monitor`).
 - **On, muted, off**: on, it is a live track in the engine and its
-  input is taken; muted, the same, not heard; off, it is not in the
+  input is taken; muted, the same, not heard (its
+  details say that the input stays open); off, it is not in the
   engine (`Project.engine_tracks`: the file tracks and the monitor
   tracks on), its input let go once no monitor track is on and no take
   is under way (`let_input_go`).  One on at a time (one input): turning
@@ -267,130 +325,163 @@ effect is the input as it comes in.
   1024, 256 and 128 frames; 10.5 ms at 64).
   An interface's direct monitoring remains the way to hear oneself
   without delay, dry.
-- **Saved, loaded off**: saved with its input and state ("input",
-  "monitor: on/off", no file); loaded off and muted, so that opening a
-  project never opens a microphone.  Those saved on are turned off as
-  the history's first step ("Monitor tracks off at start"), the project
-  not marked changed: Ctrl+Z turns them back on, muted.  On or off is
-  a change undone as any (`history.sync_engine` takes or lets go of the
-  input), mute is not.
+- **Saved, loaded muted**: saved with its input and state ("input",
+  "monitor: on/off", no file).  One saved on is on again when the project
+  opens, its input taken, but muted, so that opening a project never
+  plays an input back; its input not there, it stays off, said.  The mute
+  is the history's first step ("Vocals monitor muted at start"), the
+  project not marked changed: Ctrl+Z unmutes it (nothing to undo if it
+  was saved muted).  One saved off loads as saved.  A monitor track that
+  recovering unsaved changes turns on is muted too.  On or off is a
+  change undone as any (`history.sync_engine` takes or lets go of the
+  input); a mute is not, that first step excepted (`Step.mutes`).
 - **Ctrl+Space** (`panic`, in `ModeManager._process_key` before any
-  screen, so even while typing; `mixlab-ctl panic` too): a take under
-  way ended and kept, the playback stopped, every monitor track off.
-  They are muted first, and the history noted, so that Ctrl+Z brings
-  them back on but silent, not howling again.
+  screen, so even while typing in a text field; `mixlab-ctl panic` too):
+  a take under way ended and kept, the playback stopped, every monitor
+  track off, as Shift+M does.  Their mutes are left alone; Ctrl+Z turns
+  them back on as they were.
+- **When it is heard**: while playing forward at normal speed, and while
+  stopped.  Playing backward or at another speed, it is silent, and the
+  status line says so.  It is never in an export.
 
-Not done: what an input's latency as measured adds beyond what PipeWire
-reports may change with the cycles, and is kept for one size only (the
-one it was measured at, 1024 frames usually).  Measured four times at
-each: a Scarlett 2i2 through a loopback cable 15.2 ms at 1024 frames,
-17.6 ms at 128 (each within 0.1 ms); a USB-C headphone adapter's earbud
-by its microphone 19.7 ms and 19.0 ms.  So a take recorded while
-monitoring may land a few ms off (the Scarlett's 2.4 ms late), as much
-as the devices wander between openings anyway.  Keeping the latencies
-and lags per cycle size, both measured at once, would fix it.
+### What monitoring leaves to improve
 
-Not yet: the whole engine runs in the small cycles while monitoring,
-the project's tracks too.  The plan was two parts: the nodes fed only
-by files computed ahead as before, in the mixer's blocks, into a buffer
-the output reads from; the live part (the live track's chain and every
-node downstream of it, up to the outputs) computed at the last moment
-in the small cycles, its inputs from the ahead part taken from that
-buffer at the frame output.  That keeps the heavy work in large blocks:
-worth doing if a Raspberry Pi cannot keep up with small cycles.  And
-an effect that looks ahead (a limiter, a lookahead compressor) on the
-monitored path adds its delay to what is heard: the details could say
-which, to bypass them while recording.
+- **The measured latency is kept for one cycle size**, the one it was
+  measured at, 1024 frames usually.  What an input's latency adds beyond
+  what PipeWire reports may change with the cycles.  Measured four times
+  at each: a Scarlett 2i2 through a loopback cable 15.2 ms at 1024
+  frames, 17.6 ms at 128 (each within 0.1 ms); a USB-C headphone
+  adapter's earbud by its microphone 19.7 ms and 19.0 ms.  So a take
+  recorded while monitoring may land a few ms off (the Scarlett's 2.4 ms
+  late), as much as devices with clocks of their own wander between
+  openings anyway.  Keeping the latencies and lags per cycle size, both
+  measured at once, would fix it.
+- **The whole engine runs in the small cycles** while monitoring, the
+  project's tracks too.  They could be split in two.  The nodes fed only
+  by files would be computed ahead, in large blocks, into a buffer.  The
+  live track and every node after it would be computed at the last
+  moment, taking the rest from that buffer at the frame output.  It is
+  worth doing if a Raspberry Pi 5 cannot keep up with small cycles.
+- **An effect that looks ahead** (a limiter, some compressors) on the
+  monitored path adds its delay to what is heard.  It is not in the
+  latency the details show, which could name it, to bypass it while
+  recording.
 
 ## Two pairs of headphones: the cue mix
 
 The person recorded needs a mix of their own: more of themselves, more
-of the part they follow, less of the rest, maybe some reverb to sing
-in.  With the routing design, that is a bus:
+of the part they follow, less of the rest, maybe some reverb to sing in.
+It needs nothing of its own, only what [ROUTING_DESIGN.md](ROUTING_DESIGN.md)
+describes:
 
-- a **cue bus** whose output is a device output: another pair of
-  channels of the interface (the usual case: one clock), or another
-  device (resampled);
-- fed by **sends**: on the tracks they want to hear (before the tracks'
-  volume, so that the operator's moves do not change their mix), and on
-  the recording track for their own voice;
-- with its own effects and volume.  It is in the live part (it is fed
-  by the live input): its effects should not look ahead.
+- a **cue bus**, whose output is their headphones' device.  An output is
+  a whole device, so the second pair of outputs of one interface cannot
+  be used for it (see Later there);
+- fed by **sends**: on the tracks they want to hear, before those tracks'
+  volumes so that the operator's moves do not change their mix, and on
+  the monitor track for their own voice;
+- with its own effects and volume.  Effects that look ahead would delay
+  their own voice.
 
-Mute and solo, by the routing rules: mute silences a track on every path
-(the cue mix too); solo gates only the feeds into the master mix, so the
-operator soloing a track does not change what the person recorded hears.
+A muted track is silent on every path, so in the cue mix too.  A solo
+changes only what goes into the master mix, so the operator soloing a
+track changes nothing in the cue mix.
 
-## Interface
-
-- `:input`: choose the input device, as `:output` does.
-- A monitor track's details: its Input (Enter chooses another), its
-  Monitor line (on, and how late the input is heard; or off).  A
-  monitor track on is a track armed: Shift+M arms, Shift+R records;
-  Space stops, as it stops playback.  With several inputs, several
-  could be on, Shift+R recording each into a take of its own: the keys
-  stay.
-- The status line while recording: the time recorded, the input's
-  peak, clips counted, frames lost if any.
-- The remote control can read all this, and stop everything
-  (`panic`), but does not record: recording is the user's act.
+Two devices play at different moments: their lags, measured once, and
+where each lands at each start, which the engine follows, line them up
+([DEVICES_DESIGN.md](DEVICES_DESIGN.md)).  An input opened with the
+playback stopped has the outputs opened anew, and they took up to 8 s to
+line up again on a Raspberry Pi 5.
 
 ## File format
 
-[PROJECT_FORMAT.md](PROJECT_FORMAT.md) describes the file as it is
-now. This is the plan: a track gains its input (device and channels) and its list of takes
-(files).  Its `file` stays the take it plays.  A project without these
-loads as today.
+[PROJECT_FORMAT.md](PROJECT_FORMAT.md) says how a project file holds the
+takes (`takes`, under File tracks) and the monitor tracks.  The input
+chosen and the latencies measured are this machine's: they are in
+`~/.config/mixlab/inputs.yaml`, not in the project.
 
-## Steps
+## Later
 
-Each step ships with its tests, the earlier ones still passing:
+### Punch in and out with markers, a scene and takes
 
-1. Input, arming, the level meter; recording from the position to a
-   take, placed in time; monitoring directly on the interface only.
-   Tests 1 to 4 below.
-2. Takes and punch in/out with markers and a scene (see Punch in/out).
-   Test 5.
-3. Monitoring through MixLab: the ahead and live parts, small cycles.
-   Test 6.
-4. The cue mix, once buses, sends and device outputs exist (routing).
-   Test 7.
+Redoing a passage of a track (a line sung wrong) takes several steps
+today: seek before it, record a take, then play the passage from that
+take with `:comp`, between two markers.  This plan makes it one key,
+pass after pass, with what MixLab has: markers, the Amplitude effect,
+stretches and scenes, and takes as tracks.  Nothing is joined into a
+file: the old track is silenced over the passage and a take heard there
+instead, the stretch's ramps the crossfades, all of it adjustable
+afterwards.
+
+What the user does:
+
+1. Select the track to redo and turn on the punch setup mode (a key or
+   `:punch`).  The status line says what it waits for: "Punch on
+   Vocals: place the pre-roll marker".
+2. Play, seek, pause as usual, and place three new markers with the
+   new marker key, listening: the pre-roll (where each pass starts), the
+   punch-in, the punch-out ("Punch 1 pre-roll", "Punch 1 in", "Punch 1
+   out").  A marker before the previous one is refused, said, the mode
+   staying on.
+3. At the third, everything is set up: an Amplitude effect on the
+   track if it has none, first in its chain (its reverb's tail rings on
+   past the punch-in); a scene, "Punch 1", used between the in and out
+   markers, the track's Amplitude at 0% (its ramps: the crossfades); a
+   monitor track from the track, as Shift+M makes one.
+4. One key then goes to the pre-roll marker and records a pass, the
+   monitor track on or off (off: the input taken for recording only,
+   not heard).  The performer hears the old track until the punch-in,
+   then not, then again after the punch-out.  Space stops, as usual:
+   nothing stops by itself.
+5. Each pass is a take, a track of its own, its Amplitude at 0% but in
+   the scene, at 100%: the scene switches to the latest take, the old
+   track and it crossfading at the markers.  The earlier takes stay,
+   silent.
+6. The key again during a pass: the pass stops (kept as a take), back
+   to the pre-roll marker, a new pass recorded at once.
+7. Ctrl+Z during a pass stops it and drops it; after, drops the last
+   take, the scene back to the take before (or to the old track alone).
+   A dropped take's file stays on disk, as always.
+8. Afterwards the three markers are markers like any: moving them moves
+   the pre-roll, the punch points and the crossfades.
+
+Escape, selecting another track, Shift+R, Shift+M, Ctrl+Space or
+opening another project cancels the setup mode, the markers placed so
+far removed; playing, seeking and changing screens do not.  The mode is
+refused on the Master, a bus or a monitor track.
+
+To decide: the key.  Shift+P on a track could start the setup when it
+has no punch and record a pass when it has one, the punch nearest the
+position (the one it is in or just before), `:punch` always starting a
+new setup (a second passage on the same track); or Shift+P always for
+the latest punch.  Comping (choosing a take per passage) does not need
+this scene: it is built with pieces (`:comp`, `:comp-scene`; see
+PIECES_DESIGN.md).
+
+### Smaller things
+
+- **Several inputs at once**: one monitor track on for each, Shift+R
+  recording each into a take of its own.  The keys stay the same.
 
 ## Tests
 
-The fake device of `tests/device.rs` (a private PipeWire and a fake
-ALSA device whose pointer moves at exactly the sample rate) gains a
-capture side that loops what it plays back into its input, after a
-delay it chooses.
+None needs a microphone: the input is synthetic, given its frames by the
+test (`Engine::push_input`).
 
-1. **A take lands on its frame.**  Record a time-coded track played
-   through the loopback (delays of 0, 1 and 3 periods, declared latency
-   offsets or not): the take, compared with the track it recorded,
-   is the same frames at the same positions (a null test: the
-   difference is zero, the 24-bit rounding aside).  After a seek, from
-   a pre-roll, starting stopped or playing.
-2. **Nothing is lost.**  An hour recorded at full speed (the fake
-   device runs faster than real time where it can): every frame in the
-   file, none twice.  A slow writer (made slow on purpose) loses frames
-   only when its buffer is full, counted exactly, playback untouched.
-3. **A crash keeps the take.**  The writer killed mid-take: the file
-   reads back up to the last header update, and is offered at the next
-   start.  A full disk (a small tmpfs): the take stops, what was written
-   readable.
-4. **Two clocks.**  Capture from a second fake device running 0.1%
-   fast: the take is as long as the time played, placed as in test 1
-   within a frame.
-5. **Punch in/out.**  After the setup, the old track is silent between
-   the in and out markers and the latest take heard there, crossfading
-   by the scene's ramps, exactly; the key again starts a new pass from
-   the pre-roll, the previous one kept; Ctrl+Z drops a pass and the
-   scene goes back to the take before; the setup cancelled leaves no
-   marker behind.
-6. **Monitoring.**  The delay from the fake input to the fake output,
-   through the live part, is what the track's details say, within a
-   frame, and stays so with a heavy ahead part (tracks with long
-   plugin latencies).  The ahead part's frames meet the live part's on
-   the same frame as without monitoring (a null test of the backing).
-7. **Cue mix.**  The cue output holds what its sends give it, at their
-   levels, on the same frames as the master mix's; soloing on the master
-   mix does not change it.
+- `mixengine/tests/record.rs`: the output is fed back into the input as
+  it is heard, and the take must hold the frames of the project at the
+  positions it is placed at, every one of them.  That is checked with
+  other cycles than the output's, after a seek, with a measured latency,
+  and through each kind of dropout.  Also: jumps, the end of the project, a file read
+  while it is written, a write that fails, and the writer's threads
+  asleep when they should be.
+- `mixengine/tests/live.rs`: monitor tracks in the engine, stopped,
+  playing, muted, backward and at another speed.
+- `tests/test_record.py`, `tests/test_monitor.py`: MixLab's side, the
+  tracks made, the "rec" row, undo, saving and loading, Ctrl+Space, and
+  the latency found in a recording.
+- `tests/test_recovery.py`: a take cut short by a crash.
+
+Not tested automatically: real devices and their clocks (measured by
+hand, with the results above), very long takes, and a disk too slow to
+keep up.

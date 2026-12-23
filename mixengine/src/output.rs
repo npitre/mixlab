@@ -131,11 +131,12 @@ impl Output {
     /// Start a capture stream from a PipeWire node (a source; empty: the
     /// default one), what it gets given to an input (see record.rs)
     /// what it gets also written to `live`, for the live tracks (see
-    /// engine::TrackSpec::live), marked with its cycles' times
+    /// engine::TrackSpec::live), marked with its cycles' times.  `apart`:
+    /// not in the group (see Engine::start_input_apart)
     pub fn start_capture(name: &str, input: crate::record::Input, target: &str, rate: u32,
-                         live: Arc<crate::feed::Feed>) -> Result<Self> {
+                         live: Arc<crate::feed::Feed>, apart: bool) -> Result<Self> {
         let source = Source::Capture(std::cell::UnsafeCell::new(input), live);
-        Ok(Output::PipeWire(PwOutput::start(name, source, target, rate, true)?))
+        Ok(Output::PipeWire(PwOutput::start_in(name, source, target, rate, true, !apart)?))
     }
 
     /// Frames from the start of a cycle until its first frame is heard,
@@ -351,6 +352,12 @@ impl PwOutput {
     /// Output::start_unlinked)
     fn start(name: &str, source: Source, target: &str, rate: u32, linked: bool)
              -> Result<Self> {
+        Self::start_in(name, source, target, rate, linked, true)
+    }
+
+    /// `grouped`: in the engine's group (see group)
+    fn start_in(name: &str, source: Source, target: &str, rate: u32, linked: bool,
+                grouped: bool) -> Result<Self> {
         PW_INIT.call_once(|| unsafe { pw::pw_init(std::ptr::null_mut(), std::ptr::null_mut()) });
         let cname = CString::new(name).map_err(|_| Error("bad output name".into()))?;
         let ctarget = CString::new(target).map_err(|_| Error("bad output target".into()))?;
@@ -417,8 +424,25 @@ impl PwOutput {
                 let (k, v) = (c("node.dont-move"), c("true"));
                 pw::pw_properties_set(props, k.as_ptr(), v.as_ptr());
             }
-            let (k9, v9) = (c("node.group"), c(&group()));
-            pw::pw_properties_set(props, k9.as_ptr(), v9.as_ptr());
+            // (its own volume, full: WirePlumber otherwise gives a stream the
+            // one it remembers for its media.role, that of the last music
+            // player turned down, or silenced, and mixer applets do not
+            // show it)
+            let (k, v) = (c("state.restore-props"), c("false"));
+            pw::pw_properties_set(props, k.as_ptr(), v.as_ptr());
+            if grouped {
+                let (k, v) = (c("node.group"), c(&group()));
+                pw::pw_properties_set(props, k.as_ptr(), v.as_ptr());
+            }
+            // (two devices play: the cycle's length stays.  Another program
+            // asking for shorter ones, a screen reader's speech, had the
+            // device following the other's clock 5 ms off at once, 10 ms a
+            // few seconds later, unseen in the latencies reported.  With
+            // one device nothing is to line up: what others ask is given)
+            if matches!(data.source, Source::Feed(_)) {
+                let (k, v) = (c("node.lock-quantum"), c("true"));
+                pw::pw_properties_set(props, k.as_ptr(), v.as_ptr());
+            }
             if !linked {
                 let (k, v) = (c("node.always-process"), c("true"));
                 pw::pw_properties_set(props, k.as_ptr(), v.as_ptr());
@@ -523,6 +547,10 @@ pub struct SilentOutput {
 /// Frames per cycle of the silent output
 const SILENT_PERIOD: usize = 1024;
 
+/// Later than this, the silent output does not catch up (the machine was
+/// suspended): its clock starts anew from there
+const SILENT_LATE_NS: u64 = 1_000_000_000;
+
 impl SilentOutput {
     fn start(slot: Arc<Slot>, rate: u32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -531,16 +559,23 @@ impl SilentOutput {
             let (stop, slot) = (stop.clone(), slot.clone());
             std::thread::spawn(move || {
                 let (mut l, mut r) = (vec![0f32; SILENT_PERIOD], vec![0f32; SILENT_PERIOD]);
-                let period = Duration::from_secs_f64(SILENT_PERIOD as f64 / rate as f64);
-                let mut next = Instant::now();
+                // Its clock is as steady as a device's: a cycle's time is
+                // when it was due, not when this thread woke (later, by
+                // more or less on a busy machine: a take placed by such
+                // times would seem to jump, and end).  Late, it catches up.
+                let due = |first: u64, k: u64| {
+                    first + (k as f64 * SILENT_PERIOD as f64 * 1e9 / rate as f64) as u64
+                };
+                let (mut first, mut k) = (now_ns(), 0);
                 while !stop.load(Ordering::SeqCst) {
-                    slot.process(&mut l, &mut r, Some(Cycle { start_ns: now_ns(), latency: 0 }));
-                    next += period;
-                    let now = Instant::now();
+                    slot.process(&mut l, &mut r,
+                                 Some(Cycle { start_ns: due(first, k), latency: 0 }));
+                    k += 1;
+                    let (next, now) = (due(first, k), now_ns());
                     if next > now {
-                        std::thread::sleep(next - now);
-                    } else {
-                        next = now;
+                        std::thread::sleep(Duration::from_nanos(next - now));
+                    } else if now - next > SILENT_LATE_NS {
+                        (first, k) = (now, 0);
                     }
                 }
             })

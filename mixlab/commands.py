@@ -45,6 +45,8 @@ class CommandRegistry:
             Command("save", "Save the current project", self._cmd_save, "Project"),
             Command("save-as", "Save the project under a new file name", self._cmd_save_as, "Project"),
             Command("load", "Load a project file", self._cmd_load, "Project"),
+            Command("reload-files", "Open the tracks' audio files again, after another program "
+                    "changed them", self._cmd_reload_files, "Project"),
             Command("sample-rate", "The project's sample rate: what the mix runs and plays at, "
                     "and what exports use unless given their own (track files at other rates "
                     "are resampled)",
@@ -78,6 +80,19 @@ class CommandRegistry:
 
             # Navigation commands
             Command("goto", "Go to time position (seconds, M:SS or H:MM:SS)", self._cmd_goto, "Navigation"),
+            Command("cut-show", "Take out the passage from the marker reached to the next, from "
+                    "every track, the markers after it earlier too",
+                    lambda ui: __import__('mixlab.pieces_ui', fromlist=['cut_show']).cut_show(ui),
+                    "Pieces"),
+            Command("copy-show", "Play the passage from the marker reached to the next again "
+                    "at another marker, in every track, what follows later",
+                    lambda ui: __import__('mixlab.pieces_ui', fromlist=['copy_show']).copy_show(ui),
+                    "Pieces"),
+            Command("tune-show-join", "Slide what follows a cut or copy of the whole song, at "
+                    "the marker reached, by ear; or search again where it fits",
+                    lambda ui: __import__('mixlab.pieces_ui',
+                                          fromlist=['tune_show_join']).tune_show_join(ui),
+                    "Pieces"),
 
             # Display commands
             Command("help", "Show help", self._cmd_help, "Help"),
@@ -170,9 +185,10 @@ class CommandRegistry:
         def chosen(name):
             from .engine import save_chosen_input
             interface.mode_manager.pop_mode()
-            ctl.set_input(name)
+            off = ctl.set_input(name)
             save_chosen_input(name)
-            interface.status_message = f"Recording from {names.get(name, name)}"
+            interface.status_message = (f"Recording from {names.get(name, name)}"
+                                        + (f"; {off.name} turned off" if off else ""))
 
         def cancel():
             interface.mode_manager.pop_mode()
@@ -316,7 +332,8 @@ class CommandRegistry:
         interface.prompt_text("Go to time (seconds, M:SS or H:MM:SS)", submit,
                               initial=format_time(interface.controller.current_position),
                               prompt="Time: ",
-                              validate=lambda t: None if parse_time(t) is not None else "Invalid time")
+                              validate=lambda t: None if parse_time(t) is not None else "Invalid time",
+                              value=True)
 
     def _cmd_sample_rate(self, interface: 'MixLabInterface'):
         """The project's rate (see choose_sample_rate)"""
@@ -338,7 +355,7 @@ class CommandRegistry:
 
         interface.prompt_text("Default step automation ramp (seconds)", submit,
                               initial=f"{project.default_automation_step_ramp:g}", prompt="Ramp: ",
-                              validate=_validate_non_negative)
+                              validate=_validate_non_negative, value=True)
 
     def _cmd_help(self, interface: 'MixLabInterface'):
         interface.mode_manager._show_help()
@@ -367,6 +384,25 @@ class CommandRegistry:
             reply = {'ok': False, 'error': str(e)}
             interface.notice(str(e))
         interface.control.record(request, reply)
+
+    def _cmd_reload_files(self, interface: 'MixLabInterface'):
+        """The files as they are now; the project and the playback stay"""
+        ctl = interface.controller
+        if interface.project is None:
+            interface.notice("No project loaded")
+            return
+        if ctl.recording is not None:
+            interface.notice("Recording: stop the take first")
+            return
+        if not any(t.file for t in interface.project.engine_tracks):
+            interface.notice("No audio file in this project")
+            return
+        try:
+            ctl.reload_files()
+        except RuntimeError as e:
+            interface.notice(f"{e}: the files stay as they were")
+            return
+        interface.status_message = "Audio files opened again"
 
     def _cmd_dump(self, interface: 'MixLabInterface'):
         """Describe what the engine plays (tracks, effects, cache) in the log"""
@@ -404,15 +440,16 @@ def _validate_non_negative(text: str):
 
 def file_rates(interface) -> dict:
     """How many of the project's track files are at each rate (those that
-    cannot be read left out)"""
-    import soundfile
+    cannot be read left out).  A file is counted once, however many tracks
+    or pieces play it, and those the engine has open are not read again:
+    from a network's disk, hundreds of tracks took seconds."""
+    from .pieces import file_rate
     rates: dict = {}
-    for track in interface.project.file_tracks:
-        try:
-            rate = soundfile.info(interface.controller._resolve_file(track)).samplerate
-        except Exception:     # (missing, or a format libsndfile does not read)
-            continue
-        rates[rate] = rates.get(rate, 0) + 1
+    for path in {interface.controller._resolve_file(t)
+                 for t in interface.project.file_tracks if t.file}:
+        rate = file_rate(path)
+        if rate is not None:
+            rates[rate] = rates.get(rate, 0) + 1
     return rates
 
 

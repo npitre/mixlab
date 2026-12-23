@@ -62,6 +62,8 @@ a line of JSON (`{"ok": true, "result": ...}` or `{"ok": false, "error":
   showing something a change removed closes, and the status line says
   so.  Reading is always possible.  Refused: say so and try again
   later; never retry in a loop.
+- While the person records a take, only `state`, `project`, `history` and
+  `panic` are answered.  The others are refused until the take has ended.
 - Every change is kept for undo, in the history the person's own
   changes are in (`:history`, Ctrl+Z): `mixlab-ctl undo`, or the
   person's `:control-undo`.  Undo refuses when the person changed the
@@ -143,7 +145,7 @@ Names a script defines are kept for the next request of the session.
 **When the engine learns about a change:** when the script ends, MixLab
 compares the project with what it was and gives the engine what
 changed: new, removed or reordered tracks and files (all reloaded),
-effects (the track rebuilt), parameter values, mutes and solos; linked
+effects (the track rebuilt), parameter values, mutes and the solo; linked
 parameters are brought in step first.  So a script needn't push
 anything.  But inside the script, `ctl.param_value` still answers from
 the engine as it was: to check a change in the same script, call
@@ -284,7 +286,7 @@ project.validate_track_files()
 - An automation's `enabled = False` is not saved: the file has no such
   field, so saving (or the copy an undo keeps) drops the automation.
   Remove it instead.
-- Solos are not saved either, but the engine follows a script's solo
+- The solo is not saved either, but the engine follows a script's solo
   (and a remote undo keeps the person's solo).
 - A request that times out (60 s waiting for its turn) is never run
   later: trying again does not make the change twice.

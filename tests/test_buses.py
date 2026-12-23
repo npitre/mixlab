@@ -197,7 +197,7 @@ def test_a_bus_is_made_and_a_track_sent_to_it_from_the_screens(ui):
     assert not any(line.lstrip("> ").startswith(("File", "Offset")) for line in lines)
     # (under its name, what lands in it; at the bottom, its output)
     manager.process_key('down')
-    assert bus_screen.details._row() == "source 0"
+    assert bus_screen.details._row() == "sources"
     bus_screen.on_track, bus_screen.on_output = False, True
     manager.process_key('enter')
     lines, _ = shown(manager.current_mode)
@@ -580,6 +580,9 @@ def test_a_device_not_there_is_waited_for_and_said_once(ui, monkeypatch):
         def restart_outputs(self, names):
             self.restarted = self.restarted + list(names)
             return list(names)
+
+        def set_cards(self, main, outs):
+            pass
     real, ctl.engine = ctl.engine, Engine()
     try:
         ctl._output_nodes = {"alsa_output.phones"}
@@ -623,6 +626,9 @@ def test_pipewire_is_followed_only_while_a_device_of_its_own_is_named(
     class Engine:
         def output_running(self):
             return True
+
+        def set_cards(self, main, outs):
+            pass
     real_engine, ctl.engine = ctl.engine, Engine()
     real_given, real_target = ctl._given, ctl._target
     try:
@@ -633,6 +639,10 @@ def test_pipewire_is_followed_only_while_a_device_of_its_own_is_named(
         until(lambda: seen, "nothing reached _outputs_seen")
         assert seen[0] is True
         monitor = devices_module._monitor
+        # The system default, alone: followed too (it may become another)
+        ctl._given = [("device", ""), None]
+        ctl._watch_outputs()
+        assert ctl._outputs_followed is not None and not ctl._output_nodes
         # No device of their own any more: not followed, the monitor ended
         ctl._given = [None, None]
         ctl._watch_outputs()
@@ -914,42 +924,58 @@ def test_a_bus_the_master_mix_feeds_on_the_masters_own_device_goes_nowhere(ui):
 
 
 def test_a_buss_details_list_what_lands_in_it(ui):
-    """A bus has no file: its details list its sources instead, a line
-    each (a track's output, a send with its level); Enter on one shows
-    that track's effects, the send selected.  Its title numbers it as a
+    """A bus has no file: its details have a Sources line instead, and
+    Enter there lists them in a screen of their own, a line each (a
+    track's output, a send with its level); Enter on one shows that
+    track's effects, the send selected.  Its title numbers it as a
     track: "Track 3 - Reverb (bus)\""""
     from mixlab.modes.effect import EffectListMode
-    from helpers import details
+    from mixlab.modes.source_list import SourceListMode
+    from helpers import details, shown
     ctl, project, manager = ui.controller, ui.project, ui.mode_manager
     t1, t2 = project.tracks
     reverb = new_bus(project, "Reverb")
     ctl.add_track(reverb)
     screen = details(ui, 2)
     info = screen.details
-    assert info.rows() == ("name", "source 0", "mute", "solo")
-    assert "nothing yet" in info._describe("source 0")
+    assert info.rows() == ("name", "sources", "folded", "mute", "solo")
+    assert "nothing yet" in info._describe("sources")
     ctl.route(t1, reverb)
     add_send(project, t2, reverb)
     ctl.rebuild_track(t2)
-    assert info.rows() == ("name", "source 0", "source 1", "mute", "solo")
-    assert info._describe("source 0").startswith(f"From: {t1.name} (its output)")
-    send = next(e for e in t2.effects if e.is_send)
-    assert info._describe("source 1").startswith(f"From: {t2.name}: {send.name}, +0.0 dB")
+    assert info.rows() == ("name", "sources", "folded", "mute", "solo")
+    assert info._describe("sources") == "Sources: 2 - Enter lists them"
+    assert info._describe("folded").startswith("Sources shown: in the tracks view too")
     top = ["".join(t for _, t in line) for line in screen.view().regions[0].lines]
     assert " Track 3 - Reverb (bus)" in top
     lines = ["".join(t for _, t in line) for line in screen.view().regions[1].lines]
-    assert any(line.strip().startswith(f"From: {t2.name}: {send.name}") for line in lines)
+    assert any(line.strip() == "Sources: 2 […]" for line in lines)
+    # Enter on the Sources line: the list, a line each
+    info.selected_idx = 1
+    manager.process_key('enter')
+    listed = manager.current_mode
+    assert isinstance(listed, SourceListMode)
+    assert ui.status_message == "Sources of Reverb: 2"
+    send = next(e for e in t2.effects if e.is_send)
+    lines, at = shown(listed)
+    assert lines[0] == "Sources - Reverb (2)"
+    assert lines[at] == f"> {t1.name} (its output)"
+    assert lines[at + 1] == f"  {t2.name}: {send.name}, +0.0 dB"
     # Enter on the send: its track's effects, the send selected
-    info.selected_idx = 2
+    manager.process_key('down')
     manager.process_key('enter')
     effects = manager.current_mode
     assert isinstance(effects, EffectListMode) and effects.track_index == 1
     assert t2.effects[effects.selected_effect_idx] is send and not effects.on_track
     manager.pop_mode()
     # Enter on the output: its track's effects, on its Output line
-    info.selected_idx = 1
+    manager.process_key('up')
     manager.process_key('enter')
     assert manager.current_mode.on_output and manager.current_mode.track_index == 0
+    # Back to the list, then Left to the bus's screen
+    manager.pop_mode()
+    manager.process_key('left')
+    assert manager.current_mode is screen
 
 
 def test_a_sends_bus_is_a_line_of_its_parameters(ui):
@@ -991,3 +1017,106 @@ def test_a_sends_bus_is_a_line_of_its_parameters(ui):
     ui.history.note(project)
     manager.process_key('c-z')
     assert project.send_target(send) is reverb
+
+
+def test_a_folded_bus_shows_its_sources_on_its_screen_only(ui):
+    """Folded, a bus's sources leave the tracks view (Up/Down pass them),
+    its row says how many it gathers; its screen lists them still; back
+    from one, the selection is on the bus.  Saved and loaded."""
+    from mixlab.modes.track import TracksView
+    from helpers import details, shown
+    ctl, project, manager = ui.controller, ui.project, ui.mode_manager
+    t1, t2 = project.tracks
+    vocal = new_bus(project, "Vocal")
+    ctl.add_track(vocal)
+    ctl.route(t1, vocal)
+    screen = details(ui, 2)
+    info = screen.details
+    info.selected_idx = info.rows().index("folded")
+    info._edit()
+    assert vocal.folded and "shown here only" in ui.status_message
+    while not isinstance(manager.get_current_mode(), TracksView):
+        manager.process_key('left')
+    view = manager.get_current_mode()
+    lines, _ = shown(view)
+    assert not any(" Tone A " in line for line in lines)
+    assert any("Vocal" in line and "bus of 1" in line for line in lines)
+    ui.select_track(ui.MIX)
+    manager.process_key('down')
+    assert ui._get_current_track() is t2
+    manager.process_key('down')
+    assert ui._get_current_track() is vocal
+    manager.process_key('up')
+    manager.process_key('up')
+    assert ui._get_current_track() is project.mix_track
+    # Back from the track it gathers: on the bus
+    ui.current_track_idx = project.tracks.index(t1)
+    view.on_enter()
+    assert ui._get_current_track() is vocal
+    project.save(project.filepath.parent / "folded.mixlab")
+    loaded = Project.load(project.filepath.parent / "folded.mixlab")
+    assert [t.folded for t in loaded.tracks] == [False, False, True]
+
+
+def test_a_track_duplicated(ui):
+    """:duplicate in the tracks view: a copy right after the track, its
+    file, offset, effects with their values (automation too) and output;
+    the original left as it is"""
+    project, manager = ui.project, ui.mode_manager
+    tone = project.tracks[0]
+    tone.offset = 0.25
+    ui.select_track(project.tracks.index(tone))
+    manager.process_key(':')
+    for key in "duplicate":
+        manager.process_key(key)
+    manager.process_key('enter')
+    copy = project.tracks[1]
+    assert copy.name == "Tone A copy" and copy is not tone and ui._get_current_track() is copy
+    assert ui.status_message == "Tone A copy: a copy of Tone A"
+    assert copy.file == tone.file and copy.offset == 0.25 and copy.output_id == tone.output_id
+    assert [e.effect_id for e in copy.effects] == [e.effect_id for e in tone.effects]
+    src, new = tone.volume_effect.parameters[0], copy.volume_effect.parameters[0]
+    assert [(a.marker, a.value) for a in new.automations] == \
+        [(a.marker, a.value) for a in src.automations] and src.automations
+    assert ui.controller.engine_index(copy) is not None
+
+
+def test_the_tracks_view_fits_80_columns(ui, monkeypatch):
+    """On 80 columns, no row of the tracks view is cut: where a track goes
+    is in sight, the meters giving way, and what the limiter does.  Wider:
+    whole meters."""
+    from mixlab.terminal import text_width
+    from helpers import shown
+    ctl, project = ui.controller, ui.project
+    t1, t2 = project.tracks
+    size = [80, 25]
+    monkeypatch.setattr(ui, "_size", lambda: tuple(size))
+    view = ui.mode_manager.get_current_mode()
+
+    def rows():
+        lines, _ = shown(view)
+        lines = [line for line in lines if "dB" in line]
+        assert all(text_width(line) <= size[0] for line in lines)
+        assert len({line.index("dB") for line in lines}) == 1      # (aligned)
+        return lines
+
+    t1.description = "Overhead ride side far left 12"
+    bus = new_bus(project, "Drums")
+    ctl.add_track(bus)
+    ctl.route(t1, bus)
+    mix, first, second, last = rows()
+    assert first.endswith(" to Drums") and "[" in first and "\u2026" in first
+    assert last.endswith(" bus")
+    # The limiter at work: the Master row's meter leaves; frames clipped
+    # too, no room for both: these
+    ui.mix_meter = (-12.3, 0)
+    assert rows()[0].endswith("dB limiting -12.3dB")
+    ui.mix_meter = (-12.3, 1234)
+    assert rows()[0].endswith(" clipped 1234") and "limiting" not in rows()[0]
+    # A bus with a long name: no meters, its name's ends kept
+    bus.description = "All the drums and the percussions of the evening"
+    assert "[" not in rows()[1] and rows()[1].endswith("evening")
+    size[0] = 160
+    assert all(f"[{' ' * 12}]" in line for line in rows())
+    assert rows()[1].endswith(f" to {bus.name}")
+    assert rows()[0].endswith(" limiting -12.3dB clipped 1234")

@@ -57,6 +57,9 @@ from .logger import get_logger
 LOG_EXCERPT = 2000      # characters of a result kept in the log file
 TIMEOUT = 60.0          # seconds a request may wait for the UI
 MAX_REQUEST = 4 << 20   # bytes
+# The requests answered during a take: those that leave it alone, and the
+# one that stops everything
+WHILE_RECORDING = ('state', 'project', 'history', 'panic')
 
 
 def socket_dir() -> Path:
@@ -76,9 +79,10 @@ def busy_mode(interface):
     from .modes.export import ExportMode
     from .modes.marker import GotoMarkerMode, QuickKeyMode
     from .modes.tuning import LoopTuning
+    from .widgets.value_adjust import ValueAdjustMode
     # (LoopTuning: a marker's time or a track's offset being tuned)
     busy = (TextInputMode, GenericSelector, CommandMode, ParamAdjustMode, ExportMode,
-            GotoMarkerMode, LoopTuning, QuickKeyMode)
+            GotoMarkerMode, LoopTuning, QuickKeyMode, ValueAdjustMode)
     # (anywhere in the stack: the help or the log over a value being
     # adjusted leaves it being adjusted, Esc there puts it back)
     for mode in reversed(interface.mode_manager.mode_stack):
@@ -301,6 +305,9 @@ class ControlServer:
         handler = getattr(self, f'op_{op}', None) if isinstance(op, str) else None
         if handler is None:
             raise RemoteError(f"Unknown request: {op!r}")
+        if self.interface.controller.recording is not None and op not in WHILE_RECORDING:
+            # (as the keys: see ModeManager.RECORDING_KEYS)
+            raise RemoteError("The person is recording a take: try again once it has ended")
         return handler(request)
 
     def _project(self):

@@ -79,7 +79,9 @@ class EffectListMode(Mode):
 
     def get_key_bindings(self) -> List[KeyBinding]:
         """Return key bindings for effect list mode"""
+        from .top import marker_binding
         return [
+            marker_binding(self.interface),
             # Navigation
             KeyBinding('up', lambda k: self._navigate_up(), "Previous line: an effect; above them, the track's details", "Navigation"),
             KeyBinding('down', lambda k: self._navigate_down(), "Next line: an effect; below them, where it goes", "Navigation"),
@@ -90,6 +92,43 @@ class EffectListMode(Mode):
             KeyBinding('d', lambda k: self._delete_effect(), "Delete the effect (press twice)", "Actions"),
             KeyBinding('b', lambda k: self._toggle_effect(), "Bypass on/off", "Actions"),
             KeyBinding('f', lambda k: self.details._tune_offset(), "Tune the track's offset by ear", "Actions"),
+            # Pieces (pieces_ui.py): at the position heard
+            KeyBinding('x', lambda k: self._pieces('split_here'),
+                       "Cut the track in two at the position heard (it becomes pieces)", "Pieces"),
+            KeyBinding('[', lambda k: self._pieces('trim_here', end=False),
+                       "The piece heard starts at the position heard", "Pieces"),
+            KeyBinding(']', lambda k: self._pieces('trim_here', end=True),
+                       "The piece heard ends at the position heard", "Pieces"),
+            KeyBinding('@splice-out', lambda k: self._pieces('splice_out'),
+                       "Take out the passage from the marker reached to the next, what follows "
+                       "played earlier", "Pieces"),
+            KeyBinding('@comp', lambda k: self._pieces('comp_here'),
+                       "Play the passage from the marker reached to the next from another take",
+                       "Pieces"),
+            KeyBinding('@comp-scene', lambda k: self._pieces('comp_scene'),
+                       "Play every passage where a scene is used from another take",
+                       "Pieces"),
+            KeyBinding('@insert-take', lambda k: self._pieces('insert_here'),
+                       "Play a take whole where you are, what follows later by its length",
+                       "Pieces"),
+            KeyBinding('@unpiece', lambda k: self._pieces('unpiece'),
+                       "A track made of one piece made a plain track again", "Pieces"),
+            KeyBinding('@link-fades', lambda k: self._pieces('link_fades'),
+                       "Link the lengths of all the track's fades: one length for its joins",
+                       "Pieces"),
+            KeyBinding('@fit-join', lambda k: self._on_piece('fit_join'),
+                       "The piece's sound slid to best continue the piece before it at their join",
+                       "Pieces"),
+            KeyBinding('@tune-join', lambda k: self._on_piece('tune_join'),
+                       "Move the piece's join with the one before by ear, a loop across it",
+                       "Pieces"),
+            KeyBinding('@hear-join', lambda k: self._on_piece('hear_join'),
+                       "Repeat the piece's join with the one before: a second each side",
+                       "Pieces"),
+            KeyBinding('@move-here', lambda k: self._on_piece('place_here', copy=False),
+                       "The piece starts at the position heard", "Pieces"),
+            KeyBinding('@copy-here', lambda k: self._on_piece('place_here', copy=True),
+                       "A copy of the piece starts at the position heard", "Pieces"),
             KeyBinding('@rename', lambda k: self._rename_effect(), "Rename the effect (on the track's details: the track)", "Actions"),
             KeyBinding('@send', lambda k: self._send(),
                        "Send to a bus: a copy from here (after the selected effect), at its own "
@@ -230,7 +269,7 @@ class EffectListMode(Mode):
         if not 0 <= index < len(track.effects):
             return False
         effect = track.effects[index]
-        return effect.is_builtin and (track.is_mix or track.is_bus or effect.effect_id == 'gain')
+        return effect.is_builtin and (track.ends_with_volume or effect.effect_id == 'gain')
 
     def _refuse_pinned(self, track) -> bool:
         effect = track.effects[self.selected_effect_idx]
@@ -322,6 +361,12 @@ class EffectListMode(Mode):
             effect = Effect(effect_id=info.effect_id, name=info.name)
             for p in info.params:
                 effect.add_parameter(p.name, p.default)
+            effect.ensure_on()
+            from ..fades import TIME, is_fade
+            if is_fade(info.effect_id):
+                # (a fade starts, or ends, where the sound is heard)
+                time = round(self.interface.controller.current_position, 3)
+                effect.get_parameter(TIME[info.effect_id])._base_value = time
 
             insert_index = self._insert_index(track)
             track.effects.insert(insert_index, effect)
@@ -362,7 +407,7 @@ class EffectListMode(Mode):
         the pinned volume (on the mix track and a bus: never among the
         pinned effects that end it)"""
         first, last = 0, len(track.effects)
-        if track.is_mix or track.is_bus:
+        if track.ends_with_volume:
             while last > 0 and self._pinned(track, last - 1):
                 last -= 1
         else:
@@ -409,6 +454,40 @@ class EffectListMode(Mode):
             self.interface.notice(f"{effect.name} is not a send")
             return True
         return send_elsewhere(self.interface, track, effect)
+
+    def _pieces(self, action: str, **kwargs) -> bool:
+        """A pieces action (pieces_ui.py) on this screen's track"""
+        from .. import pieces_ui
+        result = getattr(pieces_ui, action)(self.interface, self._get_current_track(), **kwargs)
+        self._follow()
+        return result
+
+    def _follow(self):
+        """The screen's track where it is now (pieces were added before
+        it), and the current track, whatever was before"""
+        if self.gone() is None:
+            self.interface.current_track_idx = self.track_index
+
+    def _selected_piece(self):
+        """The piece whose screen this is (a track's pieces are selected in
+        their own screen: PieceListMode)"""
+        from ..pieces import is_pieced
+        track = self._get_current_track()
+        if track is not None and is_pieced(self.interface.project.folded_into(track)):
+            return track
+        return None
+
+    def _on_piece(self, action: str, **kwargs) -> bool:
+        """A pieces action on the selected piece"""
+        from .. import pieces_ui
+        piece = self._selected_piece()
+        if piece is None:
+            self.interface.notice("Select a piece first: Enter on the Pieces line of a "
+                                  "track made of pieces lists them")
+            return True
+        result = getattr(pieces_ui, action)(self.interface, piece, **kwargs)
+        self._follow()
+        return result
 
     def _delete_effect(self) -> bool:
         """Delete the selected effect"""
@@ -519,7 +598,7 @@ class EffectListMode(Mode):
         """"Track 1 - Kick" (the mix track: its name), its mute and solo
         after it"""
         from .track import track_title
-        text = track.name if track.is_mix else track_title(self.track_index, track)
+        text = track.name if track.is_mix else track_title(self.interface.project, track)
         flags = [f for f, on in (("muted", track.mute), ("soloed", track.solo)) if on]
         return text + (f"  ({', '.join(flags)})" if flags else "")
 
@@ -565,6 +644,8 @@ class EffectListMode(Mode):
                     if self.interface.param_service else None
                 value = ctx.value if ctx else param._base_value
                 tag = ctx.tag() if ctx else None
+                if param is effect.on_parameter and value >= 1.0 and not tag:
+                    continue        # (on, as always: not said)
                 page.line(f"      {param.name}: {format_value(effect.effect_id, param.name, value)}"
                           + (f"  [{tag}]" if tag else ""), style='class:info')
             if selected:
@@ -579,6 +660,7 @@ class EffectListMode(Mode):
         return View([head, page.region()])
 
     def on_enter(self):
+        self._follow()      # (m, s, =, Shift+A...: on the track shown)
         track = self._get_current_track()
 
         if track:
@@ -597,6 +679,8 @@ class EffectListMode(Mode):
             self.interface.status_message = "Track not found"
 
 
+
+from ..fades import FADE_IDS  # noqa: E402
 
 DB_STEP = 0.5     # (a step of a gain shown in dB)
 
@@ -619,6 +703,12 @@ def stepped(info, value: float, steps: float) -> float:
         return values[max(0, min(len(values) - 1, i + whole))]
     if info and info.kind == "integer":
         new = float(round(value) + whole)
+    elif info and info.unit == "time":
+        # (a time in the project, a fade's: 10 ms a step)
+        new = round(value + steps * 0.01, 6)
+    elif info and info.effect_id in FADE_IDS and info.unit == "ms":
+        # (a fade's length: 1 ms a step, 10 above 100 ms)
+        new = round(value + steps * (1.0 if value < 100 else 10.0), 6)
     elif info and info.in_db:
         # (a gain factor: by DB_STEP, from -60 dB if it is 0)
         db = info.shown(value) if value > 0 else -60.0
@@ -1126,7 +1216,7 @@ def prompt_value(interface, track, effect, param, info, done, automation=None):
 
     initial = value_text(info, current())
     interface.prompt_text(title, submit, initial=initial,
-                          prompt=f"{param.name}: ", validate=validate)
+                          prompt=f"{param.name}: ", validate=validate, value=True)
 
 
 def prompt_ramp(interface, auto):
@@ -1156,7 +1246,7 @@ def prompt_ramp(interface, auto):
     current = "" if auto.ramp_duration is None else f"{auto.ramp_duration:g}"
     interface.prompt_text(
         f"Ramp period in seconds at marker {auto.marker.number} (empty = project default {default:g}s)",
-        submit, initial=current, prompt="Ramp: ", validate=validate)
+        submit, initial=current, prompt="Ramp: ", validate=validate, value=True)
 
 
 class ParameterSnapshot:
@@ -1252,7 +1342,8 @@ class ParamAdjustMode(Mode):
             automation_ui.note_change(interface, track, effect, param)
         self.start = self.value
         # The value typed (the field); edited: not yet taken
-        self.field = LineEdit(value_text(self.info, self.value))
+        self.field = LineEdit()
+        self.field.offer(value_text(self.info, self.value))
         self.edited = False
 
     def gone(self):
@@ -1326,7 +1417,7 @@ class ParamAdjustMode(Mode):
 
     def _show(self):
         """The field shows the value (as typed), not edited"""
-        self.field.set(value_text(self.info, self.value))
+        self.field.offer(value_text(self.info, self.value))
         self.edited = False
 
     # -- the value typed --------------------------------------------------

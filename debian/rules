@@ -26,7 +26,7 @@ override_dh_auto_clean:
 
 # (the documents link to each other by their names: not compressed)
 override_dh_compress:
-	dh_compress -X.md -XCOPYING
+	dh_compress -X.md -XCOPYING -XNOTICES
 
 # (the vendored crates' Cargo.toml.orig are in their checksums: not
 # leftovers of a patch, which dh_clean removes)

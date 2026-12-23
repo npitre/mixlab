@@ -1,10 +1,12 @@
 //! Loudness and true peak of the exported mix (ITU-R BS.1770-4, as EBU
 //! R128 and the streaming services use them)
 //!
-//! - Integrated loudness (LUFS): both channels K-weighted (a high shelf
+//! - Integrated loudness (LUFS): the channels K-weighted (a high shelf
 //!   for the head's effect, then a highpass), their mean square over
 //!   400 ms blocks every 100 ms; blocks below -70 LUFS are left out, then
 //!   those more than 10 LU below the loudness of the rest.
+//!   A mono file has one channel to sum: it reads 3 dB lower than the
+//!   same sound on both sides, here as with any other meter.
 //! - True peak (dBTP): the peak of the signal between its samples too,
 //!   found by oversampling it 4 times (what a later conversion, to MP3 or
 //!   to an analog output, can reach).
@@ -116,8 +118,9 @@ pub struct Loudness {
     pub sample_peak: Option<f64>,
 }
 
-/// Measures a stereo signal given chunk by chunk
+/// Measures a signal given chunk by chunk, stereo unless made mono
 pub struct Meter {
+    channels: usize,
     filters: [(Biquad, Biquad); 2],
     /// 100 ms: frames, frames so far, and the sum of squares so far (both
     /// channels, K-weighted)
@@ -148,7 +151,7 @@ fn db(x: f64) -> Option<f64> {
 impl Meter {
     pub fn new(rate: u32) -> Self {
         let k = k_weighting(rate);
-        Meter { filters: [k, k], step: (rate as usize).div_ceil(10), filled: 0, acc: 0.0,
+        Meter { channels: 2, filters: [k, k], step: (rate as usize).div_ceil(10), filled: 0, acc: 0.0,
                 steps: Vec::new(), oversampling: by_tap(oversampling_filter()),
                 history: [[0.0; 2 * TAPS]; 2], at: 0, true_peak: 0.0, sample_peak: 0.0,
                 overs: false }
@@ -162,12 +165,18 @@ impl Meter {
         self
     }
 
+    /// Measuring a file of that many channels (1: the left one alone)
+    pub fn with_channels(mut self, channels: usize) -> Self {
+        self.channels = channels;
+        self
+    }
+
     /// Measure frames, as converted to integers: clipped at full scale
     /// (unless keeping_overs)
     pub fn process(&mut self, l: &[f32], r: &[f32]) {
         for (&a, &b) in l.iter().zip(r) {
             let mut sq = 0.0;
-            for (c, x) in [a, b].into_iter().enumerate() {
+            for (c, x) in [a, b].into_iter().take(self.channels).enumerate() {
                 let x = if self.overs { x as f64 } else { x.clamp(-1.0, 1.0) as f64 };
                 let (shelf, highpass) = &mut self.filters[c];
                 let y = highpass.run(shelf.run(x));
@@ -178,7 +187,7 @@ impl Meter {
             }
             // Between the samples: the 4 phases of the oversampled signal
             self.at = (self.at + 1) % TAPS;
-            for hist in &self.history {
+            for hist in self.history.iter().take(self.channels) {
                 let window = &hist[self.at..self.at + TAPS];
                 // (the 4 phases side by side: vectorized)
                 let mut y = [0.0; PHASES];
@@ -202,7 +211,7 @@ impl Meter {
     }
 
     pub fn result(&self) -> Loudness {
-        // 400 ms blocks every 100 ms: their mean square (both channels)
+        // 400 ms blocks every 100 ms: their mean square (the channels' added)
         let blocks: Vec<f64> = self.steps.windows(4)
             .map(|w| w.iter().sum::<f64>() / (4 * self.step) as f64)
             .collect();

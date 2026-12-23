@@ -112,7 +112,7 @@ def test_no_monitor_track_from_a_bus_nor_while_recording(ui):
     ui.select_track(0)
     ui.mode_manager.process_key('R')
     ui.mode_manager.process_key('M')
-    assert not project.monitor_tracks and ui.status_message == "Recording: stop it first"
+    assert not project.monitor_tracks and ui.status_message .startswith("Recording: ")
     ui.mode_manager.process_key('R')
 
 
@@ -129,6 +129,17 @@ def test_a_monitor_tracks_details_its_input_and_state(ui):
     text = "\n".join("".join(t for _, t in line)
                      for region in info.view().regions for line in region.lines)
     assert "Input" in text and "Monitor" in text and "File" not in text
+
+    def says_open():
+        return "its input stays open" in "".join(
+            t for region in info.view().regions for line in region.lines for _, t in line)
+    # On and muted: its details say that the input is still taken
+    assert not says_open()
+    mon.mute = True
+    assert says_open()
+    mon.monitor = False
+    assert not says_open()
+    mon.mute, mon.monitor = False, True
     info.details.selected_idx = 2
     ui.mode_manager.process_key('enter')
     assert not mon.monitor and ui.status_message == "Tone A monitor: monitoring off"
@@ -141,8 +152,7 @@ def test_a_take_from_a_monitor_track_goes_right_above_it(ui):
     above it while recorded, then a track there with the monitor track's
     effects and output ("Tone A take 1" from "Tone A monitor"); the
     monitor track right under it, selected, still on"""
-    import time
-    from test_record import sing
+    from helpers import sing
     project, ctl, manager = ui.project, ui.controller, ui.mode_manager
     ui.select_track(0)
     manager.process_key('M')
@@ -151,7 +161,6 @@ def test_a_take_from_a_monitor_track_goes_right_above_it(ui):
     manager.process_key('R')
     assert ctl.recording is not None and ui.take_row["name"] == "Tone A take 1"
     assert ui.take_row_after() == 0          # (shown right above it)
-    time.sleep(0.2)
     sing(ui)
     manager.process_key('R')
     assert ctl.recording is None
@@ -163,7 +172,6 @@ def test_a_take_from_a_monitor_track_goes_right_above_it(ui):
     assert ctl._input_taken == "none"
     # Again: "take 2", above it too
     manager.process_key('R')
-    time.sleep(0.2)
     sing(ui)
     manager.process_key('R')
     assert [t.name for t in project.tracks[1:4]] == \
@@ -197,9 +205,8 @@ def test_small_cycles_while_a_monitor_track_is_on(ui):
 
 def test_ctrl_space_stops_everything_undo_brings_monitoring_back_muted(ui):
     """Anywhere, even typing: the take ended and kept, the playback
-    stopped, the monitor track off; Ctrl+Z: on again, muted"""
-    import time
-    from test_record import sing
+    stopped, the monitor track off, not muted; Ctrl+Z: on again"""
+    from helpers import sing
     project, ctl, manager = ui.project, ui.controller, ui.mode_manager
     ui.select_track(0)
     ui.history.note(project)
@@ -207,7 +214,6 @@ def test_ctrl_space_stops_everything_undo_brings_monitoring_back_muted(ui):
     mon = project.tracks[1]
     assert mon.monitor and not mon.mute
     manager.process_key('R')
-    time.sleep(0.2)
     sing(ui)
     # (typing a name: the key still stops everything)
     ui.prompt_text("Name", lambda t: None, prompt="Name: ")
@@ -216,10 +222,11 @@ def test_ctrl_space_stops_everything_undo_brings_monitoring_back_muted(ui):
     assert not mon.monitor and ctl.monitoring() is None and ctl._input_taken is None
     assert project.tracks[1].name == "Tone A take 1"       # (the take kept)
     assert ui.status_message == ("Stopped: recording (the take kept), playback, monitoring of "
-                                 "Tone A monitor (Ctrl+Z: back on, muted)")
+                                 "Tone A monitor (Ctrl+Z: back on)")
+    assert not mon.mute                                    # (off is enough)
     manager.process_key('escape')
     manager.process_key('c-z')
-    assert mon.monitor and mon.mute and ctl.monitoring() is mon
+    assert mon.monitor and not mon.mute and ctl.monitoring() is mon
 
 
 def test_ctrl_space_also_ends_the_probe_a_repeat_backward_and_a_speed(ui):
@@ -270,21 +277,84 @@ def test_ctrl_space_as_terminals_send_it():
         assert d.feed(seq) + d.flush() == ['c-@'], repr(seq)
 
 
-def test_monitor_tracks_saved_on_load_off_ctrl_z_turns_them_on_muted(ui, project_dir):
+def _saved_and_opened(ui, path):
+    ui.project.save(path)
+    assert ui.load_project(path)
+    return ui.project.tracks[1]
+
+
+def test_a_monitor_track_saved_on_loads_on_and_muted_ctrl_z_unmutes_it(ui, project_dir):
     ctl, manager = ui.controller, ui.mode_manager
     ui.select_track(0)
     manager.process_key('M')
-    ui.project.save(project_dir / "test.mixlab")
-    assert ui.load_project(project_dir / "test.mixlab")
+    mon = _saved_and_opened(ui, project_dir / "test.mixlab")
     project = ui.project
-    mon = project.tracks[1]
-    assert mon.is_monitor and not mon.monitor and mon.mute and not project.dirty
-    assert ctl.monitoring() is None and ctl._input_taken is None
-    assert "Tone A monitor off (Ctrl+Z: on again, muted)" in ui.status_message
+    assert mon.is_monitor and mon.monitor and mon.mute and not project.dirty
+    assert ctl.monitoring() is mon and ctl._input_taken == "none"
+    assert ctl._mutes()[ctl.engine_index(mon)]
+    assert ui.status_message.endswith("; Tone A monitor on, muted (Ctrl+Z unmutes it)")
+    # Ctrl+Z: as the file has it, nothing unsaved
     manager.process_key('c-z')
-    assert mon.monitor and mon.mute and ctl.monitoring() is mon
-    assert ctl._input_taken == "none"
-    assert "Monitor tracks off at start" in ui.status_message
+    assert mon.monitor and not mon.mute and ctl.monitoring() is mon and not project.dirty
+    assert not ctl._mutes()[ctl.engine_index(mon)]
+    assert ui.status_message == "Undone: Tone A monitor muted at start"
+    manager.process_key('c-y')
+    assert mon.monitor and mon.mute
+    # The history screen's way
+    from mixlab import history
+    assert history.go_to(ui, 0) == -1 and not mon.mute
+    # Any other mute is left alone by undo
+    manager.process_key('c-y')
+    ui.select_track(0)
+    manager.process_key('m')
+    manager.process_key('c-z')
+    assert project.tracks[0].mute and not mon.mute
+
+
+def test_a_monitor_track_saved_muted_or_off_loads_as_saved(ui, project_dir):
+    ctl, manager = ui.controller, ui.mode_manager
+    ui.select_track(0)
+    manager.process_key('M')
+    manager.process_key('m')
+    mon = _saved_and_opened(ui, project_dir / "test.mixlab")
+    assert mon.monitor and mon.mute and not ui.history.steps
+    assert ui.status_message.endswith("; Tone A monitor on, muted")
+    # Off, not muted: nothing is heard of it, nothing to mute
+    ui.select_track(1)
+    manager.process_key('m')
+    manager.process_key('M')
+    mon = _saved_and_opened(ui, project_dir / "test.mixlab")
+    assert not mon.monitor and not mon.mute and not ui.history.steps
+    assert ctl.monitoring() is None and ctl._input_taken is None
+    assert "monitor" not in ui.status_message
+
+
+def test_a_monitor_track_saved_on_whose_input_is_gone_loads_off(ui, project_dir, monkeypatch):
+    ui.select_track(0)
+    ui.mode_manager.process_key('M')
+    ui.project.save(project_dir / "test.mixlab")
+    ui.controller.let_input_go()
+
+    def gone():
+        raise RuntimeError("no such input")
+    monkeypatch.setattr(ui.controller, "_take_input", gone)
+    ui.project.monitor_tracks[0].monitor = False
+    assert ui.load_project(project_dir / "test.mixlab")
+    mon = ui.project.tracks[1]
+    assert not mon.monitor and not mon.mute and not ui.project.dirty
+    assert ui.status_message.endswith("; Tone A monitor off: no such input")
+
+
+def test_a_monitor_track_recovered_on_is_muted(ui, project_dir):
+    ui.select_track(0)
+    ui.mode_manager.process_key('M')
+    data = {"project": ui.project.to_data()}
+    assert ui.load_project(project_dir / "test.mixlab")
+    assert not ui.project.monitor_tracks
+    assert ui.recover(project_dir / ".test.mixlab.recover", data)
+    mon = ui.project.monitor_tracks[0]
+    assert mon.monitor and mon.mute
+    assert ui.status_message.endswith("; Tone A monitor on, muted")
 
 
 def test_a_monitor_tracks_effects_screen_and_probe(ui):
@@ -361,7 +431,7 @@ def test_a_monitor_track_stays_heard_after_a_latency_measurement(ui, monkeypatch
     assert ctl.monitoring() is not None and ctl._input_taken == "none"
     monkeypatch.setattr(engine_module, "measure_input_offset",
                         lambda output, input, rate, progress: 120)
-    monkeypatch.setattr(engine_module, "save_input_offset", lambda name, offset, played: None)
+    monkeypatch.setattr(engine_module, "save_input_offset", lambda name, offset, played, rate: None)
     ui.measure_latency(output="").join()
     assert ctl.monitoring() is not None and ctl._input_taken == "none"
     assert ctl.engine.input_levels() is not None
@@ -404,3 +474,30 @@ def test_a_monitor_track_off_soloed_is_heard_alone_giving_nothing(ui):
     manager.process_key('c-@')
     assert ctl.engine.soloed() == nothing
     assert ui.status_message.endswith("; Tone A monitor still soloed, nothing heard (s: solo off)")
+
+
+def test_another_input_turns_the_monitor_track_off(ui):
+    ctl = ui.controller
+    ui.monitor_toggle()
+    track = ctl.monitoring()
+    assert track is not None
+    assert ctl.set_input(ctl.input) is None and ctl.monitoring() is track
+    assert ctl.set_input("another") is track
+    assert ctl.monitoring() is None and ctl._input_taken is None and ui.project.dirty
+
+
+def test_an_output_that_cannot_start_again_leaves_the_monitor_off(ui, monkeypatch):
+    ctl = ui.controller
+    ui.monitor_toggle()
+    track = ctl.monitoring()
+    ctl.set_monitor(track, False)
+    real = ctl._set_frames
+
+    def failing(frames):
+        if frames == ctl.MONITOR_FRAMES:
+            raise RuntimeError("no output")
+        real(frames)
+    monkeypatch.setattr(ctl, "_set_frames", failing)
+    with pytest.raises(RuntimeError):
+        ctl.set_monitor(track, True)
+    assert not track.monitor and ctl._input_taken is None

@@ -2,6 +2,7 @@
 frames are given to it by the test, as an input stream would"""
 
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -9,7 +10,7 @@ import soundfile as sf
 
 from mixlab.interface import MixLabInterface
 
-from helpers import SR
+from helpers import SR, sing, wait_for
 
 
 @pytest.fixture
@@ -19,18 +20,6 @@ def ui(project_dir):
     assert interface.load_project(project_dir / "test.mixlab")
     yield interface
     interface.controller.disconnect()
-
-
-def sing(ui, seconds=0.5, freq=220.0):
-    """Give the input `seconds` of a tone, as if played now"""
-    n = int(SR * seconds)
-    x = (0.3 * np.sin(2 * np.pi * freq * np.arange(n) / SR)).astype(np.float32)
-    t0 = time.monotonic_ns()
-    block = 4800
-    for k in range(0, n, block):
-        ui.controller.engine.push_input(x[k:k + block].tolist(), x[k:k + block].tolist(),
-                                        t0 + k * 1_000_000_000 // SR)
-    time.sleep(0.1)
 
 
 def test_a_take_of_a_track_is_a_new_track_after_it_as_it_is(ui):
@@ -45,7 +34,6 @@ def test_a_take_of_a_track_is_a_new_track_after_it_as_it_is(ui):
     assert ui.controller.recording is not None and ui.controller.is_playing
     assert ui._get_header_text().startswith(" RECORDING")
     assert ui.status_message.startswith("Recording Tone A take 1 from ")
-    time.sleep(0.2)
     sing(ui)
     manager.process_key('R')
     assert ui.controller.recording is None and not ui.controller.is_playing
@@ -55,7 +43,7 @@ def test_a_take_of_a_track_is_a_new_track_after_it_as_it_is(ui):
     assert take.file.startswith("takes/Tone-A-") and take.file.endswith(".flac")
     assert ui.status_message.startswith("Tone A take 1: ")
     x, sr = sf.read(str(project.filepath.parent / take.file))
-    assert sr == SR and x.ndim == 1 and len(x) >= SR // 2 and np.abs(x).max() > 0.29
+    assert sr == SR and x.ndim == 2 and len(x) >= SR // 2 and np.abs(x).max() > 0.29
     assert 0.0 < take.offset < 2.0              # where it was played
     # Its effects, copies, their values with them (the marker's automation
     # of the volume too)
@@ -68,7 +56,6 @@ def test_a_take_of_a_track_is_a_new_track_after_it_as_it_is(ui):
     # A second take of it: "take 2"
     ui.select_track(0)
     manager.process_key('R')
-    time.sleep(0.2)
     sing(ui)
     manager.process_key('R')
     # (after take 1: the series in order)
@@ -85,7 +72,6 @@ def test_on_the_mix_row_a_take_makes_a_new_track(ui):
     ui.select_track(ui.MIX)
     manager.process_key('R')
     assert ui.status_message.startswith("Recording Take 1 from ")
-    time.sleep(0.2)
     sing(ui, freq=330.0)
     manager.process_key(' ')                  # Space ends it too
     assert len(project.tracks) == 3
@@ -122,7 +108,6 @@ def test_a_take_the_playback_ends_by_itself_is_placed(ui):
     project = ui.project
     ui.select_track(0)
     ui.mode_manager.process_key('R')
-    time.sleep(0.2)
     sing(ui)
     ui.controller.engine.stop()
     time.sleep(0.3)
@@ -131,6 +116,61 @@ def test_a_take_the_playback_ends_by_itself_is_placed(ui):
     assert ui.controller.recording is None
     assert project.tracks[1].file.startswith("takes/Tone-A-") and project.tracks[0].file == "a.wav"
     assert not ui._get_header_text().startswith(" RECORDING")
+
+
+@pytest.mark.parametrize("channels", [1, 2, None])
+def test_a_take_is_mono_from_one_channel_else_stereo(ui, monkeypatch, channels):
+    """(None: PipeWire does not say)  Stereo: each side its own"""
+    from mixlab import engine
+    ctl = ui.controller
+    ui.select_track(0)
+    # (an input named, taken as the synthetic one)
+    monkeypatch.setattr(engine, "input_channels", lambda name: channels)
+    monkeypatch.setattr(ctl, "_take_input", lambda: ctl.engine.start_input(None))
+    ctl.input = "line"
+    ui.mode_manager.process_key('R')
+    sing(ui, right=0.5)
+    ui.mode_manager.process_key('R')
+    x, _ = sf.read(str(ui.project.filepath.parent / ui.project.tracks[1].file), always_2d=True)
+    assert len(x) > 0.3 * SR
+    assert list(abs(x).max(axis=0)) == pytest.approx([0.3] if channels == 1 else [0.3, 0.15], abs=1e-3)
+
+
+@pytest.mark.parametrize("how", ["backward", "backward, paused", "slow", "repeating"])
+def test_a_take_started_backward_slow_or_repeating_plays_plainly(ui, how):
+    """Those left first, said while the take starts: it held nothing, or
+    ended where the passage started over"""
+    ctl, key = ui.controller, ui.mode_manager.process_key
+    ui.select_track(0)
+    if how == "slow":
+        key('c-left')
+        assert ui.speed < 1.0
+    elif how == "repeating":
+        ctl.repeat_play(2.0, 2.3)
+        wait_for(lambda: ctl.repeating)
+    else:
+        key(' ')
+        wait_for(lambda: ctl.current_position > 1.0)
+        key('backspace')
+        # (until heard: it is said to play backward as soon as asked)
+        top = ctl.current_position
+        wait_for(lambda: ctl.is_reversing and ctl.current_position < top - 0.1)
+        if "paused" in how:
+            key(' ')
+    # (paused, the engine is forward again a moment later: nothing to say)
+    said = {"slow": " (speed back to 1x)", "repeating": " (repeat off)",
+            "backward": " (playing forward)"}.get(how, "")
+    key('R')
+    # ("Recording Tone A take 1 from...", or already "Recording: 0 s...")
+    assert ui.status_message.startswith("Recording") and said in ui.status_message
+    assert ui.speed == 1.0 and not ctl.repeating and ctl.is_playing and not ctl.is_reversing
+    sing(ui)
+    time.sleep(0.5)
+    assert ctl.recording is not None and said in ui.status_message
+    key('R')
+    take = ui.project.tracks[1]
+    x, _ = sf.read(str(ui.project.filepath.parent / take.file))
+    assert take.name == "Tone A take 1" and len(x) == pytest.approx(0.5 * SR, abs=0.1 * SR)
 
 
 def test_a_take_goes_on_past_the_end_of_the_project(ui):
@@ -145,6 +185,112 @@ def test_a_take_goes_on_past_the_end_of_the_project(ui):
     assert ui._get_header_text().startswith(" RECORDING")
     ui.mode_manager.process_key('R')
     assert ctl.recording is None and not ctl.is_playing
+
+
+def test_only_keys_that_leave_the_playback_alone_work_while_recording(ui):
+    """Whatever would end the take or change what is played along with
+    waits: seeks, a repeat, backward, another speed, a solo, the probe,
+    the tracks' own edits (the engine given them again), undo"""
+    from mixlab.modes.effect import EffectListMode
+    from mixlab.modes.marker import MarkersView
+    from mixlab.modes.track import TracksView
+    ctl, manager, project = ui.controller, ui.mode_manager, ui.project
+    ui.select_track(0)
+    manager.process_key('=')            # (something to undo)
+    manager.process_key('R')
+    sing(ui)
+    take = ctl.recording
+    data, speed = project.to_data(), ui.speed
+    waits = "Recording: this key does nothing"
+    def refused(*keys):
+        for key in keys:
+            ui.status_message = ""
+            before = ctl.current_position
+            manager.process_key(key)
+            assert ui.status_message.startswith(waits), key
+            assert 0 <= ctl.current_position - before < 0.5, key
+    everywhere = ['insert', 'delete', 'home', 'end', 'pageup', 'pagedown', 'tab', 's-tab',
+                  '0', '1', 'g', 'r', ',', '.', 'backspace', 'c-left', 'c-right', 'c-up',
+                  'c-down', 's', 'p', 'M', 'c-z', 'c-y', 'a', 'd', 'D', 'enter', ':', 'q',
+                  's-up', 's-down', 'A', 'S', 'U', 'X', 'E', 'L']
+    ui.select_track(0)
+    refused(*everywhere)
+    assert isinstance(manager.current_mode, TracksView) and len(manager.mode_stack) == 1
+    # The markers: Up/Down would go there; the views change
+    manager.process_key('right')
+    assert isinstance(manager.current_mode, MarkersView)
+    refused('up', 'down', 'f', *everywhere)
+    assert project.to_data() == data and ui.speed == speed and not ui.probing
+    # (said long enough to be read, then the progress again)
+    ui._recording_status()
+    assert ui.status_message.startswith(waits)
+    ui._said_at -= ui.SAID_FOR
+    ui._recording_status()
+    assert ui.status_message.startswith("Recording: ") and "input" in ui.status_message
+    # What does work: the levels, the mute, a marker here, the help
+    from mixlab.keyboard import key_above_enter
+    manager.process_key('left')
+    volume, markers = project.tracks[0].volume, len(project.markers)
+    for key in ('=', 'm', 'l', key_above_enter(), '?', 'down', 'escape', 'down', 'up'):
+        manager.process_key(key)
+        assert not ui.status_message.startswith(waits), key
+    assert project.tracks[0].volume == volume + 1 and project.tracks[0].mute
+    assert len(project.markers) == markers + 1
+    assert isinstance(manager.current_mode, TracksView)
+    sing(ui, seconds=0.2)
+    assert ctl.recording is take and ctl.is_playing
+    manager.process_key('R')
+    assert ctl.recording is None and project.tracks[1].name == "Tone A take 1"
+    # Over: the keys work again
+    manager.process_key('home')
+    assert not ui.status_message.startswith(waits)
+    # In a track's screen: Up/Down go through its lines, Left leaves it
+    manager.process_key('enter')
+    assert isinstance(manager.current_mode, EffectListMode)
+    manager.process_key('R')
+    refused('enter', 'x', '[', 'd', 'a')
+    for key in ('up', 'down', 'left'):
+        manager.process_key(key)
+        assert not ui.status_message.startswith(waits), key
+    assert isinstance(manager.current_mode, TracksView)
+    manager.process_key(' ')
+    assert ctl.recording is None
+
+
+def test_the_probe_stays_where_it_is_while_recording(ui):
+    ui.select_track(0)
+    ui.mode_manager.process_key('p')
+    at = ui.controller.probe
+    assert at is not None
+    ui.mode_manager.process_key('R')
+    for key in ('down', 'down', 'up'):
+        ui.mode_manager.process_key(key)
+        assert ui.controller.probe == at
+    ui.mode_manager.process_key('R')
+    assert ui.controller.recording is None and ui.probing
+
+
+def test_a_take_waits_for_what_is_being_adjusted(ui):
+    """(its keys, Enter and ESC, would wait for the end of the take)"""
+    from mixlab.modes.marker import MarkerTuneMode
+    ui.mode_manager.push_mode(MarkerTuneMode(ui, ui.project.markers[1]))
+    ui.mode_manager.process_key('R')
+    assert ui.controller.recording is None and ui.status_message.startswith("Finish this first")
+    ui.mode_manager.process_key('escape')
+
+
+def test_remote_control_leaves_a_take_alone(ui):
+    from mixlab.control import ControlServer, RemoteError
+    server = ControlServer(ui)
+    ui.select_track(0)
+    ui.mode_manager.process_key('R')
+    for request in ({"op": "seek", "time": 1}, {"op": "stop"}, {"op": "pause"}, {"op": "undo"},
+                    {"op": "command", "name": "stop"}, {"op": "py", "code": "1"}):
+        with pytest.raises(RemoteError, match="recording a take"):
+            server.handle(request)
+    assert ui.controller.recording is not None and server.handle({"op": "state"})["playing"]
+    server.handle({"op": "panic"})
+    assert ui.controller.recording is None
 
 
 def test_no_other_project_is_loaded_while_recording(ui):
@@ -173,17 +319,21 @@ def test_a_new_engine_takes_the_input_anew(ui):
 
 def test_the_outputs_join_the_input_a_take_opens(ui, monkeypatch):
     """An input taken while stopped: the outputs opened anew after it,
-    joining it (an output opened first plays later, unseen); taken while
-    playing, the outputs are left alone"""
+    joining it (an output opened first plays later, unseen); taken
+    while playing, the outputs are left alone"""
     ctl = ui.controller
     calls = []
 
     class Engine:
-        def start_input(self, name):
-            calls.append(("input", name))
+        def start_input(self, name, apart=False):
+            calls.append(("input", name) + (("apart",) if apart else ()))
 
         def output_running(self):
             return True
+
+        def output_latency(self):
+            calls.append(("latency",))
+            return None
     playing = [False]
     # (the real engine back before the fixture closes it)
     real = ctl.engine
@@ -201,9 +351,52 @@ def test_the_outputs_join_the_input_a_take_opens(ui, monkeypatch):
         ctl.input, playing[0] = "another", True
         ctl._take_input()
         assert calls == [("input", "another")]
+        # On the card of every output: on its own clock, the outputs left
+        # alone (see one_clock); no longer so, taken again as before
+        calls.clear()
+        ctl.input, playing[0] = "alone", False
+        apart = [True]
+        monkeypatch.setattr(ctl, "_apart", lambda: apart[0])
+        ctl._take_input()
+        ctl._take_input()
+        assert calls == [("input", "alone", "apart")]
+        calls.clear()
+        apart[0] = False
+        ctl._take_input()
+        assert calls == [("input", "alone"), ("stop",), ("start", ctl._target)]
     finally:
         ctl.engine, ctl._input_taken = real, None
         monkeypatch.undo()
+
+
+def test_an_input_on_the_outputs_card_has_its_own_clock(ui, monkeypatch):
+    """One card, one clock: the input is not made to follow the outputs';
+    but with an output on another card, a monitor track on, or HDMI (the
+    screen's clock), it is"""
+    from types import SimpleNamespace as Device
+    from mixlab import devices
+    from mixlab.engine import one_clock
+    outputs = [Device(name="usb", card=3, default=True), Device(name="other", card=4, default=False),
+               Device(name="sound.hdmi", card=5, default=False),
+               Device(name="virtual", card=None, default=False)]
+    inputs = [Device(name="usb-mic", card=3, default=False), Device(name="mic", card=5, default=True),
+              Device(name="virtual-mic", card=None, default=False)]
+    monkeypatch.setattr(devices, "scan", lambda *_: (outputs, inputs))
+    assert one_clock("usb-mic", ["usb"]) and one_clock("usb-mic", ["", "usb"])
+    assert not one_clock("usb-mic", ["usb", "other"]) and not one_clock("", ["usb"])
+    assert not one_clock("mic", ["sound.hdmi"]) and not one_clock("virtual-mic", ["virtual"])
+    assert not one_clock("usb.monitor", ["usb"]) and not one_clock("usb-mic", [])
+    ctl = ui.controller
+    ctl.input = "usb-mic"
+    monkeypatch.setattr(ctl, "_target", "usb")
+    assert ctl._apart()
+    monkeypatch.setattr(ctl, "_given", [0, ("device", "other")])
+    assert not ctl._apart()
+    monkeypatch.setattr(ctl, "_given", [0, ("device", "usb")])
+    assert ctl._apart()
+    monkeypatch.setattr(ctl, "monitoring", lambda: object())
+    assert not ctl._apart()
+    ctl.input = "none"
 
 
 def test_a_take_through_dropouts_says_where_and_how_long(ui):
@@ -212,10 +405,10 @@ def test_a_take_through_dropouts_says_where_and_how_long(ui):
     ui.select_track(ui.MIX)
     ui.finish_take({"path": str(ui.project.filepath.parent / "a.wav"), "start": 2.0,
                     "frames": SR, "track": None, "pauses": [(62.5, 0.25), (75.0, 0.032)]})
-    assert ui.status_message.startswith("Take 1, with 2 dropouts at 1:02.500 (0.25 s), "
-                                        "1:15.000 (0.03 s)")
+    assert ui.status_message.startswith("Take 1, with 2 dropouts at 1:02.500 (0.250 s), "
+                                        "1:15.000 (0.032 s)")
     warnings = [m.message for m in get_logger().messages[-2:]]
-    assert warnings[0].startswith("Take 1: the playback paused at 1:02.500 for 0.250 s")
+    assert warnings[0].startswith("Take 1: the sound was interrupted at 1:02.500 for 0.250 s")
     assert "1:15.000 for 0.032 s" in warnings[1]
 
 
@@ -307,13 +500,7 @@ def test_a_take_in_a_project_with_no_tracks_yet(tmp_path):
         manager = ui.mode_manager
         manager.process_key('R')
         assert ui.controller.recording is not None and ui.controller.is_playing
-        time.sleep(0.3)
-        n = 48000
-        x = (0.3 * np.sin(2 * np.pi * 220 * np.arange(n) / 48000)).astype(np.float32)
-        t0 = time.monotonic_ns()
-        for k in range(0, n, 4800):
-            ui.controller.engine.push_input(x[k:k + 4800].tolist(), x[k:k + 4800].tolist(),
-                                            t0 + k * 1_000_000_000 // 48000)
+        sing(ui, 1.0)
         time.sleep(1.2)
         assert ui.controller.is_playing      # (past the end: still going)
         manager.process_key('R')
@@ -328,36 +515,75 @@ def test_a_take_in_a_project_with_no_tracks_yet(tmp_path):
         ui.controller.disconnect()
 
 
+def test_a_take_waits_for_the_latency_of_an_output_just_opened(ui):
+    """The input taken, the outputs are opened anew: their latency grows
+    over the first cycles, and a take begun meanwhile was placed by
+    positions that then slipped back (it ended at once).  The latency is
+    waited for: held for LATENCY_HELD_SECONDS, however it grew before."""
+    ctl = ui.controller
+
+    class Growing:
+        """An output whose latency grows for 150 ms, then holds"""
+        def __init__(self):
+            self.t0 = time.monotonic()
+            self.asked = 0
+
+        def output_latency(self):
+            self.asked += 1
+            age = time.monotonic() - self.t0
+            return 0.0 if age < 0.03 else 0.023 if age < 0.09 else 0.044 if age < 0.15 else 0.055
+
+    real, ctl.engine = ctl.engine, Growing()
+    try:
+        t0 = time.monotonic()
+        ctl._await_output_latency()
+        waited = time.monotonic() - t0
+        assert 0.15 + ctl.LATENCY_HELD_SECONDS <= waited < ctl.LATENCY_WAIT_SECONDS
+        # A latency that never holds is not waited for longer than that
+
+        class Restless:
+            def output_latency(self):
+                return time.monotonic()
+
+        ctl.engine = Restless()
+        t0 = time.monotonic()
+        ctl._await_output_latency()
+        assert ctl.LATENCY_WAIT_SECONDS <= time.monotonic() - t0 < ctl.LATENCY_WAIT_SECONDS + 0.2
+        # No latency (the silent output): no wait
+
+        class Silent:
+            def output_latency(self):
+                return None
+
+        ctl.engine = Silent()
+        t0 = time.monotonic()
+        ctl._await_output_latency()
+        assert time.monotonic() - t0 < 0.05
+    finally:
+        ctl.engine = real
+
+
 def test_a_take_after_playing_to_the_end(tmp_path):
     """No project: a take; played to the end; Shift+R there records (the
     engine said it played, a command pending, and was not told to)"""
     ui = MixLabInterface(output="none")
     ui.controller.input = "none"
     manager, ctl = ui.mode_manager, ui.controller
-
-    def sing():
-        n = 48000
-        x = (0.3 * np.sin(2 * np.pi * 220 * np.arange(n) / 48000)).astype(np.float32)
-        t0 = time.monotonic_ns()
-        for k in range(0, n, 4800):
-            ctl.engine.push_input(x[k:k + 4800].tolist(), x[k:k + 4800].tolist(),
-                                  t0 + k * 1_000_000_000 // 48000)
-        time.sleep(1.0)
     try:
         import os
         os.chdir(tmp_path)
         manager.process_key('R')
-        time.sleep(0.3)
-        sing()
+        sing(ui, 1.0)
+        time.sleep(1.0)
         manager.process_key(' ')
         assert [t.name for t in ui.project.tracks] == ["Take 1"]
         manager.process_key(' ')
-        time.sleep(2.0)
+        wait_for(lambda: ui.status_message == "End of project reached")
         assert not ctl.is_playing and ui.status_message == "End of project reached"
         manager.process_key('R')
         time.sleep(0.3)
         assert ctl.is_playing
-        sing()
+        sing(ui, 1.0)
         manager.process_key(' ')
         assert [t.name for t in ui.project.tracks] == ["Take 1", "Take 2"]
         assert ui.status_message.startswith("Take 2: ")
@@ -377,7 +603,6 @@ def test_a_take_is_shown_while_recorded_its_effects_from_the_track_selected_then
     manager.replace_mode(view)
     ui.select_track(0)
     manager.process_key('R')
-    time.sleep(0.2)
     sing(ui)
     ui._recording_status()
     lines, cursor = shown(view)
@@ -404,7 +629,6 @@ def test_a_take_is_shown_while_recorded_its_effects_from_the_track_selected_then
     # Still on its row as it ends: as Tone A, recorded from (its filters)
     ui.select_track(0)
     manager.process_key('R')
-    time.sleep(0.2)
     sing(ui)
     assert ui.on_take_row
     manager.process_key('R')
@@ -414,7 +638,6 @@ def test_a_take_is_shown_while_recorded_its_effects_from_the_track_selected_then
     # The Mix row as it ends: the built-in effects only
     ui.select_track(0)
     manager.process_key('R')
-    time.sleep(0.2)
     sing(ui)
     ui.select_track(ui.MIX)
     manager.process_key('R')
@@ -463,3 +686,87 @@ def test_leaving_is_refused_while_recording(ui, monkeypatch):
         ui.controller.recording = None
     CommandRegistry(ui).execute("quit!")
     assert left
+
+
+def test_the_outputs_latency_is_waited_for_whatever_opened_them(ui, monkeypatch):
+    """Just before the take: opened by its input, by a monitor track turned
+    on for it (after the input was taken), or with the project"""
+    ctl = ui.controller
+    waited = []
+    monkeypatch.setattr(ctl, "_await_output_latency",
+                        lambda: waited.append(ctl.engine.output_running()))
+    ctl._start_main(ctl._target)
+    ui.record_toggle()
+    assert waited == [True] and ctl.recording is not None
+    ui.record_toggle()
+    ui.record_toggle()
+    assert waited == [True]         # (open since)
+    ui.record_toggle()
+
+
+def test_a_take_ends_from_the_help_and_leaves_the_solo_alone(ui):
+    ctl, keys = ui.controller, ui.mode_manager
+    first, second = ui.project.tracks[:2]
+    ui.select_track(0)
+    ctl.solo_track(first, True)
+    for key in ('R', ' '):
+        ui.record_toggle()
+        assert ctl.recording is not None
+        ui.select_track(1)
+        assert first.solo and not second.solo
+        keys.process_key('?')
+        keys.process_key(key)
+        assert ctl.recording is None
+        keys.process_key('escape')
+
+
+def test_no_take_while_a_device_is_adjusted(ui):
+    from mixlab.widgets.value_adjust import ValueAdjustMode
+    mode = ValueAdjustMode.__new__(ValueAdjustMode)
+    ui.mode_manager.mode_stack.append(mode)
+    try:
+        ui.record_toggle()
+        assert ui.controller.recording is None and "Finish this first" in ui.status_message
+    finally:
+        ui.mode_manager.mode_stack.remove(mode)
+
+
+def test_an_input_that_fails_is_taken_anew_next(ui, monkeypatch):
+    ctl = ui.controller
+    ctl._take_input()
+    assert ctl._input_taken == "none"
+    real = ctl.engine
+
+    class Refusing:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def start_input(self, *_):
+            raise RuntimeError("no such device")
+    ctl.engine = Refusing()
+    try:
+        ctl.input = "gone"
+        ui.record_toggle()
+        assert ui.status_message == "Cannot record: no such device"
+    finally:
+        ctl.engine, ctl.input = real, "none"
+    assert ctl._input_taken is None
+    ui.record_toggle()
+    assert ctl.recording is not None
+    ui.record_toggle()
+
+
+def test_a_take_that_cannot_be_written_says_why(ui, monkeypatch):
+    ctl = ui.controller
+    path = Path(ui.project.filepath).parent / "no-such" / "take.flac"
+    monkeypatch.setattr(ui, "_take_path", lambda name: path)
+    monkeypatch.setattr(Path, "mkdir", lambda *a, **k: None)
+    ui.record_toggle()
+    sing(ui, 1.0)
+    deadline = time.monotonic() + 5
+    while ctl._take_pending() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    ui.record_toggle(ended=True)
+    assert ui.status_message.startswith("Recording failed: ") and "take.flac" in ui.status_message
+    assert ui.take_row is None and ctl.recording is None
+    ctl.pause()

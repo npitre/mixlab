@@ -4,6 +4,7 @@ mod flac;
 mod mp3;
 mod offset;
 mod opus;
+mod shared;
 pub mod synth;
 mod wav;
 
@@ -16,6 +17,7 @@ pub use flac::FlacSource;
 pub use mp3::Mp3Source;
 pub use offset::OffsetSource;
 pub use opus::{opus_decoder, OpusSource};
+pub use shared::SharedFile;
 pub use wav::WavSource;
 
 /// A seekable stream of audio frames
@@ -33,6 +35,11 @@ pub trait Source: Send {
     /// Fill out[ch][..n] (n = out[0].len()) from the current position.
     /// Returns the number of frames read, less than n only at the end.
     fn read(&mut self, out: &mut [&mut [f32]]) -> Result<usize>;
+    /// Where it is heard at all (see OffsetSource::with_window): silence
+    /// outside; None, everywhere
+    fn window(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// A live track's source (see engine::TrackSpec::live): no frames, two

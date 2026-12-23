@@ -95,19 +95,29 @@ impl PyEngine {
             Some(b) => b.extract()?,
             None => None,
         };
+        let on: f32 = match d.get_item("on")? {
+            Some(v) => v.extract()?,
+            None => 1.0,
+        };
+        let on_envelope: Option<Vec<(f64, f32)>> = match d.get_item("on_envelope")? {
+            Some(e) => e.extract()?,
+            None => None,
+        };
         Ok(EffectSpec {
             kind,
             params,
             enabled,
             envelopes: envelopes.into_iter().map(|p| self.envelope(p)).collect(),
             bus,
+            on,
+            on_envelope: self.envelope(on_envelope),
         })
     }
 
     fn take_dict(&self, py: Python<'_>, t: crate::record::Take) -> PyResult<Py<PyAny>> {
         let d = pyo3::types::PyDict::new(py);
         d.set_item("path", t.path)?;
-        d.set_item("start", t.start as f64 / self.rate as f64)?;
+        d.set_item("start", (t.start as i64 + t.shift) as f64 / self.rate as f64)?;
         d.set_item("frames", t.frames)?;
         // (each pause: where, seconds; how long, seconds)
         let rate = self.rate as f64;
@@ -219,18 +229,21 @@ impl PyEngine {
     /// set_output); buses: the buses as well, as
     /// set_buses takes them (one rebuild; None: those the engine has);
     /// live: per track, whether it is live (monitoring: what the input
-    /// gets instead of a file, its path unused; see TrackSpec::live).
+    /// gets instead of a file, its path unused; see TrackSpec::live);
+    /// windows, ends: per track, where it is heard at all, and where its
+    /// length ends (see TrackSpec::window, TrackSpec::ends).
     /// Returns one dict per track: path, channels, seconds, file_rate,
     /// missing (see set_effects).
     #[pyo3(signature = (paths, effects=None, mutes=None, offsets=None, outputs=None, buses=None,
-                        live=None))]
+                        live=None, windows=None, ends=None))]
     #[allow(clippy::too_many_arguments)]
     fn set_tracks(&self, py: Python<'_>, paths: Vec<PathBuf>,
                   effects: Option<Vec<Vec<Bound<'_, pyo3::types::PyDict>>>>,
                   mutes: Option<Vec<bool>>, offsets: Option<Vec<i64>>,
                   outputs: Option<Vec<Bound<'_, PyAny>>>,
                   buses: Option<Vec<Bound<'_, pyo3::types::PyDict>>>,
-                  live: Option<Vec<bool>>)
+                  live: Option<Vec<bool>>, windows: Option<Vec<Option<(u64, u64)>>>,
+                  ends: Option<Vec<Option<u64>>>)
                   -> PyResult<Vec<Py<PyAny>>> {
         let mut specs = Vec::new();
         for (i, p) in paths.iter().enumerate() {
@@ -241,6 +254,8 @@ impl PyEngine {
             }
             spec.mute = mutes.as_ref().and_then(|m| m.get(i).copied()).unwrap_or(false);
             spec.offset = offsets.as_ref().and_then(|o| o.get(i).copied()).unwrap_or(0);
+            spec.window = windows.as_ref().and_then(|w| w.get(i).copied()).flatten();
+            spec.ends = ends.as_ref().and_then(|e| e.get(i).copied()).flatten();
             if let Some(o) = outputs.as_ref().and_then(|o| o.get(i)) {
                 spec.output = output_of(o)?;
             }
@@ -260,6 +275,7 @@ impl PyEngine {
             d.set_item("channels", t.channels)?;
             d.set_item("seconds", t.frames as f64 / self.rate as f64)?;
             d.set_item("file_rate", t.file_rate)?;
+            d.set_item("file_seconds", t.file_frames as f64 / t.file_rate as f64)?;
             d.set_item("missing", t.missing.clone())?;
             Ok(d.into_any().unbind())
         }).collect()
@@ -309,10 +325,11 @@ impl PyEngine {
 
     /// Take an input to record from (see docs/technical/RECORDING_DESIGN.md): a
     /// PipeWire node (a source, or "<sink>.monitor"; "" the default), or
-    /// None for a synthetic one (push_input)
-    #[pyo3(signature = (target=None))]
-    fn start_input(&self, target: Option<&str>) -> PyResult<()> {
-        self.with(|e| e.start_input(target))
+    /// None for a synthetic one (push_input).  apart: on its own clock,
+    /// not the outputs' (see Engine::start_input_apart)
+    #[pyo3(signature = (target=None, apart=false))]
+    fn start_input(&self, target: Option<&str>, apart: bool) -> PyResult<()> {
+        self.with(|e| if apart { e.start_input_apart(target) } else { e.start_input(target) })
     }
 
     fn stop_input(&self) {
@@ -680,6 +697,22 @@ impl PyEngine {
         self.lock().set_lags(main, outs)
     }
 
+    /// The sound cards the outputs play on: the main one's (None: none),
+    /// then by device those of the outputs of their own (see
+    /// Engine::set_cards)
+    fn set_cards(&self, py: Python<'_>, main: Option<u32>,
+                 outs: std::collections::HashMap<String, u32>) {
+        py.detach(|| self.lock().set_cards(main, outs))
+    }
+
+    /// Per output of its own: its device, how much later than the main
+    /// output it plays beyond its lag, as its driver has it, and how much
+    /// of that is made up for (seconds)
+    fn outputs_late(&self) -> Vec<(String, f64, f64)> {
+        let s = |f: i64| f as f64 / self.rate as f64;
+        self.lock().outputs_late().into_iter().map(|(n, a, b)| (n, s(a), s(b))).collect()
+    }
+
     /// The point probed, (node, fx), or None (see set_probe)
     fn probed(&self) -> Option<(usize, usize)> {
         self.lock().probe()
@@ -762,6 +795,12 @@ impl PyEngine {
         self.lock().set_mix_threads(helpers);
     }
 
+    /// The next set_tracks opens the files again (changed on the disk by
+    /// another program); those open are otherwise kept as they are
+    fn reload_files(&self) {
+        self.lock().reload_files();
+    }
+
     /// Tracks' blocks processed by the other mixing threads so far
     fn helped(&self) -> u64 {
         self.status().map_or(0, |s| s.helped.load(Ordering::Relaxed))
@@ -825,6 +864,22 @@ impl PyEngine {
         self.lock().take_errors()
     }
 
+    /// Time the real-time thread's work, or stop: see profile
+    fn set_profiling(&self, on: bool) {
+        self.lock().set_profiling(on);
+    }
+
+    /// Where the real-time thread's time went since last asked, while
+    /// profiling: {part: seconds}, "frames" the frames mixed.  "callback"
+    /// is all of it; "commands", "render" parts of it.  In "render":
+    /// "tracks" (having them rendered, its own share and waiting for the
+    /// mixing threads'), "gave" (their levels, sends and delay lines),
+    /// "buses", "sum", "master".  "track-work": the time all threads spent
+    /// rendering tracks, "track-work-rt" the real-time thread's share
+    fn profile(&self) -> std::collections::HashMap<&'static str, f64> {
+        self.lock().profile().into_iter().collect()
+    }
+
     /// (pages decoded, rows evicted, cache size in seconds)
     fn cache_stats(&self) -> (u64, u64, f64) {
         let (d, e, rows) = self.lock().cache_stats();
@@ -840,7 +895,7 @@ impl PyEngine {
     /// before rounding to integers (FLAC, WAV).
     /// progress(fraction) is called regularly; returning False cancels.
     /// Returns None if cancelled, else what was written: {clipped (frames),
-    /// loudness (LUFS), true_peak (dBTP), sample_peak (dBFS)}, the dB values
+    /// channels (1 when all that is heard is mono, else 2), loudness (LUFS), true_peak (dBTP), sample_peak (dBFS)}, the dB values
     /// None for silence.
     /// Runs without holding the GIL or the engine: playback and other
     /// calls go on meanwhile.
@@ -894,14 +949,16 @@ impl PyEngine {
         let Some(report) = result.map_err(err)? else { return Ok(None) };
         let d = pyo3::types::PyDict::new(py);
         d.set_item("clipped", report.clipped)?;
+        d.set_item("channels", report.channels)?;
         d.set_item("loudness", report.loudness.integrated)?;
         d.set_item("true_peak", report.loudness.true_peak)?;
         d.set_item("sample_peak", report.loudness.sample_peak)?;
         let stems = pyo3::types::PyList::empty(py);
-        for (path, clipped, loudness) in &report.stems {
+        for (path, clipped, loudness, channels) in &report.stems {
             let s = pyo3::types::PyDict::new(py);
             s.set_item("path", path.clone())?;
             s.set_item("clipped", *clipped)?;
+            s.set_item("channels", *channels)?;
             s.set_item("loudness", loudness.integrated)?;
             s.set_item("true_peak", loudness.true_peak)?;
             s.set_item("sample_peak", loudness.sample_peak)?;
@@ -917,7 +974,7 @@ impl PyEngine {
 // argument, a result, a meaning, added or changed); mixlab/engine.py's
 // ENGINE_INTERFACE is raised with it, and MixLab refuses a build whose
 // number is not its own ("run make").
-const INTERFACE: u32 = 19;
+const INTERFACE: u32 = 29;
 
 /// The longest latency the mix compensates at `rate` (frames): what an
 /// output's lag is made up for at most (effects::delay_max)
@@ -933,6 +990,7 @@ fn mixengine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyState>()?;
     // The mix track, as a track index (see mixer::MASTER)
     m.add("MASTER", crate::mixer::MASTER)?;
+    m.add("EFFECT_ON", crate::effects::EFFECT_ON)?;
     // A solo on a track the engine does not have (see mixer::SOLO_NOTHING)
     m.add("SOLO_NOTHING", crate::mixer::SOLO_NOTHING)?;
     m.add("INTERFACE", INTERFACE)?;

@@ -5,7 +5,10 @@ are translated when loading.
 """
 
 import sys
+import time
 from pathlib import Path
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -193,3 +196,36 @@ def in_loop(f):
     async def run():
         f()
     asyncio.run(run())
+
+
+def wait_for(true, timeout: float = 10.0):
+    """Wait until true(): at once on a quiet machine, longer on a busy
+    one, where a fixed pause may be too short"""
+    deadline = time.monotonic() + timeout
+    while not true():
+        assert time.monotonic() < deadline, "waited in vain"
+        time.sleep(0.01)
+
+
+def playing_on(ui, timeout: float = 10.0):
+    """Wait until what plays is heard moving (a moment after the key; far
+    longer on a busy machine): what the input gets before is not placed"""
+    ctl = ui.controller
+    start = ctl.current_position
+    wait_for(lambda: not ctl.is_playing or ctl.current_position > start, timeout)
+
+
+def sing(ui, seconds=0.5, freq=220.0, left=1.0, right=1.0):
+    """Give the synthetic input `seconds` of a tone (its peak 0.3; left,
+    right: times that), as if played from now on, once playback is heard
+    moving (playing)"""
+    playing_on(ui)
+    rate = ui.project.sample_rate
+    n = int(rate * seconds)
+    x = (0.3 * np.sin(2 * np.pi * freq * np.arange(n) / rate)).astype(np.float32)
+    t0 = time.monotonic_ns()
+    for k in range(0, n, 4800):
+        ui.controller.engine.push_input((left * x[k:k + 4800]).tolist(),
+                                        (right * x[k:k + 4800]).tolist(),
+                                        t0 + k * 1_000_000_000 // rate)
+    time.sleep(0.1)

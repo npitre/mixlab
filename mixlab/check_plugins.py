@@ -46,6 +46,8 @@ from .effects import check_results_path
 
 RATE = 48000
 TIMEOUT = 30.0
+# prctl(2): whether the process leaves a core dump
+PR_SET_DUMPABLE = 4
 
 _RESULT = re.compile(r"^([A-Z-]+) (\S+): ")
 
@@ -207,11 +209,19 @@ def check_one(kind: str) -> int:
     is written at once (one write(2), before the effect is freed).  A
     failure of the check itself (not the plugin's) is an ERROR line, not
     a crash, which would hide the effect.  No core dump of a crashing
-    plugin (left behind, and slow enough to pass for a hang)."""
+    plugin (left behind, and slow enough to pass for a hang): a core
+    size limit of 0, and the process made not dumpable, as the limit
+    does not keep the kernel from running a program cores are piped to
+    (apport, systemd-coredump: a second or more for each crash)."""
     import resource
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
     except (ValueError, OSError):
+        pass
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+    except (OSError, AttributeError):
         pass
     sys.stdout.flush()
     out = os.dup(1)

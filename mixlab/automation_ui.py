@@ -90,6 +90,11 @@ def _automatable(ui):
     if selected[1].effect_id == 'limiter':
         ui.notice("The limiter's settings can't be automated")
         return None
+    from .fades import is_fade
+    if is_fade(selected[1].effect_id):
+        # (the engine plays the curve they make, from their own values)
+        ui.notice("A fade's settings can't be automated (an Amplitude's can)")
+        return None
     return marker, selected
 
 
@@ -142,7 +147,7 @@ def ask_end_marker(ui, start, what: str, done):
 
     ui.prompt_text(f"{what} from marker {start.number} until marker (number, or end)",
                      lambda text: done(parse(text)[0]), initial=initial, prompt="Until: ",
-                     validate=lambda text: parse(text)[1])
+                     validate=lambda text: parse(text)[1], value=True)
 
 
 def stretch(ui) -> bool:

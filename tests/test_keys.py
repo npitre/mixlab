@@ -34,8 +34,8 @@ def test_every_key_action_is_in_the_command_list():
     interface.mode_manager.mode_stack.append(TracksView(interface))
     actions = {text: (keys, key) for text, keys, key in key_actions(interface)}
     # Mode keys, keys doing the same thing together, then the global keys
-    # (the key above Enter: not a console here, so the US keyboard's)
-    assert actions["New marker here (the key above Enter)"] == ("\\", "\\")
+    # (the new marker key: not a console here, so the US keyboard's)
+    assert actions["New marker here"] == ("\\", "\\")
     assert actions["The track's screen: its details, meter, effects"] == ("Enter", "enter")
     assert actions["Previous view (tracks, markers, scenes, devices)"] == ("Left or Shift+Left", "left")
     assert actions["Forward 8 s"] == ("End", "end")
@@ -592,5 +592,45 @@ def test_play_says_when_a_solo_or_the_probe_is_what_is_heard(project_dir):
         assert ui.status_message == f"Playing... (probe: {ui.probe_text()})"
         assert ui.probe_text().startswith("Track 1: ")
         manager.process_key(' ')
+    finally:
+        ui.controller.disconnect()
+
+
+def test_solo_and_the_probe_replace_each_other(project_dir):
+    """s ends the probe and p the solo, for good: each, pressed again,
+    gives the mix"""
+    from mixlab.interface import MixLabInterface
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        key, ctl = ui.mode_manager.process_key, ui.controller
+        track = ui.project.tracks[0]
+        ui.select_track(0)
+        key('p')
+        assert ui.probing and ctl.probe is not None
+        key('s')
+        assert track.solo and not ui.probing and ctl.probe is None
+        assert ui.status_message == f"Track {track.name} soloed, the probe off"
+        # p: the probe, the solo gone
+        key('p')
+        assert ui.probing and not track.solo and ctl.engine.probed() is not None
+        assert ui.status_message == f"Probe: {ui.probe_text()}; solo off"
+        key('s')
+        assert track.solo and not ui.probing and ctl.probe is None
+        # p twice: the mix, not the solo before
+        key('p')
+        key('p')
+        assert ui.status_message == "Probe off: the mix again"
+        assert not track.solo and not ui.probing and ctl.probe is None
+        # A script soloing while probing: the solo in its place
+        key('p')
+        ctl.solo_track(track, True)
+        ui.after_key()
+        assert track.solo and not ui.probing and ctl.engine.probed() is None
+        key('s')
+        assert not track.solo and ui.status_message == f"Track {track.name} unsoloed"
+        key('p')
+        key('p')
+        assert ui.status_message == "Probe off: the mix again"
     finally:
         ui.controller.disconnect()

@@ -41,6 +41,6 @@ def console_char(keycode: int, fd=None):
 
 @functools.lru_cache(maxsize=None)
 def key_above_enter() -> str:
-    """The character of the key above Enter (the new marker key): from the
+    """The character of the new marker key (the key above Enter): from the
     console's keymap, else the US keyboard's"""
     return console_char(ABOVE_ENTER) or ABOVE_ENTER_FALLBACK

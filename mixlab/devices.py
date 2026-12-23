@@ -405,6 +405,15 @@ def _raw(entries) -> list:
     return [e for e in entries or [] if isinstance(e, dict) and e.get("mediaSubtype") == "raw"]
 
 
+def _channels(props: dict) -> Optional[int]:
+    """A node's channels: their number, else as many as positions"""
+    try:
+        return int(props["audio.channels"])
+    except (KeyError, TypeError, ValueError):
+        positions = str(props.get("audio.position") or "").strip("[] ").replace(",", " ").split()
+        return len(positions) or None
+
+
 def scan(objects: Optional[list] = None) -> Tuple[List[Device], List[Device]]:
     """The outputs and the inputs, in PipeWire's order (objects: pw-dump's,
     read if not given)"""
@@ -439,7 +448,7 @@ def scan(objects: Optional[list] = None) -> Tuple[List[Device], List[Device]]:
             kind=kind, name=name, label=label_of(props),
             description=props.get("node.description", name),
             state=str(info.get("state") or ""),
-            rate=props.get("audio.rate"), channels=props.get("audio.channels"),
+            rate=props.get("audio.rate"), channels=_channels(props),
             format=str(props.get("audio.format") or ""),
             default=defaults.get(key) == name, card=card,
             card_name=str(parent.get("alsa.card_name") or parent.get("device.description") or ""),
@@ -529,7 +538,7 @@ def _input_users(ctl, by_name, inputs: List[Device]):
             device.users.append("recording from it")
 
 
-# -- Controls (docs/technical/DEVICES_DESIGN.md: step 3) -------------------------------
+# -- Controls (docs/technical/DEVICES_DESIGN.md, A device's details) -------------------
 
 def _run(args: List[str]) -> str:
     """A tool's output ("" if it cannot be run)"""

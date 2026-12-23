@@ -103,26 +103,34 @@ impl ExportFormat {
     }
 }
 
-/// A file being written, a chunk of stereo frames at a time
+/// A file being written, a chunk of frames at a time
 pub trait Writer: Send {
-    /// Write frames; returns how many went beyond full scale (clamped)
+    /// Write frames (a mono file's: l alone); returns how many went beyond full scale (clamped)
     fn write(&mut self, l: &[f32], r: &[f32]) -> Result<u64>;
     /// Complete the file
     fn finish(self: Box<Self>) -> Result<()>;
 }
 
-/// Open a writer of `frames` stereo frames at `rate` to path
-pub fn create(path: &Path, rate: u32, frames: u64, format: &ExportFormat)
+/// Open a writer of `frames` frames of 1 or 2 channels at `rate` to path
+pub fn create(path: &Path, rate: u32, channels: usize, frames: u64, format: &ExportFormat)
               -> Result<Box<dyn Writer>> {
     format.check()?;
     Ok(match format.encoding {
         Encoding::Flac { bits, level } =>
-            Box::new(FlacWriter::with(path, rate, frames, bits, level, format.dither)?),
-        Encoding::Wav { bits } => Box::new(WavWriter::create(path, rate, frames, bits,
+            Box::new(FlacWriter::with(path, rate, channels, frames, bits, level,
+                                      format.dither)?),
+        Encoding::Wav { bits } => Box::new(WavWriter::create(path, rate, channels, frames, bits,
                                                              format.dither)?),
-        Encoding::Mp3(mode) => Box::new(Mp3Writer::create(path, rate, mode)?),
-        Encoding::Opus { kbps } => Box::new(OpusWriter::create(path, rate, kbps)?),
+        Encoding::Mp3(mode) => Box::new(Mp3Writer::create(path, rate, channels, mode)?),
+        Encoding::Opus { kbps } => Box::new(OpusWriter::create(path, rate, channels, kbps)?),
     })
+}
+
+/// The samples as a file of 1 or 2 channels has them: l alone, or l and r
+/// in turn
+fn interleaved<'a>(l: &'a [f32], r: &'a [f32], channels: usize)
+                   -> impl Iterator<Item = f32> + 'a {
+    l.iter().zip(r).flat_map(move |(&a, &b)| [a, b].into_iter().take(channels))
 }
 
 /// Frames beyond full scale (+1.0 itself is one step above the largest
@@ -169,10 +177,11 @@ impl Quantizer {
 // FLAC
 // ----------------------------------------------------------------------
 
-/// Stereo FLAC writer
+/// FLAC writer, mono or stereo
 pub struct FlacWriter {
     enc: *mut FLAC__StreamEncoder,
     seektable: *mut FLAC__StreamMetadata,
+    channels: usize,
     buf: Vec<i32>,
     quantizer: Quantizer,
 }
@@ -181,13 +190,13 @@ pub struct FlacWriter {
 unsafe impl Send for FlacWriter {}
 
 impl FlacWriter {
-    /// 24 bits, compression level 5
+    /// Stereo, 24 bits, compression level 5
     pub fn create(path: &Path, rate: u32, frames: u64) -> Result<Self> {
-        Self::with(path, rate, frames, 24, 5, false)
+        Self::with(path, rate, 2, frames, 24, 5, false)
     }
 
-    pub fn with(path: &Path, rate: u32, frames: u64, bits: u32, level: u32, dither: bool)
-                -> Result<Self> {
+    pub fn with(path: &Path, rate: u32, channels: usize, frames: u64, bits: u32, level: u32,
+                dither: bool) -> Result<Self> {
         let name = path.display();
         let cpath = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| Error(format!("{name}: bad file name")))?;
@@ -196,9 +205,9 @@ impl FlacWriter {
             if enc.is_null() {
                 bail!("cannot create a FLAC encoder");
             }
-            let mut w = FlacWriter { enc, seektable: ptr::null_mut(), buf: Vec::new(),
-                                     quantizer: Quantizer::new(bits, dither) };
-            FLAC__stream_encoder_set_channels(enc, 2);
+            let mut w = FlacWriter { enc, seektable: ptr::null_mut(), channels,
+                                     buf: Vec::new(), quantizer: Quantizer::new(bits, dither) };
+            FLAC__stream_encoder_set_channels(enc, channels as u32);
             FLAC__stream_encoder_set_bits_per_sample(enc, bits);
             FLAC__stream_encoder_set_sample_rate(enc, rate);
             // (a rate the streamable subset cannot say in its frames, 65536
@@ -235,11 +244,8 @@ impl FlacWriter {
     /// scale)
     pub fn write(&mut self, l: &[f32], r: &[f32]) -> Result<u64> {
         self.buf.clear();
-        for (a, b) in l.iter().zip(r) {
-            let (a, b) = (self.quantizer.sample(*a), self.quantizer.sample(*b));
-            self.buf.push(a);
-            self.buf.push(b);
-        }
+        let quantizer = &mut self.quantizer;
+        self.buf.extend(interleaved(l, r, self.channels).map(|v| quantizer.sample(v)));
         if unsafe { FLAC__stream_encoder_process_interleaved(self.enc, self.buf.as_ptr(),
                                                               l.len() as u32) } == 0 {
             bail!("FLAC encoding failed (disk full?)");
@@ -290,12 +296,13 @@ impl Writer for FlacWriter {
 // WAV
 // ----------------------------------------------------------------------
 
-/// Stereo WAV writer: integer PCM (16 or 24 bits) or 32-bit float (bits
+/// WAV writer, mono or stereo: integer PCM (16 or 24 bits) or 32-bit float (bits
 /// 32: the samples as they are, beyond full scale too; with the fact
 /// chunk the format asks for).  A plain RIFF file: at most 4 GB.
 pub struct WavWriter {
     file: BufWriter<File>,
     float: bool,
+    channels: usize,
     bytes: usize,
     data: u64,
     frames: u64,
@@ -304,18 +311,18 @@ pub struct WavWriter {
 }
 
 impl WavWriter {
-    pub fn create(path: &Path, rate: u32, frames: u64, bits: u32, dither: bool)
-                  -> Result<Self> {
+    pub fn create(path: &Path, rate: u32, channels: usize, frames: u64, bits: u32,
+                  dither: bool) -> Result<Self> {
         let float = bits == 32;
         let bytes = (bits / 8) as usize;
-        let block = 2 * bytes as u32;
+        let block = (channels * bytes) as u32;
         if Self::header_len(float) + frames * block as u64 > u32::MAX as u64 {
             bail!("too long for a WAV file (4 GB at most): export to FLAC");
         }
         let file = File::create(path)
             .map_err(|e| Error(format!("{}: {e}", path.display())))?;
-        let mut w = WavWriter { file: BufWriter::with_capacity(1 << 20, file), float, bytes,
-                                data: 0, frames: 0,
+        let mut w = WavWriter { file: BufWriter::with_capacity(1 << 20, file), float, channels,
+                                bytes, data: 0, frames: 0,
                                 quantizer: Quantizer::new(bits.min(24), dither && !float),
                                 buf: Vec::new() };
         let mut h = Vec::with_capacity(Self::header_len(float) as usize);
@@ -324,7 +331,7 @@ impl WavWriter {
         h.extend_from_slice(b"WAVEfmt ");
         h.extend_from_slice(&(if float { 18u32 } else { 16 }).to_le_bytes());
         h.extend_from_slice(&(if float { 3u16 } else { 1 }).to_le_bytes()); // IEEE float, PCM
-        h.extend_from_slice(&2u16.to_le_bytes());           // channels
+        h.extend_from_slice(&(channels as u16).to_le_bytes());
         h.extend_from_slice(&rate.to_le_bytes());
         h.extend_from_slice(&(rate * block).to_le_bytes()); // bytes per second
         h.extend_from_slice(&(block as u16).to_le_bytes());
@@ -350,14 +357,12 @@ impl WavWriter {
 impl Writer for WavWriter {
     fn write(&mut self, l: &[f32], r: &[f32]) -> Result<u64> {
         self.buf.clear();
-        for (a, b) in l.iter().zip(r) {
-            for v in [*a, *b] {
-                if self.float {
-                    self.buf.extend_from_slice(&v.to_le_bytes());
-                } else {
-                    let s = self.quantizer.sample(v).to_le_bytes();
-                    self.buf.extend_from_slice(&s[..self.bytes]);
-                }
+        for v in interleaved(l, r, self.channels) {
+            if self.float {
+                self.buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                let s = self.quantizer.sample(v).to_le_bytes();
+                self.buf.extend_from_slice(&s[..self.bytes]);
             }
         }
         self.file.write_all(&self.buf).map_err(|e| Error(format!("WAV writing failed: {e}")))?;
@@ -442,7 +447,7 @@ pub fn mp3_encoder() -> Option<String> {
     })
 }
 
-/// Stereo MP3 writer: joint stereo, LAME's quality 2; a LAME tag (the
+/// MP3 writer, mono or joint stereo: LAME's quality 2; a LAME tag (the
 /// length, gapless playback) written over the first frame at the end
 pub struct Mp3Writer {
     lame: &'static Lame,
@@ -455,7 +460,7 @@ pub struct Mp3Writer {
 unsafe impl Send for Mp3Writer {}
 
 impl Mp3Writer {
-    pub fn create(path: &Path, rate: u32, mode: Mp3Mode) -> Result<Self> {
+    pub fn create(path: &Path, rate: u32, channels: usize, mode: Mp3Mode) -> Result<Self> {
         let Some(lame) = lame() else {
             bail!("MP3 export needs LAME's library, libmp3lame (Fedora: lame-libs; \
                    Debian: libmp3lame0)");
@@ -469,7 +474,7 @@ impl Mp3Writer {
             }
             let w = Mp3Writer { lame, gf, file: BufWriter::new(file), buf: Vec::new() };
             (lame.set_in_samplerate)(gf, rate as c_int);
-            (lame.set_num_channels)(gf, 2);
+            (lame.set_num_channels)(gf, channels as c_int);
             (lame.set_quality)(gf, 2);
             match mode {
                 Mp3Mode::Cbr(kbps) => {
@@ -580,12 +585,13 @@ pub fn opus_encoder() -> Option<String> {
     })
 }
 
-/// Stereo Opus writer (Ogg Opus, variable bit rate around `kbps`): any
+/// Opus writer, mono or stereo (Ogg Opus, variable bit rate around `kbps`): any
 /// rate in, resampled to 48 kHz by libopusenc; the pre-skip and the
 /// end's trimming in the file (gapless)
 pub struct OpusWriter {
     lib: &'static OpusEnc,
     enc: Ope,
+    channels: usize,
     buf: Vec<f32>,
 }
 
@@ -593,7 +599,7 @@ pub struct OpusWriter {
 unsafe impl Send for OpusWriter {}
 
 impl OpusWriter {
-    pub fn create(path: &Path, rate: u32, kbps: u32) -> Result<Self> {
+    pub fn create(path: &Path, rate: u32, channels: usize, kbps: u32) -> Result<Self> {
         let Some(lib) = opusenc() else {
             bail!("Opus export needs libopusenc (Fedora: libopusenc; Debian: libopusenc0)");
         };
@@ -608,12 +614,13 @@ impl OpusWriter {
                                crate::cstr!("MixLab").as_ptr());
             let mut err: c_int = 0;
             // (family 0: mono or stereo)
-            let enc = (lib.create_file)(cpath.as_ptr(), comments, rate as i32, 2, 0, &mut err);
+            let enc = (lib.create_file)(cpath.as_ptr(), comments, rate as i32, channels as c_int,
+                                        0, &mut err);
             (lib.comments_destroy)(comments);
             if enc.is_null() {
                 bail!("{}: cannot create the Opus file: {}", path.display(), lib.error(err));
             }
-            let w = OpusWriter { lib, enc, buf: Vec::new() };
+            let w = OpusWriter { lib, enc, channels, buf: Vec::new() };
             const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
             let ret = (lib.ctl)(enc, OPUS_SET_BITRATE_REQUEST, (kbps * 1000) as i32);
             if ret != 0 {
@@ -636,7 +643,7 @@ impl OpusEnc {
 impl Writer for OpusWriter {
     fn write(&mut self, l: &[f32], r: &[f32]) -> Result<u64> {
         self.buf.clear();
-        self.buf.extend(l.iter().zip(r).flat_map(|(&a, &b)| [a, b]));
+        self.buf.extend(interleaved(l, r, self.channels));
         let ret = unsafe { (self.lib.write_float)(self.enc, self.buf.as_ptr(), l.len() as c_int) };
         if ret != 0 {
             bail!("Opus encoding failed: {}", self.lib.error(ret));

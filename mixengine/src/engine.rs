@@ -128,6 +128,13 @@ pub struct TrackSpec {
     /// Frames (project rate) the file is shifted by: positive, it starts
     /// that late (silence before); negative, its start is dropped
     pub offset: i64,
+    /// Where it is heard at all (project frames, [start, end)): silence
+    /// outside, its file not read there (MixLab's tracks with fades,
+    /// silent outside them: decoding and caching only what is heard)
+    pub window: Option<(u64, u64)>,
+    /// The frame its length ends at, whatever its window (MixLab's
+    /// pieces: the project ends with the last one); None: its file's end
+    pub ends: Option<u64>,
     /// Where it goes
     pub output: Output,
     /// A live track (monitoring): what the input gets, as it gets it,
@@ -141,7 +148,7 @@ pub struct TrackSpec {
 impl TrackSpec {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         TrackSpec { path: path.into(), effects: Vec::new(), mute: false, offset: 0,
-                    output: Output::Master, live: false }
+                    window: None, ends: None, output: Output::Master, live: false }
     }
 
     /// A live track (see `live`)
@@ -209,6 +216,8 @@ pub struct BusInfo {
     pub missing: Vec<(usize, String)>,
     /// The most its effects may delay the sound
     pub latency: usize,
+    /// Its channels in (routing::bus_channels): 1 when all it sums is mono
+    pub channels: usize,
 }
 
 /// The routing of tracks going to `tracks` (each with its effects) and
@@ -246,6 +255,8 @@ pub struct TrackInfo {
     pub frames: u64,
     /// The file's own rate
     pub file_rate: u32,
+    /// Its length at that rate
+    pub file_frames: u64,
     /// Effects that could not be loaded (index, why): they pass the
     /// audio through
     pub missing: Vec<(usize, String)>,
@@ -372,6 +383,35 @@ impl Session {
             .collect();
         let buses: Vec<BusSpec> = self.buses.iter().map(|b| b.spec.clone()).collect();
         routing(&tracks, &buses, &self.master)
+    }
+
+    /// The buses' channels in, as the tracks and buses are now (see
+    /// routing::bus_channels)
+    fn bus_channels(&self) -> Result<Vec<usize>> {
+        let routing = self.routing()?;
+        let ts: Vec<_> = self.tracks.iter().map(|t| (t.channels, &t.spec.effects[..])).collect();
+        let bs: Vec<_> = self.buses.iter().map(|b| &b.spec.effects[..]).collect();
+        Ok(crate::routing::bus_channels(&routing, &ts, &bs))
+    }
+
+    /// The buses given these channels: a chain made for each one whose
+    /// channels changed, by node, for the mixer (but for node `but`, whose
+    /// chain the caller makes)
+    fn rechannel(&mut self, channels: &[usize], but: Option<usize>, rate: u32)
+                 -> Vec<(usize, Chain)> {
+        let tracks = self.tracks.len();
+        let mut chains = Vec::new();
+        for (b, (bus, &ch)) in self.buses.iter_mut().zip(channels).enumerate() {
+            let changed = bus.channels != ch;
+            bus.channels = ch;
+            if changed && but != Some(tracks + b) {
+                let c = Chain::new(&bus.spec.effects, ch, rate);
+                bus.missing = c.missing.clone();
+                bus.latency = c.latency_bound();
+                chains.push((tracks + b, c));
+            }
+        }
+        chains
     }
 
     /// The decoders read as much further ahead as the effects delay the
@@ -514,6 +554,8 @@ pub struct Engine {
     /// What is heard, as the output publishes it (shared by the sessions:
     /// the input places what it records by it)
     heard: Arc<crate::heard::Heard>,
+    /// Timing the real-time thread's work (see profile)
+    profiling: bool,
     /// The input being recorded from (see record.rs): its writer, and its
     /// capture stream, or its real-time side when synthetic (tests)
     recorder: Option<crate::record::Recorder>,
@@ -529,9 +571,20 @@ pub struct Engine {
     /// The devices' own lags, in frames: the main output's, each output of
     /// its own's (see set_lags)
     lags: (usize, Vec<usize>),
+    /// The outputs' sound cards, by device (see set_cards), and what
+    /// follows how late they play while there are outputs of their own
+    cards: std::collections::HashMap<String, u32>,
+    main_card: Option<u32>,
+    follower: Option<crate::follow::Follower>,
     /// A take being recorded: playing goes on past the end (see record)
     past_end: bool,
+    /// The tracks' files, open (see source::SharedFile)
+    files: Files,
+    /// The next set_tracks opens them again (see reload_files)
+    reload: bool,
 }
+
+type Files = std::collections::HashMap<PathBuf, Arc<source::SharedFile>>;
 
 /// Open a file at the project rate
 pub fn open_at_rate(path: &Path, rate: u32) -> Result<Box<dyn Source>> {
@@ -582,6 +635,7 @@ impl Engine {
             feeds: Vec::new(),
             extras: Vec::new(),
             heard: Arc::new(crate::heard::Heard::default()),
+            profiling: false,
             recorder: None,
             input_stream: None,
             synthetic: None,
@@ -589,8 +643,19 @@ impl Engine {
             master_missing: Vec::new(),
             master_latency: 0,
             lags: (0, Vec::new()),
+            cards: Default::default(),
+            main_card: None,
+            follower: None,
             past_end: false,
+            files: Files::new(),
+            reload: false,
         }
+    }
+
+    /// The next set_tracks opens the files again: they may have changed on
+    /// the disk (otherwise those already open are not looked at)
+    pub fn reload_files(&mut self) {
+        self.reload = true;
     }
 
     /// Threads mixing the tracks besides the real-time one (None, the
@@ -628,6 +693,10 @@ impl Engine {
         let routing = routing(&outputs, &buses, &self.master)?;
         let devices = devices_of(specs, &buses);
         self.buses = buses;
+        // (those of the tracks there are kept if one cannot be opened)
+        let known = if std::mem::take(&mut self.reload) { Files::new() } else { self.files.clone() };
+        let mut files = Files::new();
+        let mut users: std::collections::HashMap<&PathBuf, usize> = Default::default();
         let mut sources = Vec::new();
         let mut tracks = Vec::new();
         let mut chains = Vec::new();
@@ -635,20 +704,35 @@ impl Engine {
             let raw: Box<dyn Source> = if spec.live {
                 Box::new(source::LiveSource(self.rate))
             } else {
-                source::open(&spec.path)?
+                let file = match files.get(&spec.path).or_else(|| known.get(&spec.path)) {
+                    Some(f) => f.clone(),
+                    None => source::SharedFile::open(&spec.path)?,
+                };
+                *users.entry(&spec.path).or_default() += 1;
+                let source = file.source();
+                files.insert(spec.path.clone(), file);
+                source
             };
-            let file_rate = raw.sample_rate();
+            let (file_rate, file_frames) = (raw.sample_rate(), raw.frames());
             let s: Box<dyn Source> = if file_rate == self.rate { raw } else {
                 Box::new(ResampledSource::new(raw, self.rate))
             };
-            let s: Box<dyn Source> = Box::new(OffsetSource::new(s, spec.offset));
-            let chain = Chain::new(&spec.effects, s.channels(), self.rate);
-            tracks.push(TrackInfo { spec: spec.clone(), channels: s.channels(), frames: s.frames(),
-                                    file_rate, missing: chain.missing.clone(),
+            let s = OffsetSource::new(s, spec.offset);
+            let whole = s.frames();
+            let s: Box<dyn Source> = Box::new(s.with_window(spec.window));
+            let mut chain = Chain::new(&spec.effects, s.channels(), self.rate);
+            chain.window = spec.window;
+            tracks.push(TrackInfo { spec: spec.clone(), channels: s.channels(),
+                                    frames: spec.ends.map_or(whole, |e| whole.min(e)),
+                                    file_rate, file_frames, missing: chain.missing.clone(),
                                     latency: chain.latency_bound() });
             chains.push(chain);
             sources.push(s);
         }
+        for (path, n) in users {
+            files[path].set_users(n);
+        }
+        self.files = files;
         // Where the transport is asked to be (a seek or play still in
         // the old mixer's queue counts)
         let state = self.state();
@@ -657,10 +741,15 @@ impl Engine {
             None => (0, false, None),
         };
         let mut bus_chains = Vec::new();
-        let buses: Vec<BusInfo> = self.buses.iter().map(|spec| {
-            let chain = Chain::new(&spec.effects, 2, self.rate);
+        let channels = {
+            let ts: Vec<_> = tracks.iter().map(|t| (t.channels, &t.spec.effects[..])).collect();
+            let bs: Vec<_> = self.buses.iter().map(|b| &b.effects[..]).collect();
+            crate::routing::bus_channels(&routing, &ts, &bs)
+        };
+        let buses: Vec<BusInfo> = self.buses.iter().zip(&channels).map(|(spec, &ch)| {
+            let chain = Chain::new(&spec.effects, ch, self.rate);
             let info = BusInfo { spec: spec.clone(), missing: chain.missing.clone(),
-                                 latency: chain.latency_bound() };
+                                 latency: chain.latency_bound(), channels: ch };
             bus_chains.push(chain);
             info
         }).collect();
@@ -676,6 +765,7 @@ impl Engine {
         status.reads_ahead = decoders.reads_ahead.clone();
         status.reads_behind = decoders.reads_behind.clone();
         status.heard = self.heard.clone();
+        status.profiling.store(self.profiling, Ordering::Relaxed);
         let status = Arc::new(status);
         status.position.store(position, Ordering::Relaxed);
         let (tx, rx) = queue::channel(1024);
@@ -696,7 +786,11 @@ impl Engine {
                                     master: self.master.clone(), solo, probe: None,
                                     generation: new_generation(),
                                     kind, primed: None, decoders, workers, commands: tx,
-                                    garbage: grx, status, seq: 0, seek_target: position, sent: 0,
+                                    // (its first seek, to where the previous
+                                    // one was: 1, pending until it lands, so
+                                    // that the position said is that one,
+                                    // not the new mixer's 0 before it runs)
+                                    garbage: grx, status, seq: 1, seek_target: position, sent: 0,
                                     backlog: Default::default(),
                                     asked: Asked { playing, reverse: false,
                                                    looping: looping.is_some(), stopped_at: None },
@@ -750,7 +844,7 @@ impl Engine {
         if let Some((s, e)) = looping {
             session.cmd(Command::Loop(s, e, kind));
         }
-        session.cmd(Command::Seek(position, 0));
+        session.cmd(Command::Seek(position, 1));
         if playing {
             session.cmd(Command::Play);
         }
@@ -810,7 +904,8 @@ impl Engine {
         match &self.session {
             Some(s) => s.buses.clone(),
             None => self.buses.iter()
-                .map(|spec| BusInfo { spec: spec.clone(), missing: Vec::new(), latency: 0 })
+                .map(|spec| BusInfo { spec: spec.clone(), missing: Vec::new(), latency: 0,
+                                      channels: 2 })
                 .collect(),
         }
     }
@@ -820,6 +915,7 @@ impl Engine {
     /// have two sources.  Going to another device, or to none, the
     /// tracks are set anew (a stream to start or stop: see set_tracks).
     pub fn set_output(&mut self, node: usize, output: Output) -> Result<()> {
+        let rate = self.rate;
         let master_latency = self.master_latency;
         let s = self.session()?;
         let tracks = s.tracks.len();
@@ -843,8 +939,15 @@ impl Engine {
             None => s.tracks[node].spec.output = output,
             Some(b) => s.buses[b].spec.output = output,
         }
+        // (a bus now mono, or stereo, from what it sums: its chain made
+        // anew)
+        let channels = s.bus_channels()?;
+        let chains = s.rechannel(&channels, None, rate);
         s.follow_latency(master_latency);
         s.mix_changes();
+        for (node, c) in chains {
+            s.cmd(Command::Chain(node, Box::new(c)));
+        }
         s.cmd(Command::Routing(Box::new(routing.with_rings(s.cap))));
         Ok(())
     }
@@ -1072,7 +1175,8 @@ impl Engine {
         let tracks = s.tracks.len();
         if track >= tracks {
             let Some(b) = s.buses.get_mut(track - tracks) else { bail!("no track {track}") };
-            return Ok((&mut b.spec.effects, 2));
+            let ch = b.channels;
+            return Ok((&mut b.spec.effects, ch));
         }
         let Some(t) = s.tracks.get_mut(track) else { bail!("no track {track}") };
         Ok((&mut t.spec.effects, t.channels))
@@ -1148,7 +1252,9 @@ impl Engine {
             b.latency = chain.latency_bound();
         } else {
             let Some(t) = s.tracks.get_mut(track) else { bail!("no track {track}") };
-            chain = Chain::new(&effects, t.channels, rate);
+            let mut c = Chain::new(&effects, t.channels, rate);
+            c.window = t.spec.window;
+            chain = c;
             missing = chain.missing.clone();
             sending = sends(&t.spec.effects) || sends(&effects);
             let old = std::mem::replace(&mut t.spec.effects, effects);
@@ -1162,9 +1268,22 @@ impl Engine {
         }
         let master_latency = self.master_latency;
         let s = self.session()?;
+        // The buses' channels with this change (a track mono or stereo
+        // now, a bus's own effects): a bus whose channels changed gets a
+        // chain for them, this one first
+        let channels = s.bus_channels()?;
+        let mut chain = chain;
+        if track >= tracks && channels[track - tracks] != chain.channels_in {
+            chain = Chain::new(&s.buses[track - tracks].spec.effects, channels[track - tracks],
+                               rate);
+        }
+        let others = s.rechannel(&channels, Some(track), rate);
         s.follow_latency(master_latency);
         s.mix_changes();
         s.cmd(Command::Chain(track, Box::new(chain)));
+        for (node, c) in others {
+            s.cmd(Command::Chain(node, Box::new(c)));
+        }
         if sending {
             // (where its sends go changed with them; a routing for the
             // mixer needs its delay lines, or every send falls silent)
@@ -1190,6 +1309,16 @@ impl Engine {
     }
 
     pub fn set_param(&mut self, track: usize, fx: usize, param: usize, value: f32) -> Result<()> {
+        if param == effects::EFFECT_ON {
+            let (effects, _) = self.effects_of(track)?;
+            let Some(e) = effects.get_mut(fx) else { bail!("no effect {fx} on track {track}") };
+            e.on = value;
+            if let Some(s) = self.session.as_mut() {
+                s.mix_changes();
+                s.cmd(Command::Param(track, fx, param, value));
+            }
+            return Ok(());
+        }
         let before = self.channels_after(track, fx)?;
         let (effects, _) = self.effects_of(track)?;
         let Some(e) = effects.get_mut(fx) else { bail!("no effect {fx} on track {track}") };
@@ -1217,6 +1346,16 @@ impl Engine {
     /// again).  The limiter's settings do not follow envelopes.
     pub fn set_envelope(&mut self, track: usize, fx: usize, param: usize,
                         envelope: Option<Envelope>) -> Result<()> {
+        if param == effects::EFFECT_ON {
+            let (effects, _) = self.effects_of(track)?;
+            let Some(e) = effects.get_mut(fx) else { bail!("no effect {fx} on track {track}") };
+            e.on_envelope = envelope.clone();
+            if let Some(s) = self.session.as_mut() {
+                s.mix_changes();
+                s.cmd(Command::Envelope(track, fx, param, envelope.map(Box::new)));
+            }
+            return Ok(());
+        }
         let before = self.channels_after(track, fx)?;
         let (effects, _) = self.effects_of(track)?;
         let Some(e) = effects.get_mut(fx) else { bail!("no effect {fx} on track {track}") };
@@ -1259,6 +1398,9 @@ impl Engine {
     /// value (None if there is no such parameter)
     pub fn param_value(&self, track: usize, fx: usize, param: usize, frame: u64) -> Option<f32> {
         let e = self.effects_ref(track)?.get(fx)?;
+        if param == effects::EFFECT_ON {
+            return Some(e.on_envelope.as_ref().map_or(e.on, |env| env.value(frame)));
+        }
         match e.envelopes.get(param) {
             Some(Some(env)) => Some(env.value(frame)),
             _ => e.params.get(param).copied(),
@@ -1390,11 +1532,27 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Time the real-time thread's work, or stop (see profile)
+    pub fn set_profiling(&mut self, on: bool) {
+        self.profiling = on;
+        if let Some(s) = self.status() {
+            s.profiling.store(on, Ordering::Relaxed);
+            s.take_profile();
+        }
+    }
+
+    /// Where the real-time thread's time went since last asked, while
+    /// profiling: seconds per part of mixer::PROFILE ("frames": the frames
+    /// mixed)
+    pub fn profile(&self) -> Vec<(&'static str, f64)> {
+        self.status().map_or(Vec::new(), |s| s.take_profile())
+    }
+
     /// Pages decoded and rows evicted so far, cache size in rows
     pub fn cache_stats(&self) -> (u64, u64, usize) {
         self.session.as_ref().map_or((0, 0, 0), |s| {
             let sched = s.decoders.lock();
-            (sched.decoded, sched.evicted, s.decoders.cache.buffers())
+            (sched.decoded, sched.evicted, s.decoders.cache.capacity())
         })
     }
 
@@ -1444,6 +1602,35 @@ impl Engine {
         Ok(())
     }
 
+    /// The sound cards (ALSA's numbers) the outputs play on: the main
+    /// one's (None: not a card's), and those of the outputs of their own,
+    /// by device.  Where each device plays against the main one is then
+    /// followed (see follow.rs).
+    pub fn set_cards(&mut self, main: Option<u32>, outs: std::collections::HashMap<String, u32>) {
+        if main == self.main_card && outs == self.cards && self.follower.is_some() {
+            return;
+        }
+        self.main_card = main;
+        self.cards = outs;
+        self.follow();
+    }
+
+    fn follow(&mut self) {
+        self.follower = None;
+        if matches!(self.output, Some(crate::output::Output::PipeWire(_))) {
+            let outs = self.feeds.iter()
+                .map(|(name, feed)| (feed.clone(), self.cards.get(name).copied())).collect();
+            self.follower = crate::follow::Follower::start(self.main_card, outs);
+        }
+    }
+
+    /// Each output of its own: how much later than the main output its
+    /// device plays, beyond its lag, and how much of it is made up for
+    /// (frames; 0 while not followed)
+    pub fn outputs_late(&self) -> Vec<(String, i64, i64)> {
+        self.feeds.iter().map(|(n, f)| (n.clone(), f.late(), f.trim())).collect()
+    }
+
     /// The streams of the outputs of their own, as the feeds are now
     /// (with a PipeWire output only: the silent output has none); a
     /// device that cannot be played to is reported, the rest go on
@@ -1461,11 +1648,14 @@ impl Engine {
             let asked = self.feeds[i].1.asked.load(Ordering::Relaxed);
             self.extras.push((out, asked));
         }
+        self.follow();
     }
 
     /// Feed i's stream; a device that cannot be played to is reported
     fn start_extra(&self, i: usize) -> Option<crate::output::Output> {
         let (name, feed) = &self.feeds[i];
+        // (5 ms, to follow a device playing later: see follow.rs)
+        feed.set_reserve(self.rate as u64 / 200);
         match crate::output::Output::start_feed(&format!("mixlab-out-{}", i + 1), feed.clone(),
                                                 name, self.rate) {
             Ok(out) => Some(out),
@@ -1527,12 +1717,26 @@ impl Engine {
     /// or None for a synthetic one, fed by push_input (tests).  Its level
     /// is measured from then on; record() makes takes of it.
     pub fn start_input(&mut self, target: Option<&str>) -> Result<()> {
+        self.take_input(target, false)
+    }
+
+    /// As start_input, the input run by its own device's clock, not in
+    /// the outputs' group: for an input and outputs on one card, which has
+    /// one clock.  In the group, PipeWire resamples one to follow the
+    /// other all the same, and takes some 6 s to settle, what is recorded
+    /// sliding by 10 ms and more against what is heard meanwhile.  Not for
+    /// live tracks (monitoring), which need the group.
+    pub fn start_input_apart(&mut self, target: Option<&str>) -> Result<()> {
+        self.take_input(target, true)
+    }
+
+    fn take_input(&mut self, target: Option<&str>, apart: bool) -> Result<()> {
         self.stop_input();
         let (recorder, input) = crate::record::Recorder::start(self.rate, self.heard.clone());
         match target {
             Some(t) => {
                 let stream = crate::output::Output::start_capture("mixlab-input", input, t,
-                                                                  self.rate, self.live.clone())?;
+                                                                  self.rate, self.live.clone(), apart)?;
                 self.input_stream = Some(stream);
             }
             None => self.synthetic = Some(input),
@@ -1568,8 +1772,9 @@ impl Engine {
         }
     }
 
-    /// Record a take of the input to `path` (WAV, 24 bits; mono: its first
-    /// channel), from the first frames it gets while playing forward,
+    /// Record a take of the input to `path` (24 bits, FLAC, or WAV if the
+    /// name says .wav; mono: its first channel), from the first frames it
+    /// gets while playing forward,
     /// placed where they were played (see record.rs).  Until the take is
     /// stopped, playing goes on past the end of the project, in silence
     /// (a take longer than the tracks; a project with none yet).
@@ -1626,6 +1831,7 @@ impl Engine {
     /// its callback may go on (the output counts as stopped all the same,
     /// but nothing it may use is freed).
     pub fn stop_output(&mut self) -> Result<()> {
+        self.follower = None;
         for (out, _) in self.extras.drain(..) {
             if let Some(out) = out {
                 let _ = out.stop();
@@ -1806,7 +2012,8 @@ impl Engine {
         let Some(s) = &self.session else { bail!("no tracks") };
         let Some(t) = s.tracks.get(track) else { bail!("no track {track}") };
         let tracks = vec![JobTrack { path: t.spec.path.clone(), effects, mute: false,
-                                     offset: t.spec.offset, output: Output::Master }];
+                                     offset: t.spec.offset, window: t.spec.window,
+                                     output: Output::Master, live: t.spec.live }];
         Ok(ExportJob { tracks, buses: Vec::new(), solo: None, master: Vec::new(),
                        rate: self.rate, start: range.0, end: range.1 })
     }
@@ -1818,7 +2025,8 @@ impl Engine {
         let tracks = s.tracks.iter()
             .map(|t| JobTrack { path: t.spec.path.clone(), effects: t.spec.effects.clone(),
                                 mute: t.spec.mute, offset: t.spec.offset,
-                                output: t.spec.output.clone() })
+                                window: t.spec.window, output: t.spec.output.clone(),
+                                live: t.spec.live })
             .collect();
         let buses = s.buses.iter()
             .map(|b| ExportBus { effects: b.spec.effects.clone(), mute: b.spec.mute,
@@ -1863,8 +2071,12 @@ pub struct JobTrack {
     pub mute: bool,
     /// See TrackSpec::offset
     pub offset: i64,
+    /// See TrackSpec::window
+    pub window: Option<(u64, u64)>,
     /// See TrackSpec::output
     pub output: Output,
+    /// See TrackSpec::live: silent here
+    pub live: bool,
 }
 
 /// Open the tracks' files with fresh sources, all at once: over a network
@@ -1874,8 +2086,17 @@ fn open_tracks(tracks: Vec<JobTrack>, rate: u32) -> Result<Vec<ExportTrack>> {
     std::thread::scope(|scope| {
         let opening: Vec<_> = tracks.into_iter()
             .map(|t| scope.spawn(move || -> Result<ExportTrack> {
-                let source = Box::new(OffsetSource::new(open_at_rate(&t.path, rate)?, t.offset));
-                Ok(ExportTrack { source, effects: t.effects, mute: t.mute, output: t.output })
+                // (a monitor track plays the input: nothing in an export)
+                let file: Box<dyn Source> = if t.live {
+                    Box::new(source::LiveSource(rate))
+                } else {
+                    open_at_rate(&t.path, rate)?
+                };
+                let source = Box::new(OffsetSource::new(file, t.offset)
+                                      .with_window(t.window));
+                // (muted: its two silent channels make no file stereo)
+                Ok(ExportTrack { source, effects: t.effects, mute: t.mute || t.live,
+                                 output: t.output })
             }))
             .collect();
         opening.into_iter()
@@ -1916,6 +2137,7 @@ impl ExportJob {
         };
         for t in &mut self.tracks {
             t.offset = t.offset.signum() * frames(t.offset.unsigned_abs()) as i64;
+            t.window = t.window.map(|(a, b)| (frames(a), frames(b)));
             effects(&mut t.effects);
         }
         for b in &mut self.buses {
@@ -1951,6 +2173,12 @@ impl ExportJob {
         // (a stem's file beside the export may be one a track plays)
         let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()),
                                                  (Ok(a), Ok(b)) if a == b);
+        // (and the export itself: by default it is named after the project,
+        // as a recording beside it may be)
+        if self.tracks.iter().any(|t| same(&t.path, path)) {
+            bail!("the export would replace {}, a track's file: give the export another name",
+                  path.display());
+        }
         let stems = self.tracks.iter().map(|t| &t.output).chain(self.buses.iter().map(|b| &b.output))
             .filter_map(|o| match o { Output::Stem(name) => Some(name), _ => None });
         for name in stems {

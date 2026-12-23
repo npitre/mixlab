@@ -5,6 +5,7 @@ import pytest
 
 from mixlab.commands import CommandRegistry, file_rates
 from mixlab.interface import MixLabInterface
+from mixlab.modes.track import TracksView
 from mixlab.widgets.selector import GenericSelector
 
 
@@ -38,6 +39,20 @@ def test_the_rates_offered_say_how_many_files_are_at_each(ui):
     assert [v for _, v in selector.get_items_func("32000")] == ["32000"]
     ui.mode_manager.process_key('escape')
     assert ui.status_message == f"Sample rate unchanged: {rate} Hz"
+
+
+def test_the_rates_are_told_without_reading_the_files_again(ui, monkeypatch):
+    # (hundreds of pieces of a few files on a network's disk: the menu took
+    # seconds to appear)
+    import soundfile
+    rate = ui.project.sample_rate
+    TracksView(ui)._duplicate_track()
+    assert len(ui.project.file_tracks) == 3
+    read = []
+    monkeypatch.setattr(soundfile, "info", lambda path: read.append(path))
+    # A file played by two tracks counts once
+    assert file_rates(ui) == {rate: 2}
+    assert read == []
 
 
 def test_a_new_rate_makes_the_engine_anew_and_is_undone(ui):

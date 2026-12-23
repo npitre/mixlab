@@ -5,7 +5,8 @@ is a step: the project as its file would hold it before and after
 (Project.to_data, and the identity of its effects and markers, see
 history_data).  The tracks' mutes are there, but changing them makes no
 step (muting is a listening tool, not undone): a track deleted comes back
-as it was.  Undo and redo restore one or the other; the history screen
+as it was.  One step is a mute, undone as any (Step.mutes): the
+monitor track muted as the project opens.  Undo and redo restore one or the other; the history screen
 goes back to any step.
 
 A copy of the project is taken only when it changed: what changes it marks
@@ -99,6 +100,8 @@ class Step:
         # Going back: to the state after this many steps (counted from
         # the first ever, trimmed ones included)
         self.back_to = back_to
+        # Whether the mutes it changed are undone and redone with it
+        self.mutes = False
 
     @property
     def say(self) -> str:
@@ -140,6 +143,21 @@ class History:
         self.current = history_data(project) if project is not None else None
         self.saved = project.to_data() if project is not None else None
         self.generation = project.generation if project is not None else None
+
+    def opened_muted(self, project, track):
+        """A project just loaded, its track muted by the loading: the
+        first step, undone to the project as its file has it"""
+        from .project import uid_of
+        self.reset(project)
+        uid = uid_of(track)
+        before = dict(self.current, tracks=[
+            dict(t, mute=False) if t.get('uid') == uid else t for t in self.current['tracks']])
+        step = Step(YOU, before, self.current, f"{track.name} muted at start")
+        step.mutes = True
+        self._append(step)
+        self.saved = dict(self.saved, tracks=[
+            dict(t, mute=False) if t.get('track_id') == track.track_id else t
+            for t in self.saved['tracks']])
 
     def mark_saved(self, project, old_dir: Optional[Path] = None):
         """Saved (save-as may have changed the tracks' paths: no step).  The
@@ -245,11 +263,25 @@ class History:
             self.steps[self.position - 1].when = 0.0
 
 
-def restore(ui, data: dict):
+def _mutes_between(steps: List[Step], back: bool) -> Dict[int, bool]:
+    """The mutes that undoing (back) or redoing steps gives, by track
+    identity: those changed by the steps that undo them (Step.mutes)"""
+    out = {}
+    for step in reversed(steps) if back else steps:
+        if step.mutes:
+            was = {t.get('uid'): t.get('mute', False) for t in step.before['tracks']}
+            now = {t.get('uid'): t.get('mute', False) for t in step.after['tracks']}
+            out.update({uid: (was if back else now)[uid] for uid in was.keys() & now.keys()
+                        if uid is not None and was[uid] != now[uid]})
+    return out
+
+
+def restore(ui, data: dict, mutes: Optional[Dict[int, bool]] = None):
     """The project becomes data, in place (see the module's docstring).
     Raises ValueError, the project untouched, if data cannot be loaded or
     the engine refuses it (a track's file gone since): the project is put
-    back as it was, and the engine with it."""
+    back as it was, and the engine with it.  mutes: those that change too,
+    by track identity (_mutes_between)."""
     from .project import Project
     project = ui.project
     # (a project never saved: relative paths from the current directory,
@@ -264,11 +296,16 @@ def restore(ui, data: dict):
     was, track_idx = history_data(project), ui.current_track_idx
     engine = engine_state(ui)
     _rebuild(ui, data, path)
+    muted = [(t, t.mute) for t in project.tracks if t.__dict__.get('_uid') in (mutes or {})]
+    for track, _ in muted:
+        track.mute = mutes[track._uid]
     try:
         sync_engine(ui, engine)
     except Exception as e:
         engine = engine_state(ui)
         _rebuild(ui, was, path)
+        for track, mute in muted:
+            track.mute = mute
         ui.current_track_idx = track_idx
         sync_engine(ui, engine)
         raise ValueError(f"the engine refused that state: {e}") from e
@@ -311,7 +348,7 @@ def undo(ui, who: str = YOU) -> Optional[Step]:
     if not history.position:
         return None
     step = history.steps[history.position - 1]
-    restore(ui, step.before)
+    restore(ui, step.before, _mutes_between([step], back=True))
     history.position -= 1
     history.mover = who
     history.seal()
@@ -323,7 +360,7 @@ def redo(ui, who: str = YOU) -> Optional[Step]:
     if history.position >= len(history.steps):
         return None
     step = history.steps[history.position]
-    restore(ui, step.after)
+    restore(ui, step.after, _mutes_between([step], back=False))
     history.position += 1
     history.mover = who
     history.seal()
@@ -338,7 +375,8 @@ def go_to(ui, position: int, who: str = YOU) -> int:
     moved = position - history.position
     if moved:
         data = history.steps[position - 1].after if position else history.steps[0].before
-        restore(ui, data)
+        crossed = history.steps[min(position, history.position):max(position, history.position)]
+        restore(ui, data, _mutes_between(crossed, back=moved < 0))
         history.position = position
         history.mover = who
         history.seal()

@@ -12,7 +12,7 @@
 //! system every second, so that it is readable up to then after a crash
 //! (a WAV's header brought up to date; a FLAC needs none);
 //! the take ends when stopped, or when the playback stops or jumps (a
-//! take is one stretch of time).  The writer never waits for the disk to
+//! take is one stretch of time); it goes on through dropouts, noted.  The writer never waits for the disk to
 //! have it (fdatasync, against a power cut, waits for all the system has
 //! to write: seconds on a busy SD card, the input lost meanwhile): a
 //! thread of its own does, one at a time.
@@ -45,8 +45,29 @@ pub fn queue_blocks(rate: u32) -> usize {
 }
 
 /// Frames a block's placement may differ from where the take is (the
-/// rounding of times), the take going on as it is
+/// rounding of times), the take going on as it is: at 48 kHz, for a block
+/// of 1024 (see tolerance)
 const JITTER: u64 = 32;
+
+/// How much further than JITTER a block's placement may slide from the
+/// last one's, at most, when that one slid already (see TakeWriter::slide)
+const SLIDE_MAX: u64 = 64;
+
+/// How many times JITTER and SLIDE_MAX hold for a block of `n` frames at
+/// `rate`: what slides by some time a second does by more frames in a
+/// longer block, and times are rounded to more at a higher rate
+fn tolerance(rate: u32, n: usize) -> u64 {
+    (crate::effects::rate_scale(rate) as u64).max(n as u64 / 1024)
+}
+
+/// Seconds a block's placement may differ from where the take is without
+/// the playback having jumped (a dropout), the take going on
+const DROPOUT_MAX: i64 = 60;
+
+/// A jump this soon in a take (a fraction of a second: 1 / this) is of a
+/// seek or a repeat left just before it was asked for, heard only then
+/// (the output's latency): the take starts over from there
+const SETTLING: u64 = 2;
 
 /// Frames the input queues before waking the writer: about 21 ms at
 /// 48 kHz, however short the input's cycles (128 frames while monitoring),
@@ -61,6 +82,9 @@ pub struct Captured {
     /// Still there (rate 0: silence, a pause, a stop): its frames heard
     /// none of the project
     still: bool,
+    /// The stretch of playback it is in (another one after a jump: see
+    /// heard.rs)
+    leg: u64,
     n: usize,
     l: [f32; BLOCK_FRAMES],
     r: [f32; BLOCK_FRAMES],
@@ -127,17 +151,22 @@ impl Input {
         while at < l.len() {
             let Some(now) = self.heard.read() else {
                 // (nothing heard: nothing placed)
-                self.send(&l[at..], &r[at..], None, false);
+                self.send(&l[at..], &r[at..], None, false, 0);
                 return;
             };
             let ns = first_ns as f64 + (at as f64 + offset as f64) * 1e9 / now.rate as f64;
             let placed = place(&now, ns);
             let mut n = (l.len() - at).min(BLOCK_FRAMES);
             if let Some(left) = placed.left {
-                n = n.min((left.ceil() as usize).max(1));
+                // (a time is to the ns: a frame is not split for it)
+                n = n.min(((left - 1e-3).ceil() as usize).max(1));
+            }
+            // (before the project's start: up to there, placed nowhere)
+            if let Some(p) = placed.pos.filter(|&p| p < 0.0) {
+                n = n.min((-p).ceil() as usize);
             }
             let pos = placed.pos.filter(|&p| p >= 0.0).map(|p| p.round() as u64);
-            if !self.send(&l[at..at + n], &r[at..at + n], pos, placed.still) {
+            if !self.send(&l[at..at + n], &r[at..at + n], pos, placed.still, placed.leg) {
                 return;
             }
             at += n;
@@ -146,7 +175,7 @@ impl Input {
 
     /// Frames to the writer, in blocks, all placed at `pos` on (still:
     /// all there); false if lost (the writer too slow)
-    fn send(&mut self, l: &[f32], r: &[f32], pos: Option<u64>, still: bool) -> bool {
+    fn send(&mut self, l: &[f32], r: &[f32], pos: Option<u64>, still: bool, leg: u64) -> bool {
         let mut at = 0;
         while at < l.len() {
             let n = (l.len() - at).min(BLOCK_FRAMES);
@@ -156,6 +185,7 @@ impl Input {
             };
             block.pos = pos.map(|p| if still { p } else { p + at as u64 });
             block.still = still;
+            block.leg = leg;
             block.n = n;
             block.l[..n].copy_from_slice(&l[at..at + n]);
             block.r[..n].copy_from_slice(&r[at..at + n]);
@@ -183,27 +213,29 @@ struct Placed {
     still: bool,
     /// Frames until what is heard changes (None: not known to)
     left: Option<f64>,
+    /// The stretch of playback it is in (see heard.rs)
+    leg: u64,
 }
 
 /// The project position heard at time `ns` (playing forward at speed 1,
-/// or still), and for how many frames it goes on so.  Before the
-/// published cycle, the first run is followed back (the positions just
-/// heard).
+/// or still), and for how many frames it goes on so.  Before what is
+/// published (heard::BEFORE), the first run is followed back.
 fn place(now: &crate::heard::HeardNow, ns: f64) -> Placed {
     let d = (ns - now.cycle_ns as f64) * now.rate as f64 / 1e9;
     let runs = &now.runs[..now.count];
     if runs.is_empty() {
-        return Placed { pos: None, still: false, left: None };
+        return Placed { pos: None, still: false, left: None, leg: 0 };
     }
-    let i = runs.iter().rposition(|r| r.0 as f64 <= d).unwrap_or(0);
+    // (a time is to the ns: a frame just short of a run is its first)
+    let i = runs.iter().rposition(|r| r.0 as f64 <= d + 1e-3).unwrap_or(0);
     let left = runs.get(i + 1).map(|r| r.0 as f64 - d);
-    let (off, pos, rate) = runs[i];
+    let ((off, pos, rate), leg) = (runs[i], now.legs[i]);
     if rate == 0.0 {
-        Placed { pos: Some(pos), still: true, left }
+        Placed { pos: Some(pos), still: true, left, leg }
     } else if rate == 1.0 {
-        Placed { pos: Some(pos + (d - off as f64)), still: false, left }
+        Placed { pos: Some(pos + (d - off as f64)), still: false, left, leg }
     } else {
-        Placed { pos: None, still: false, left }
+        Placed { pos: None, still: false, left, leg }
     }
 }
 
@@ -213,10 +245,18 @@ fn place(now: &crate::heard::HeardNow, ns: f64) -> Placed {
 pub struct Take {
     pub path: PathBuf,
     pub start: u64,
+    /// Frames to add to `start`: how far the times reported slid since it
+    /// was placed there.  Two devices' clocks just started settle over a
+    /// few seconds, the sound itself steady meanwhile: the last times are
+    /// the right ones.  (Apart from `start`, as it may bring the take
+    /// before the project's start.)
+    pub shift: i64,
     pub frames: u64,
-    /// The playback paused where the take was (the mixer starved: a
-    /// dropout), then went on from there: the project position, and the
-    /// input's frames meanwhile, left out (heard none of the project)
+    /// The dropouts it went on through: the project position, and the
+    /// input's frames left out.  The playback paused where the take was
+    /// (the mixer starved), or fell behind (the output interrupted), then
+    /// went on from there; or the input's own frames were lost (silence
+    /// in their place)
     pub pauses: Vec<(u64, u64)>,
     /// Why the take ended early (a write failed: the disk full...); what
     /// was written before is kept
@@ -261,7 +301,7 @@ impl Recorder {
         let (tx, mut rx) = queue::channel::<Box<Captured>>(blocks);
         let (mut give, free) = queue::channel::<Box<Captured>>(blocks);
         for _ in 0..blocks {
-            let block = Box::new(Captured { pos: None, still: false, n: 0, l: [0.0; BLOCK_FRAMES],
+            let block = Box::new(Captured { pos: None, still: false, leg: 0, n: 0, l: [0.0; BLOCK_FRAMES],
                                             r: [0.0; BLOCK_FRAMES] });
             let _ = give.try_push(block);
         }
@@ -436,13 +476,13 @@ impl Writer {
         let _ = self.done.send((self.number, false, result));
     }
 
-    /// A block captured: a take begins at the first one placed while one
-    /// is wanted, ends when the playback stops or jumps
-    fn handle(&mut self, block: &Captured) {
+    /// The take wanted, begun at this block if it is placed
+    fn start_at(&mut self, block: &Captured) {
         if let (None, Some((path, mono)), Some(pos), false)
             = (&self.take, &self.wanted, block.pos, block.still) {
             match TakeWriter::create(path, self.rate, !*mono, pos) {
-                Ok(w) => {
+                Ok(mut w) => {
+                    w.leg = block.leg;
                     self.take = Some((w, pos));
                     self.status.take_start.store(pos + 1, Ordering::Relaxed);
                 }
@@ -452,45 +492,112 @@ impl Writer {
                 }
             }
         }
-        // (a frame or two off: the rounding of times, the take goes on as
-        // it is; more: the playback jumped)
-        let broken = match (&self.take, block.pos) {
-            (Some((_, next)), Some(p)) => p.abs_diff(*next) > JITTER,
-            (Some(_), None) => true,
-            _ => false,
+    }
+
+    /// The take just begun dropped, still wanted: it begins again at the
+    /// next block placed
+    fn start_over(&mut self) {
+        if let Some((w, _)) = self.take.take() {
+            let path = w.path.clone();
+            drop(w);
+            let _ = std::fs::remove_file(path);
+        }
+        self.status.recorded.store(0, Ordering::Relaxed);
+        self.status.take_start.store(0, Ordering::Relaxed);
+    }
+
+    /// A block captured: a take begins at the first one placed while one
+    /// is wanted, ends when the playback jumps (as it begins: it starts
+    /// over, see SETTLING)
+    fn handle(&mut self, block: &Captured) {
+        self.start_at(block);
+        // How many frames the block is behind where the take is.  A frame
+        // or two: the rounding of times, the take going on as it is.  More:
+        // the playback jumped, which ends it, or, in the same stretch of
+        // playback, a dropout
+        let Some((w, next)) = self.take.as_mut() else { return };
+        // (the times it is placed by may slide, slowly: followed, see Take)
+        let off = block.pos.map(|p| *next as i64 + w.shift - p as i64);
+        let times = tolerance(self.rate, block.n.max(w.last_n));
+        w.last_n = block.n;
+        let jitter = (JITTER * times + w.slide.min(SLIDE_MAX * times)) as i64;
+        let broken = match off {
+            Some(d) => d.abs() > jitter
+                && (block.leg != w.leg || d.abs() > DROPOUT_MAX * self.rate as i64),
+            None => true,
         };
-        if broken {
+        if broken && w.frames < self.rate as u64 / SETTLING && w.failed.is_none() {
+            self.start_over();
+            self.start_at(block);
+            if self.take.is_none() {
+                return;
+            }
+            return self.handle(block);
+        }
+        let (Some(off), Some(pos), false) = (off, block.pos, broken) else {
             self.wanted = None;
             let result = self.finish();
             self.answer(result);
-        }
-        let Some((w, next)) = self.take.as_mut() else { return };
+            return;
+        };
+        w.leg = block.leg;
         // Still where the take is: a pause (a stop too, which the one
         // recording ends the take on), the take going on when the playback
         // does, from there; what the input got meanwhile left out
         if block.still {
-            w.pause.get_or_insert((*next, 0)).1 += block.n as u64;
+            w.pause.get_or_insert(((*next as i64 + w.shift).max(0) as u64, 0)).1 += block.n as u64;
             return;
         }
-        // (after a pause, on the frame where the playback goes on: what
-        // the rounding of times put a frame or two off, put right, the
-        // sound broken there anyway)
-        let mut skip = 0;
-        if let Some(pause) = w.pause.take() {
-            w.pauses.push(pause);
-            if let Some(p) = block.pos {
-                if p > *next {
-                    let gap = (p - *next) as usize;
-                    let zero = [0f32; JITTER as usize + 1];
-                    if w.write(&zero[..gap], &zero[..gap]).is_err() {
-                        return;
-                    }
-                    *next = p;
-                    self.status.recorded.fetch_add(gap as u64, Ordering::Relaxed);
-                } else {
-                    skip = ((*next - p) as usize).min(block.n);
-                }
+        let pause = w.pause.take();
+        if let Some((at, n)) = pause {
+            // (where the last one was: the same one)
+            match w.pauses.last_mut() {
+                Some(last) if last.0.abs_diff(at) <= jitter as u64 => last.1 += n,
+                _ => w.pauses.push((at, n)),
             }
+        }
+        let behind = w.behind as i64;
+        if off > behind + jitter {
+            // The output fell behind (interrupted: an underrun): what is
+            // heard goes on from `pos`, later than thought.  What the input
+            // got meanwhile, heard along with nothing, is in the take from
+            // there on: as much of what comes next is left out, for the
+            // take to be where it is played again
+            let more = (off - behind) as u64;
+            match w.pauses.last_mut() {
+                Some(last) if pause.is_some() || behind > 0 => last.1 += more,
+                _ => w.pauses.push((pos, more)),
+            }
+        } else if off < -jitter {
+            // Frames of the input lost (the disk too slow, the input
+            // interrupted)
+            w.pauses.push(((*next as i64 + w.shift).max(0) as u64, -off as u64));
+        }
+        // (then on its frame, to the frame: the sound is broken there
+        // anyway)
+        let mut skip = 0;
+        if pause.is_some() || behind > 0 || off.abs() > jitter {
+            let mut gap = (-off).max(0) as usize;
+            self.status.recorded.fetch_add(gap as u64, Ordering::Relaxed);
+            *next += gap as u64;
+            let zero = [0f32; BLOCK_FRAMES];
+            while gap > 0 {
+                let n = gap.min(BLOCK_FRAMES);
+                if w.write(&zero[..n], &zero[..n]).is_err() {
+                    return;
+                }
+                gap -= n;
+            }
+            skip = (off.max(0) as usize).min(block.n);
+            w.behind = off.max(0) as u64 - skip as u64;
+            w.slide = JITTER * times;       // (as at a take's start)
+        } else {
+            w.shift -= off;
+            if w.frames > 0 {
+                w.slide = off.unsigned_abs();
+            }
+            self.status.take_start.store((w.start as i64 + w.shift).max(0) as u64 + 1,
+                                         Ordering::Relaxed);
         }
         let n = block.n - skip;
         if w.write(&block.l[skip..block.n], &block.r[skip..block.n]).is_err() {
@@ -572,12 +679,23 @@ struct TakeWriter {
     stereo: bool,
     rate: u32,
     start: u64,
+    /// How far the times blocks are placed by slid since `start` (see
+    /// Take), and by how much at the last block
+    shift: i64,
+    slide: u64,
+    /// The last block's frames (what it slid by was over them)
+    last_n: usize,
     frames: u64,
     buf: Vec<u8>,
     samples: Vec<i32>,
     /// A pause under way (see Writer::handle), and those over
     pause: Option<(u64, u64)>,
     pauses: Vec<(u64, u64)>,
+    /// The stretch of playback it is in (see heard.rs)
+    leg: u64,
+    /// Frames of the input still to leave out, the output having fallen
+    /// behind (see Writer::handle)
+    behind: u64,
     /// The thread bringing the file to the disk (see Syncer); None once
     /// told to end
     syncer: Option<Syncer>,
@@ -638,8 +756,11 @@ impl TakeWriter {
         let ch: u16 = if stereo { 2 } else { 1 };
         let mut w = TakeWriter { file: Box::new(BufWriter::with_capacity(1 << 20, file)),
                                  is_flac: flac, flac: std::ptr::null_mut(), path: path.to_path_buf(), stereo,
-                                 rate, start, frames: 0, buf: Vec::new(), samples: Vec::new(),
-                                 pause: None, pauses: Vec::new(), syncer: Some(syncer),
+                                 rate, start, shift: 0,
+                                 // (it may slide already)
+                                 slide: JITTER * tolerance(rate, 0), last_n: 0, frames: 0, buf: Vec::new(), samples: Vec::new(),
+                                 pause: None, pauses: Vec::new(), leg: 0, behind: 0,
+                                 syncer: Some(syncer),
                                  failed: None };
         if flac {
             unsafe {
@@ -771,6 +892,7 @@ impl TakeWriter {
         drop(self.syncer.take());
         // (a pause the take ended in is no pause within it)
         Ok(Take { path: std::mem::take(&mut self.path), start: self.start,
+                  shift: self.shift,
                   frames: self.frames, pauses: std::mem::take(&mut self.pauses),
                   error: self.failed.take() })
     }

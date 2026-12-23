@@ -37,7 +37,8 @@ class ValueAdjustMode(Mode):
         self.low, self.high, self.step, self.unit = low, high, step, unit
         self.describe = describe or (lambda v: f"{self._text(v)}{unit}")
         self.start = self.value = get()
-        self.field = LineEdit(self._text(self.value))
+        self.field = LineEdit()
+        self.field.offer(self._text(self.value))
         self.edited = False
 
     def _text(self, value: float) -> str:
@@ -110,7 +111,7 @@ class ValueAdjustMode(Mode):
         value = min(self.high, max(self.low, value))
         self.apply(value)
         self.value = self.get()
-        self.field.set(self._text(self.value))
+        self.field.offer(self._text(self.value))
         self.edited = False
         self.interface.status_message = f"{self.label} {self.describe(self.value)}"
         return True

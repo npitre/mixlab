@@ -25,7 +25,7 @@ LineEdit is a line of text being typed, with its typing position.
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .terminal import char_width as get_cwidth
+from .terminal import char_width as get_cwidth, text_width
 
 Fragment = Tuple[str, str]           # (style, text)
 Line = List[Fragment]
@@ -173,6 +173,33 @@ class Page:
                 region.through = self.through - start
             regions.append(region)
         return View(regions)
+
+
+def fit(text: str, width: int) -> str:
+    """A text on width columns at most: too long, its middle gives way to
+    "\u2026" (the end of a name or of a path tells it from the others as
+    much as its start)"""
+    if text_width(text) <= width:
+        return text
+    if width <= 1:
+        return "\u2026"[:max(0, width)]
+    first, last = width // 2, width - 1 - width // 2
+    head = tail = ""
+    for ch in text:
+        if text_width(head + ch) > first:
+            break
+        head += ch
+    for ch in reversed(text):
+        if text_width(ch + tail) > last:
+            break
+        tail = ch + tail
+    return head + "\u2026" + tail
+
+
+def column(text: str, width: int) -> str:
+    """A text in a column: fit, then filled with spaces"""
+    text = fit(text, width)
+    return text + " " * (width - text_width(text))
 
 
 def _merge(chars) -> Line:
@@ -359,6 +386,8 @@ class LineEdit:
     def __init__(self, text: str = ""):
         self._text = text
         self.cursor_position = len(text)
+        # A value offered (offer): the first character typed replaces it
+        self.offered = False
         self.on_change: List[Callable[['LineEdit'], None]] = []
 
     @property
@@ -381,14 +410,24 @@ class LineEdit:
     def set(self, value: str):
         """A new text, typed on at its end"""
         self.cursor_position = len(value)
+        self.offered = False
         self._set(value)
 
+    def offer(self, value: str):
+        """A value to keep, or to type another in its place: typing starts
+        afresh, unless it is edited first (a move in it, Backspace)"""
+        self.set(value)
+        self.offered = True
+
     def insert_text(self, text: str):
+        if self.offered:
+            self._text, self.cursor_position, self.offered = "", 0, False
         p = self.cursor_position
         self.cursor_position = p + len(text)
         self._set(self._text[:p] + text + self._text[p:])
 
     def delete_before_cursor(self, count: int = 1) -> str:
+        self.offered = False
         p = self.cursor_position
         count = min(count, p)
         if not count:
@@ -399,6 +438,7 @@ class LineEdit:
         return gone
 
     def delete(self, count: int = 1) -> str:
+        self.offered = False
         p = self.cursor_position
         gone = self._text[p:p + count]
         if gone:
@@ -406,6 +446,7 @@ class LineEdit:
         return gone
 
     def move(self, delta: int):
+        self.offered = False
         self.cursor_position = max(0, min(len(self._text), self.cursor_position + delta))
 
     def line(self, prompt: str = "", style: str = "") -> Tuple[Line, int]:

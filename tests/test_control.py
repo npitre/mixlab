@@ -405,7 +405,7 @@ def test_a_remote_panic_stops_everything(ui):
     assert server.handle({'op': 'panic', 'who': 'Claude'}) is True
     assert not ui.controller.is_playing and not mon.monitor
     assert ui.status_message == ("Claude: Stopped: playback, monitoring of Tone A monitor "
-                                 "(Ctrl+Z: back on, muted)")
+                                 "(Ctrl+Z: back on)")
 
 
 def test_a_request_begun_when_its_time_runs_out_is_waited_for(ui, monkeypatch):

@@ -33,11 +33,12 @@ Each project is a starting mix, not a finished one:
 - The tracks are panned as the band stood, roughly.
 - A high-pass filter cleans the low end of everything but the kick and
   the bass.  Lead vocals go through a compressor.
-- The drums go through a drum bus with gentle compression.  A reverb bus
-  gets a share of the vocals, the snare and the instruments through
-  sends.
-- Markers are placed where the lead vocal comes in and at the
-  instrumental breaks.
+- The drums, where there are any, go through a drum bus with gentle
+  compression.  A reverb bus gets a share of the vocals, the snare and
+  the instruments through sends.
+- In the four studio recordings, markers are placed where the vocals
+  come in and where the outro starts, and in `bosnian-rainbows` at the
+  instrumental breaks too.
 - Each mix sits at about -16 LUFS, under the master limiter.
 
 The compressors are SC4 and the reverb is Zita-Rev1, from the
@@ -54,6 +55,8 @@ A few things come from the recordings themselves:
   archive are silent, and left out.
 - In `leftover-salmon`, each singer had two microphones.  The project
   plays one and keeps the other muted, to compare them.
+- In `nicki-bluhm`, the two room microphones are muted: unmute them to
+  hear what they add.
 
 ## Live recordings, and their bleed
 
@@ -94,7 +97,7 @@ where the band is loud.
 
 These multitracks are for educational, non-commercial use only: mixing
 practice, classroom use and the like.  They are not part of MixLab and
-are not covered by its licence.  The terms are set by the library and
+are not covered by its license.  The terms are set by the library and
 its contributors; see the library's
 [FAQ](https://cambridge-mt.com/ms3/mtk-faq/) and the `Readme.txt` that
 comes with each archive.

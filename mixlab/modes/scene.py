@@ -192,7 +192,7 @@ class SceneScreen(Mode):
     Key bindings:
     - Up/Down: select a line
     - on the name: Enter renames the scene
-    - on a ramp: i inner, o outer, p/Enter duration (empty: the default)
+    - on a ramp: i inner, o outer, Enter duration (empty: the default)
     - on a value: Enter adjusts or types it (heard at the current
       position when within one of the scene's uses), d d removes it
     - Left/ESC: back to the scenes
@@ -331,7 +331,7 @@ class SceneScreen(Mode):
         self.interface.prompt_text(
             f"{which.capitalize()} ramp of the scene {self.scene.name} in seconds (empty: the default)",
             submit, initial="" if ramp.duration is None else f"{ramp.duration:g}", prompt="Ramp: ",
-            validate=validate)
+            validate=validate, value=True)
         return True
 
     def _delete(self) -> bool:

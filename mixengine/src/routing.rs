@@ -139,11 +139,25 @@ pub struct Routing {
     pub(crate) out_late: Vec<Ring>,
     /// Each node's sends
     pub(crate) node_sends: Vec<Vec<usize>>,
+    /// The buses each node feeds (in `order`): one entry per input of
+    /// theirs it gives (its output, each send), see Mixer::render
+    pub(crate) consumers: Vec<Vec<usize>>,
+    /// Each bus's inputs still to come in the block being mixed (see
+    /// Mixer::render)
+    pub(crate) pending: Vec<std::sync::atomic::AtomicU32>,
+    /// The buses ready in that block, in the order they got ready (bus +
+    /// 1; 0: a slot taken, not written yet), and the next slot to take
+    pub(crate) ready: Vec<std::sync::atomic::AtomicU32>,
+    pub(crate) ready_end: std::sync::atomic::AtomicUsize,
     pub(crate) lead: Vec<usize>,
     pub(crate) start: Vec<i64>,
     pub(crate) join: Vec<i64>,
     /// Each node's latency, as `time` had it
     pub(crate) latency: Vec<usize>,
+    /// Each send's latency before it, as `time` had it
+    before: Vec<usize>,
+    /// Whether `time` ran (else its results are not there yet)
+    timed: bool,
     pub(crate) out_delay: Vec<usize>,
     pub(crate) send_delay: Vec<usize>,
     /// The delay lines (see with_rings): the nodes with sends', the sends'
@@ -255,14 +269,26 @@ impl Routing {
                 node_sends[t.node].push(k);
             }
         }
+        let mut consumers = vec![Vec::new(); nodes];
+        for b in (0..buses).filter(|&b| !fed_by_mix[b]) {
+            for input in &inputs[b] {
+                let node = match *input { Input::Out(m) => m, Input::Send(k) => sends[k].node };
+                if node < nodes {
+                    consumers[node].push(b);
+                }
+            }
+        }
+        let pending = (0..buses).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+        let ready = (0..buses).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
         let k = sends.len();
         let out_early = vec![0; outs.len()];
         Ok(Routing { track_out, bus_out, sends, order, after, out_early, inputs, top, outs,
                      out_bufs: Vec::new(),
                      out_late: Vec::new(),
-                     node_sends,
+                     node_sends, consumers, pending, ready,
+                     ready_end: std::sync::atomic::AtomicUsize::new(0),
                      lead: vec![0; nodes], start: vec![0; nodes], join: vec![0; nodes],
-                     latency: vec![0; nodes],
+                     latency: vec![0; nodes], before: vec![0; k], timed: false,
                      out_delay: vec![0; nodes], send_delay: vec![0; k],
                      out_ring: Vec::new(), send_ring: Vec::new(), solo_ring: None })
     }
@@ -316,6 +342,17 @@ impl Routing {
     /// gives as it does, so late against the mix (`out_early`).
     pub(crate) fn time(&mut self, latency: &dyn Fn(usize) -> usize,
                        before: &dyn Fn(&SendRoute) -> usize) {
+        // (called every block: nothing to do unless a latency changed)
+        let same = self.timed
+            && (0..self.latency.len()).all(|node| latency(node) == self.latency[node])
+            && (0..self.sends.len()).all(|k| before(&self.sends[k]) == self.before[k]);
+        if same {
+            return;
+        }
+        self.timed = true;
+        for k in 0..self.sends.len() {
+            self.before[k] = before(&self.sends[k]);
+        }
         let tracks = self.tracks();
         for &b in &self.after {
             let node = tracks + b;
@@ -335,9 +372,10 @@ impl Routing {
             Dest::Bus(b) => ((rt.lead[tracks + b] + latency(tracks + b)) as i64,
                              rt.start[tracks + b]),
         };
-        let nodes: Vec<usize> = self.order.iter().rev().map(|&b| tracks + b)
-            .chain(0..tracks).collect();
-        for node in nodes {
+        // (the buses in reverse order, then the tracks)
+        let buses = self.order.len();
+        for i in 0..buses + tracks {
+            let node = if i < buses { tracks + self.order[buses - 1 - i] } else { i - buses };
             self.latency[node] = latency(node);
             let l = latency(node) as i64;
             let (into, from) = input(self, self.dest(node));
@@ -387,4 +425,37 @@ pub fn sends_of<'a>(nodes: impl Iterator<Item = &'a [effects::EffectSpec]>) -> V
             _ => None,
         }))
         .collect()
+}
+
+/// Each bus's channels in: 1 when everything it sums is mono (a mono
+/// track cut into pieces: its effects then run as the track's did, on
+/// one channel, until its pan makes it stereo), else 2; a bus summing
+/// nothing, 2.  `tracks`: each track's channels and effects; the buses
+/// in `order`, so that what feeds one is known before it.
+pub fn bus_channels(rt: &Routing, tracks: &[(usize, &[effects::EffectSpec])],
+                    buses: &[&[effects::EffectSpec]]) -> Vec<usize> {
+    let nt = tracks.len();
+    let mut ch = vec![2; buses.len()];
+    // (the channels at the end of a node's first `end` effects; None: all)
+    let at = |node: usize, end: Option<usize>, ch: &[usize]| -> usize {
+        let (fx, inp) = if node < nt { (tracks[node].1, tracks[node].0) }
+                        else { (buses[node - nt], ch[node - nt]) };
+        let fx = match end { Some(e) => &fx[..e.min(fx.len())], None => fx };
+        effects::chain_channels(fx, inp)
+    };
+    for &b in &rt.order {
+        let inputs = &rt.inputs[b];
+        if inputs.is_empty() {
+            continue;
+        }
+        let mono = inputs.iter().all(|input| match *input {
+            Input::Out(m) => at(m, None, &ch) == 1,
+            Input::Send(k) => {
+                let s = &rt.sends[k];
+                s.node != MASTER && at(s.node, Some(s.fx), &ch) == 1
+            }
+        });
+        ch[b] = if mono { 1 } else { 2 };
+    }
+    ch
 }

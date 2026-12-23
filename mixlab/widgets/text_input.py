@@ -28,7 +28,10 @@ class TextInputMode(Mode):
     def __init__(self, interface: 'MixLabInterface', title: str,
                  on_submit: Callable[[str], None], initial: str = "",
                  prompt: str = "> ", validate: Optional[Callable[[str], Optional[str]]] = None,
-                 on_cancel: Optional[Callable[[], None]] = None):
+                 on_cancel: Optional[Callable[[], None]] = None, value: bool = False):
+        # A value (a number, a time): typing replaces the one offered; a
+        # name offered is typed on (Ctrl+U clears it)
+        self.value = value
         self.title = title
         self.on_submit = on_submit
         self.on_cancel = on_cancel
@@ -69,6 +72,7 @@ class TextInputMode(Mode):
         return True
 
     def _set_cursor(self, pos):
+        self.buffer.offered = False
         self.buffer.cursor_position = max(0, min(len(self.buffer.text), pos))
         return True
 
@@ -81,7 +85,7 @@ class TextInputMode(Mode):
         return True
 
     def _clear(self):
-        self.buffer.text = ""
+        self.buffer.set("")
         return True
 
     def _submit(self):
@@ -109,5 +113,5 @@ class TextInputMode(Mode):
                              styled('class:error', self.error)], (1, at))])
 
     def on_enter(self):
-        self.buffer.set(self.initial)
+        (self.buffer.offer if self.value else self.buffer.set)(self.initial)
         self.interface.status_message = f"{self.title} - Enter to accept, ESC to cancel"

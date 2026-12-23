@@ -42,16 +42,16 @@ def export(ui):
 
 
 @pytest.mark.parametrize("pcts", [(50.0, 50.0), (100.0, 0.0), (20.0, 70.0)])
-def test_stereo_to_mono_puts_its_mix_of_the_sides_on_both(ui, pcts):
+def test_stereo_to_mono_makes_a_mono_file_of_its_mix_of_the_sides(ui, pcts):
     ui, left, right = ui
     track = ui.project.tracks[0]
     track.effects.insert(0, mono(*pcts))
     ui.controller.reload_tracks()
     x = export(ui)
     want = (left * pcts[0] + right * pcts[1])[SR:2 * SR] / 100
-    # (both sides the same: the track centered; the export's 24 bits)
-    assert np.abs(x[:, 0] - x[:, 1]).max() == 0.0
-    assert np.abs(x[:, 0] - want).max() < 1e-5
+    # (one channel: the track centred, nothing else heard; 24 bits)
+    assert x.ndim == 1
+    assert np.abs(x - want).max() < 1e-5
 
 
 def test_stereo_to_mono_is_offered_saved_and_loaded(ui):
@@ -66,4 +66,5 @@ def test_stereo_to_mono_is_offered_saved_and_loaded(ui):
     # (before the pan, which places what it makes)
     assert ids.index("mono") < ids.index("pan")
     fx = next(e for e in again.tracks[0].effects if e.effect_id == "mono")
-    assert [(p.name, p._base_value) for p in fx.parameters] == [("left-%", 100.0), ("right-%", 25.0)]
+    assert [(p.name, p._base_value) for p in fx.engine_parameters] == [("left-%", 100.0), ("right-%", 25.0)]
+    assert fx.on_parameter is not None and fx.on_parameter._base_value == 1.0

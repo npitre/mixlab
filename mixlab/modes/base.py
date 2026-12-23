@@ -41,6 +41,10 @@ class Mode(ABC):
     handler using an efficient lookup table.
     """
 
+    # Of the keys that work while recording (ModeManager.RECORDING_KEYS),
+    # those that would move the playback here: refused too
+    moves_playback = ()
+
     def __init__(self, interface: 'MixLabInterface'):
         self.interface = interface
         self.name = self.__class__.__name__
@@ -119,6 +123,11 @@ class Mode(ABC):
 
         # Key not handled - forward to global hotkeys
         return False
+
+    def columns(self) -> int:
+        """The terminal's columns, for a screen fitting its rows to them"""
+        size = getattr(self.interface, '_size', None)
+        return size()[0] if size is not None else 80
 
     def gone(self) -> Optional[str]:
         """What this screen shows no longer exists (removed by remote

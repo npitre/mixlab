@@ -9,7 +9,8 @@ from .base import KeyBinding
 from .top import TopView
 from .tuning import LoopTuning
 from ..project import SYSTEM_DEFAULT
-from ..screen import Page
+from ..screen import Page, column, fit
+from ..terminal import text_width
 
 # Seconds a rate note is kept before PipeWire is asked again (see
 # TrackDetails._rate_notes)
@@ -123,7 +124,10 @@ def output_choices(interface: 'MixLabInterface', track) -> list:
     choices = []
     if not track.is_mix and not fed:
         choices.append((mix.name, None))
-        choices += [(b.name, b) for b in project.outputs_for(track)]
+        # (a track made of pieces: its pieces only, anything else would be
+        # hidden there, or taken for one)
+        choices += [(b.name, b) for b in project.outputs_for(track)
+                    if not b.pieced or project.output_of(track) is b]
     devices = [{"name": SYSTEM_DEFAULT, "label": "System default"}] + output_devices()
     device = project.device_of(track)
     if device is not None and all(d["name"] != device for d in devices):
@@ -255,6 +259,8 @@ class TrackDetails:
     - On the offset: Enter types it; f (anywhere on the screen) tunes it
       by ear
     - Enter on mute or solo: toggle it (as m and s anywhere)
+    - Enter on Pieces (a track made of pieces): the list of its pieces
+      (PieceListMode)
     """
 
     # The lines (a bus's: no file, no offset, its sources; the mix
@@ -271,7 +277,7 @@ class TrackDetails:
         # change)
         self.track_index = track_index
         self.selected_idx = 0
-        self._details = (None, "")      # (file, its details), read once
+        self._details = (None, "")      # ((file, times opened again), its details), read once
 
     def _track(self):
         return self.interface.track_by_index(self.track_index)
@@ -283,10 +289,16 @@ class TrackDetails:
         if track is not None and track.is_monitor:
             return self.MONITOR_ROWS
         if track is not None and track.is_bus:
-            # (what lands in it: "source N", a line each, or one saying none)
-            count = max(1, len(bus_sources(self.interface.project, track)))
-            return (("name",) + tuple(f"source {i}" for i in range(count))
-                    + self.BUS_ROWS[1:])
+            # (what lands in it on one line, listed in a screen of their
+            # own: SourceListMode; a track made of pieces, its pieces so
+            # (PieceListMode), its other sources only if it has some, and
+            # folded always)
+            from ..pieces import is_pieced
+            if is_pieced(track):
+                from .source_list import listed_sources
+                others = ("sources",) if listed_sources(self.interface.project, track) else ()
+                return ("name", "pieces") + others + self.BUS_ROWS[1:]
+            return ("name", "sources", "folded") + self.BUS_ROWS[1:]
         return self.ROWS
 
     def _row(self) -> str:
@@ -294,20 +306,18 @@ class TrackDetails:
         self.selected_idx = min(self.selected_idx, len(rows) - 1)
         return rows[self.selected_idx]
 
-    def _source_text(self, track, row: str) -> str:
-        sources = bus_sources(self.interface.project, track)
-        i = int(row.split()[1])
-        if i >= len(sources):
-            return ("nothing yet: send tracks here (their Output line, or :send in their "
-                    "effects)")
-        return source_text(self.interface, sources[i])
-
     def _describe(self, row: str) -> str:
         track = self._track()
         if track is None:
             return "Track not found"
-        if row.startswith("source "):
-            return f"From: {self._source_text(track, row)} - Enter shows its effects"
+        if row == "sources":
+            from .source_list import listed_sources, sources_text
+            text = sources_text(self.interface, track)
+            return f"Sources: {text}" + (" - Enter lists them"
+                                         if listed_sources(self.interface.project, track) else "")
+        if row == "pieces":
+            from .piece_list import pieces_text
+            return f"Pieces: {pieces_text(self.interface, track)} - Enter lists them"
         return {
             "name": f"Name: {track.name} (Enter to rename)",
             "file": f"File: {track.file} ({self._file_details(track)}) - Enter chooses another",
@@ -318,6 +328,8 @@ class TrackDetails:
             "rate": (f"Sample rate: {self.interface.project.sample_rate} Hz"
                      + "".join(f", {n}" for n in self._rate_notes() if n)
                      + " - Enter chooses another"),
+            "folded": (f"Sources shown: {'here only' if track.folded else 'in the tracks view too'}"
+                       " - Enter toggles"),
             "mute": f"Mute: {self._yes_no(track.mute)} - {self.TOGGLE.format(key='m')}",
             "solo": f"Solo: {self._yes_no(track.solo)} - {self.TOGGLE.format(key='s')}",
         }[row]
@@ -350,10 +362,34 @@ class TrackDetails:
     def _yes_no(self, on: bool) -> str:
         return "yes" if on else "no"
 
+    def _plays_text(self, track) -> str:
+        """What a piece, or a track with fades, plays of its file, the
+        fades included: "59:15.700 to 62:46.400 (3:30.700 of the file)",
+        times in the project; "" for any other track"""
+        from ..interface import format_time
+        from ..pieces import file_seconds, heard
+        bounds = heard(self.interface.project, track)
+        if bounds is None:
+            return ""
+        start, end = max(bounds[0], track.offset), bounds[1]
+        length = file_seconds(self.interface.controller._resolve_file(track))
+        if length is not None:
+            end = min(end, track.offset + length)
+        if end == float("inf"):
+            return ""           # (an unknown length: nothing to say)
+        if end <= start:
+            return "nothing of the file"
+        return (f"{format_time(start)} to {format_time(end)} "
+                f"({format_time(end - start)} of the file)")
+
     def _file_details(self, track) -> str:
-        if self._details[0] != track.file:
-            path = self.interface.controller._resolve_file(track)
-            self._details = (track.file, file_details(path))
+        if track.file is None:
+            # (a bus: a track made of pieces had a file a moment ago)
+            return ""
+        ctl = self.interface.controller
+        key = (track.file, ctl.files_reloaded)
+        if self._details[0] != key:
+            self._details = (key, file_details(ctl._resolve_file(track)))
         return self._details[1]
 
     def _edit(self) -> bool:
@@ -371,8 +407,27 @@ class TrackDetails:
             if track is not None:
                 self.interface.switch_monitor(track)
             return True
-        if row.startswith("source "):
-            return self._open_source()
+        if row == "sources":
+            from .source_list import SourceListMode
+            track = self._track()
+            if track is not None:
+                self.interface.mode_manager.push_mode(SourceListMode(self.interface, track))
+            return True
+        if row == "pieces":
+            from .piece_list import PieceListMode
+            track = self._track()
+            if track is not None:
+                self.interface.mode_manager.push_mode(PieceListMode(self.interface, track))
+            return True
+        if row == "folded":
+            track = self._track()
+            if track is not None:
+                track.folded = not track.folded
+                self.interface.project.dirty = True
+                self.interface.row_status(
+                    f"{track.name}: its sources " + ("shown here only" if track.folded
+                                                     else "in the tracks view too"))
+            return True
         if row == "rate":
             from ..commands import choose_sample_rate
             choose_sample_rate(self.interface)
@@ -418,27 +473,6 @@ class TrackDetails:
                                 on_success=chosen, selected=controller._resolve_file(track),
                                 on_cancel=lambda: setattr(self.interface, 'status_message',
                                                           "File unchanged"))
-        return True
-
-    def _open_source(self) -> bool:
-        """Enter on a source: its effects screen (a send selected there)"""
-        from .effect import EffectListMode
-        track = self._track()
-        sources = bus_sources(self.interface.project, track)
-        i = int(self._row().split()[1])
-        if i >= len(sources):
-            self.interface.notice("Nothing goes to this bus yet")
-            return True
-        source, send = sources[i]
-        index = self.interface.index_of_track(source)
-        if index is None:
-            return True
-        screen = EffectListMode(self.interface, index)
-        if send is not None:
-            screen.selected_effect_idx = source.effects.index(send)
-        else:
-            screen.on_output = True
-        self.interface.mode_manager.push_mode(screen)
         return True
 
     def _input_text(self, track) -> str:
@@ -498,7 +532,8 @@ class TrackDetails:
             f"Offset of {track.name} in seconds (positive: it starts later, silence before; "
             "negative: its start is left out; \"12 ms\" works too)",
             submit, initial=f"{track.offset:g}", prompt="Offset: ",
-            validate=lambda t: None if parse_offset(t) is not None else "Seconds, e.g. 0.25, -1.5 or 12 ms")
+            validate=lambda t: None if parse_offset(t) is not None else "Seconds, e.g. 0.25, -1.5 or 12 ms",
+            value=True)
         return True
 
     def _tune_offset(self) -> bool:
@@ -562,25 +597,60 @@ class TrackDetails:
             row("monitor", "Monitor", ("on" if track.monitor else "off")
                 + (f", heard {1000 * late:.0f} ms late" if late is not None else ""),
                 self.TOGGLE.format(key='Shift+M'))
+            if track.monitor and track.mute:
+                page.line("        Muted, it is not heard, but its input stays open: "
+                          "Shift+M closes it")
         if track.is_bus:
             for name in self.rows():
-                if name.startswith("source "):
-                    row(name, "From", self._source_text(track, name), "Enter shows its effects")
+                if name == "pieces":
+                    from .piece_list import pieces_text
+                    row(name, "Pieces", pieces_text(self.interface, track) + " […]",
+                        "Enter lists them")
+                elif name == "sources":
+                    from .source_list import listed_sources, sources_text
+                    listed = listed_sources(self.interface.project, track)
+                    row(name, "Sources", sources_text(self.interface, track)
+                        + (" […]" if listed else ""), "Enter lists them" if listed else "")
+            if "folded" in self.rows():
+                row("folded", "Sources shown", "here only" if track.folded
+                    else "in the tracks view too", "Enter toggles")
         if not track.is_bus and not track.is_monitor:
             row("file", "File", track.file, "Enter chooses another")
             page.line(f"        {self._file_details(track)}")
+            plays = self._plays_text(track)
+            if plays:
+                page.line(f"  Plays: {plays}")
             row("offset", "Offset", offset_text(track.offset), "Enter types it, f tunes it by ear")
         for name, key in (("mute", "m"), ("solo", "s")):
             row(name, name.capitalize(), self._yes_no(getattr(track, name)),
                 self.TOGGLE.format(key=key))
 
 
-def track_title(index: int, track) -> str:
-    """"Track 3 - Bass", "Track 28 - Reverb (bus)": the number is its row's
-    (the mix track: its name)"""
+def track_title(project, track) -> str:
+    """"Track 3 - Bass", "Track 28 - Reverb (bus)", "Track 4 - Vocal (3
+    pieces)": the number is its row's in the tracks view (the mix track:
+    its name; a piece: "Vocal 2, a piece of Track 4 - Vocal"; a folded
+    bus's track: "Kick, in Track 5 - Drums (bus of 3)")"""
     if track.is_mix:
         return track.name
-    return f"Track {index + 1} - {track.name}" + (" (bus)" if track.is_bus else "")
+    number = project.track_number(track)
+    if number is None:
+        bus = project.folded_into(track)
+        from ..pieces import is_pieced
+        inside = "a piece of" if is_pieced(bus) else "in"
+        return f"{track.name}, {inside} {track_title(project, bus)}"
+    return f"Track {number} - {track.name}" + kind_text(project, track)
+
+
+def kind_text(project, track) -> str:
+    """" (bus)", " (3 pieces)", "" for a plain track"""
+    from ..pieces import is_pieced
+    if is_pieced(track):
+        count = sum(1 for t, send in bus_sources(project, track) if send is None)
+        return f" ({count} piece{'s' if count != 1 else ''})"
+    if track.folded:
+        return f" (bus of {len(bus_sources(project, track))})"
+    return " (bus)" if track.is_bus else ""
 
 
 def bus_sources(project, bus) -> list:
@@ -657,7 +727,7 @@ class TracksView(TopView):
     - Shift+Up/Down: move the track in the list (the sound is unchanged)
     - Enter: the track's screen (the track, its meter, its effects)
     - a: add a track, d d: delete it
-    - the top view keys (the key above Enter new marker, Left/Right
+    - the top view keys (the new marker key, Left/Right
       other views) and the global keys
     """
 
@@ -680,6 +750,9 @@ class TracksView(TopView):
             KeyBinding('@rename', lambda k: self._rename_track(), "Rename the track", "Tracks"),
             KeyBinding('@link-track', lambda k: self._link_track(),
                        "Link this track's parameters with another track's (they move together)", "Tracks"),
+            KeyBinding('@duplicate', lambda k: self._duplicate_track(),
+                       "A copy of the track right after it: its file, offset, effects with all "
+                       "their values, and output", "Tracks"),
         ]
 
     def _tracks(self):
@@ -709,20 +782,29 @@ class TracksView(TopView):
         return True
 
     def _move(self, delta: int) -> bool:
-        """Display and file order only: the engine keeps its own order"""
+        """Past the next track shown, its pieces moving with it.  Display
+        and file order only: the engine keeps its own order"""
         track = self._not_mix("moved: it stays first")
         if not track:
             return True
         tracks = self._tracks()
-        i = self.interface.current_track_idx
-        j = i + delta
-        if not 0 <= j < len(tracks):
+        project = self.interface.project
+        shown = [t for t in tracks if project.folded_into(t) is None]
+        j = shown.index(track) + delta if track in shown else -1
+        if not 0 <= j < len(shown):
             self.interface.notice("Already at top" if delta < 0 else "Already at bottom")
             return True
-        tracks[i], tracks[j] = tracks[j], tracks[i]
-        self.interface.current_track_idx = j
-        self.interface.project.dirty = True
-        self.interface.status_message = f"{track.name}: track {j + 1}"
+
+        def group(t):
+            """A track, its pieces before it if it is made of them"""
+            return [p for p in tracks if t.pieced and project.folded_into(p) is t] + [t]
+        moving, other = group(track), group(shown[j])
+        rest = [t for t in tracks if not any(t is m for m in moving)]
+        at = rest.index(other[0]) if delta < 0 else rest.index(other[-1]) + 1
+        tracks[:] = rest[:at] + moving + rest[at:]
+        self.interface.current_track_idx = tracks.index(track)
+        project.dirty = True
+        self.interface.status_message = f"{track.name}: track {project.track_number(track)}"
         return True
 
     def _open_effects(self) -> bool:
@@ -739,17 +821,20 @@ class TracksView(TopView):
         if not self.confirm(('delete', track), f"Delete track {track.name}? Press d again to confirm"):
             return True
         project = self.interface.project
+        # (its pieces, right before it, go with it)
+        index = sum(1 for t in project.tracks[:self.interface.current_track_idx]
+                    if not (track.pieced and project.folded_into(t) is track))
         project.remove_track(track)
         self.interface.controller.remove_track(track)
-        if project.tracks:
-            self.interface.current_track_idx = min(self.interface.current_track_idx,
-                                                   len(project.tracks) - 1)
-            if track.solo:
-                # The solo moves to the track now selected
-                self.interface.controller.solo_track(project.tracks[self.interface.current_track_idx],
-                                                     True)
-        else:
-            self.interface.current_track_idx = self.interface.MIX
+        # The one after it now selected, else the last (of those shown)
+        index = self.interface.next_shown(index)
+        if index is None:
+            index = max((i for i, t in enumerate(project.tracks)
+                         if project.folded_into(t) is None), default=self.interface.MIX)
+        self.interface.current_track_idx = index
+        if track.solo and index != self.interface.MIX:
+            # The solo moves to it
+            self.interface.controller.solo_track(project.tracks[index], True)
         self.interface.status_message = f"Deleted track {track.name}"
         return True
 
@@ -818,6 +903,27 @@ class TracksView(TopView):
                                    validate=lambda t: None if t.strip() else "A name, please")
         return True
 
+    def _duplicate_track(self) -> bool:
+        """:duplicate: a copy of the track after it, as a take is made from
+        the track selected (its effects with all their values, its output),
+        its file and offset too: a cleaned-up version of a recording, say,
+        then given its own file on the File line"""
+        interface = self.interface
+        track = interface._get_current_track()
+        if track is None or track.is_mix or track.is_bus or track.is_monitor or not track.file:
+            interface.notice("Only a track playing a file can be duplicated")
+            return True
+        name = f"{track.name} copy"
+        plan = {"name": name, "source": track, "stem": name + " "}
+        new, note = interface.take_track(plan, track.file, track, fades=True)
+        new.offset = track.offset
+        new.mute = track.mute
+        interface.project.dirty = True
+        interface.controller.add_track(new)
+        interface.select_track(interface.project.tracks.index(new))
+        interface.status_message = f"{name}: a copy of {track.name}{note}"
+        return True
+
     def _link_track(self) -> bool:
         from ..link_ui import link_track
         return link_track(self.interface, self.interface._get_current_track())
@@ -830,43 +936,75 @@ class TracksView(TopView):
     def view(self):
         tracks = self._tracks()
         page = Page()
-        page.line(f"Tracks ({len(tracks)})", style='class:bold')
-        page.line(f"  {'#':>2}  {'Track':<24} {'Volume':>8}  {'Pan':>4}      {'Level':<8}")
-        page.head()
+        shown = [t for t in tracks if self.interface.project.folded_into(t) is None]
         rows = []
         if self.interface.project:
             # The mix track first, without a number
             rows.append((self.interface.MIX, "", self.interface.project.mix_track))
-        rows += [(i, str(i + 1), t) for i, t in enumerate(tracks)]
+        # (the tracks a folded bus gathers: on its screen, not here)
+        project = self.interface.project
+        rows += [(i, str(project.track_number(t)), t) for i, t in enumerate(tracks)
+                 if project.folded_into(t) is None]
         # The take being recorded: where it will go, the input's level
         plan = self.interface.take_row
+
+        def shown_name(track):
+            # (a monitor track: "(off)" after its name when off)
+            off = " (off)" if track.is_monitor and not track.monitor else ""
+            return column(track.name, min(text_width(track.name), 24 - len(off))) + off
+
+        def after(track):
+            """After its meter: what it is, and where it goes, when not
+            the master mix (whose device is in its details, too long a
+            line here)"""
+            usual = track.is_mix or project.output_text(track) == project.mix_track.name
+            return (kind_text(project, track).replace("(", "").replace(")", "")
+                    + ("" if usual else f" to {output_text(self.interface, track)}"))
+
+        names = {id(t): shown_name(t) for _, _, t in rows}
+        ends = {id(t): after(t) for _, _, t in rows}
+        # The columns: names on 24 and meters on 12, less where the
+        # terminal has no room for what follows them: the names on the
+        # longest, then the meters shorter, then none (the level stays)
+        room = self.columns() - 39 - max(map(text_width, ends.values()), default=0)
+        wide = 24 if room >= 24 + 12 else max(
+            [12, *map(text_width, names.values())]
+            + ([min(24, text_width(plan['name']))] if plan is not None else []))
+        bar = min(12, room - wide)
+        if bar < 6:
+            bar = 0
+
+        def level(meter, end=""):
+            """A row's level, its meter and what follows, within the row"""
+            left = self.columns() - 26 - wide
+            if bar and bar + 13 + text_width(end) <= left:
+                return meter.format(width=bar, label=False) + end
+            # (no room for the meter: the level alone)
+            return fit(meter.format(width=1, label=False)[:9] + end, left)
+
+        page.line(f"Tracks ({len(shown)})", style='class:bold')
+        page.line(f"  {'#':>2}  {'Track':<{wide}} {'Volume':>8}  {'Pan':>4}      {'Level':<8}")
+        page.head()
         take_after, take_line = self.interface.take_row_after(), ""
         on_take = self.interface.on_take_row and plan is not None
         if plan is not None:
-            take_line = (f"{'>' if on_take else ' '} rec  {plan['name'][:24]:<24} {'':>8}  {'':>4}     "
-                         f"{self.interface.input_meter.format(width=12, label=False)}"
-                         " recording")
+            take_line = (f"{'>' if on_take else ' '} rec {column(plan['name'], wide)} {'':>8}  {'':>4}     "
+                         + level(self.interface.input_meter, " recording"))
         for i, number, track in rows:
             selected = i == self.interface.current_track_idx and not on_take
             flags = ("M" if track.mute else " ") + ("S" if track.solo else " ")
-            # (a monitor track: "(off)" after its name when off, its meter
-            # the input's)
-            meter, name = self.interface.meter(track), track.name
-            if track.is_monitor:
-                meter = self.interface.input_meter
-                if not track.monitor:
-                    name = name[:24 - len(" (off)")] + " (off)"
-            line = (f"{'>' if selected else ' '} {number:>2}  {name[:24]:<24} "
-                    f"{track.volume:>+6.1f}dB  {format_pan(track.pan):>4}  {flags} "
-                    f"{meter.format(width=12, label=False)}")
+            # (a monitor track: its meter the input's)
+            meter = self.interface.input_meter if track.is_monitor else self.interface.meter(track)
+            end = ends[id(track)]
             if track.is_mix:
-                line += limiter_text(self.interface, track)
-            line += " bus" if track.is_bus else ""
-            # (where a track goes, when not the master mix; the master
-            # mix's device: in its details, too long a line here)
-            project = self.interface.project
-            usual = track.is_mix or project.output_text(track) == project.mix_track.name
-            line += "" if usual else f" to {output_text(self.interface, track)}"
+                limiter = limiter_text(self.interface, track)
+                if text_width(limiter + end) > self.columns() - 35 - wide and " clipped " in limiter:
+                    # (no room for both: the clipping; its screen has all)
+                    limiter = limiter[limiter.index(" clipped "):]
+                end = limiter + end
+            line = (f"{'>' if selected else ' '} {number:>2}  {column(names[id(track)], wide)} "
+                    f"{track.volume:>+6.1f}dB  {format_pan(track.pan):>4}  {flags} "
+                    f"{level(meter, end)}")
             page.line(line, style='class:selected' if selected else '', at=selected)
             if i == take_after:
                 page.line(take_line, style='class:selected' if on_take else '', at=on_take)
@@ -880,8 +1018,12 @@ class TracksView(TopView):
 
     def on_enter(self):
         # (no tracks: the mix track)
-        tracks = self._tracks()
-        self.interface.current_track_idx = min(self.interface.current_track_idx, len(tracks) - 1)
+        self.interface.current_track_idx = min(self.interface.current_track_idx,
+                                               len(self._tracks()) - 1)
+        # (back from a track a folded bus gathers: on its bus)
+        if self.interface.project:
+            self.interface.current_track_idx = self.interface.shown_index(
+                self.interface.current_track_idx)
         # (as the other top views: else the one left still speaks; a
         # project loaded says so after this)
         self.interface.status_message = ("Tracks - Up/Down select a track, Enter its screen, "

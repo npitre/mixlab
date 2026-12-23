@@ -7,7 +7,7 @@ reader or a braille display. It runs in a terminal, on Linux.
 You give it the tracks of a recorded show: one audio file per microphone
 or instrument. You play the show and adjust levels, panning and effects
 while you listen. Every change is heard at once. When the mix is right,
-MixLab writes it to one stereo file: FLAC, WAV, MP3 or Opus.
+MixLab writes it to an audio file: FLAC, WAV, MP3 or Opus.
 
 ## Who it is for
 
@@ -46,13 +46,18 @@ mouse, it may suit you too.
 - Link settings that should move together: two microphones on one
   singer, or two guitars panned left and right as mirrors.
 - Group tracks into buses (all the drums, all the voices) with effects
-  of their own, and share one reverb among many tracks with sends. Any
-  track or bus can also go to headphones of its own, as a musician's cue
-  mix, or to a file of its own (a stem) when exporting.
+  of their own, and share one reverb among many tracks with sends.
+  Tracks and buses can also go to different audio outputs, like a
+  musician's cue mix in headphones, or to files of their own (stems)
+  when exporting.
 - Record overdubs: play along with the show and record a new take on a
   track, placed exactly where it was played. Hear yourself live while
   you play, through the track's effects: a touch of echo on the voice,
   or a heavy autotune.
+- Cut out a cough or a false start, put together the best parts of
+  several takes, or take a verse out of a whole multitrack song at once:
+  each join is a crossfade, fitted for you. The recordings themselves
+  are never changed.
 - Listen closely: repeat the last few seconds while you adjust, slow
   down without changing the pitch, play backward, and place a marker to
   the millisecond by ear. Probe a track anywhere along its effects, as a
@@ -93,13 +98,14 @@ braille display reads the right thing.
 
 ## State of the project
 
-MixLab is used for real mixes, but it is a personal project: one person
-uses it, on Fedora Linux. Expect rough edges.
+MixLab is used for real mixes, but it is a personal project, used so far
+by very few people. Expect rough edges.
 
 - Linux only: it plays through PipeWire.
 - No plugin windows: plugins are set through their parameters, so
   presets that only exist in a plugin's own window are out of reach.
-- Recording is for overdubs: one input at a time, along with the show.
+- Recording takes one input at a time so far, which suits overdubs or a
+  voice alone. Recording a whole band at once could come later.
 - Audio files in and out: FLAC, MP3, Opus or WAV.
 
 ## Requirements
@@ -146,14 +152,21 @@ On other distributions, install the same libraries' development
 packages, and Python's modules from the distribution too, or with
 `pip install -r requirements.txt`.
 
-`make` builds the audio engine. Then install MixLab:
+`make` builds the audio engine. You can then try MixLab right away from
+its source directory, without installing it:
+
+```bash
+./mixlab.py
+```
+
+Or install it:
 
 ```bash
 sudo make install                  # for everyone, in /usr/local
 make install PREFIX=~/.local       # or for yourself only, without root
 ```
 
-Either way, you then start it with the `mixlab` command. Installed in
+Once installed, it starts with the `mixlab` command. Installed in
 `~/.local`, that needs `~/.local/bin` in your PATH (most distributions
 put it there).
 
@@ -165,8 +178,8 @@ installs it.  This needs the packaging tools: `rpm-build` on Fedora,
 
 After updating MixLab, run `make` again, then `make install` as before
 (with `sudo` for an install in /usr/local). `make uninstall` removes the
-installed MixLab, and `make clean` deletes the build files. MixLab also
-runs from its directory without installing it: `./mixlab.py`.
+installed MixLab. `make clean` deletes the build files, and the demos'
+audio if you downloaded it.
 
 Plugins are not required, but highly recommended: without them, MixLab
 has only its built-in effects. See
@@ -192,6 +205,8 @@ it), or with `--output "NAME"` when starting.
 
 ## Where to go next
 
+- [docs/howto/README.md](docs/howto/README.md): lessons, step by step,
+  from playing a song to recording, cutting and comping.
 - [demos/README.md](demos/README.md): six multitrack recordings to try
   MixLab on, from a jazz quartet to a rock band (`make demos` downloads
   them).
@@ -209,5 +224,8 @@ it), or with `--output "NAME"` when starting.
 
 MixLab is free software: you can redistribute it and change it under
 the terms of the GNU General Public License, version 3 or any later
-version (see [COPYING](COPYING)).  The demo projects' audio is not part
-of MixLab: its own terms are in [demos/README.md](demos/README.md).
+version (see [COPYING](COPYING)).  The code of other projects compiled
+into its audio engine is under the MIT license, or one as permissive:
+their notices are in [NOTICES](NOTICES).  The demo projects' audio is
+not part of MixLab: its own terms are in
+[demos/README.md](demos/README.md).

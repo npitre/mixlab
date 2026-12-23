@@ -1,26 +1,29 @@
 //! Decoded-audio cache: rows of pages, decoder scheduling and eviction
 //!
 //! See docs/technical/ENGINE_DESIGN.md, "Disk streaming and cache".  Row r holds page
-//! r (PAGE frames) of every track, in one buffer, planar, each track's
-//! channels at a fixed offset (the stride is the total channel count).
+//! r (PAGE frames) of every track: one entry per channel, naming a page of
+//! the pool, or the shared zero page (silence: a piece's track outside its
+//! window, or a page decoded as pure silence), so that the memory a row
+//! takes is that of the channels that sound in it.
 //!
 //! Sharing with the real-time thread: each row has one atomic `state`
-//! packing the buffer index and the number of tracks decoded.  Workers
-//! publish a buffer for a row, write their tracks' pages into it (disjoint
-//! regions) and increment the count with release ordering.  The real-time
-//! thread loads the state with acquire ordering and reads only complete
-//! rows.  Packing both in one word means a reader can never pair a stale
-//! count with a reused buffer.
+//! packing a generation and the number of tracks decoded.  Workers take
+//! pages for a track, name them in its entries, write them, and increment
+//! the count with release ordering.  The real-time thread loads the state
+//! with acquire ordering and reads only complete rows; reading an entry,
+//! it loads the state again: a row evicted meanwhile (a new generation)
+//! reads as silence, so that a reader can never pair a complete row with
+//! pages taken for its next generation.
 //!
-//! Eviction unlinks a row (state set to "no buffer") and retires its
-//! buffer with the current tick; the real-time thread increments the tick
-//! at the start of every callback, and the buffer is reused only once the
+//! Eviction starts a row's next generation (no track decoded) and retires
+//! its pages with the current tick; the real-time thread increments the
+//! tick at the start of every callback, and a page is reused only once the
 //! tick has advanced by 2, i.e. once any callback that could have loaded
 //! the old state is over.
 
 use std::cell::UnsafeCell;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{JoinHandle, Thread};
 use std::time::Duration;
@@ -31,10 +34,16 @@ use crate::source::Source;
 
 /// Frames per page
 pub const PAGE: usize = 16384;
-const NO_BUF: u32 = u32::MAX;
+/// An entry naming no page (not decoded)
+const NO_PAGE: u32 = u32::MAX;
+/// An entry naming the shared zero page
+const ZERO_PAGE: u32 = u32::MAX - 1;
 
-fn pack(buf: u32, done: u32) -> u64 {
-    (buf as u64) << 32 | done as u64
+/// The shared zero page: every silent page of every row
+static ZEROS: [f32; PAGE] = [0.0; PAGE];
+
+fn pack(generation: u32, done: u32) -> u64 {
+    (generation as u64) << 32 | done as u64
 }
 
 fn unpack(state: u64) -> (u32, u32) {
@@ -70,12 +79,14 @@ impl Layout {
         self.channels.len()
     }
 
+    /// Floats a row takes when every channel sounds in it
     pub fn row_floats(&self) -> usize {
         self.stride * PAGE
     }
 }
 
 struct RowEntry {
+    /// Generation and tracks decoded (pack)
     state: AtomicU64,
     last_used: AtomicU64,
 }
@@ -83,9 +94,17 @@ struct RowEntry {
 /// Cache memory and row table, shared with the real-time thread
 pub struct Cache {
     pub layout: Layout,
+    /// The pool: npages pages of PAGE frames
     mem: Box<[UnsafeCell<f32>]>,
-    nbufs: usize,
+    npages: usize,
     rows: Box<[RowEntry]>,
+    /// Each row's entries: pages[row * stride + channel] (a page of the
+    /// pool, ZERO_PAGE or NO_PAGE)
+    pages: Box<[AtomicU32]>,
+    /// Rows that fit in the pool, each taking as many pages as the most
+    /// any row may need (see Sched::new): what read-ahead, loops and holds
+    /// are measured against
+    capacity: AtomicUsize,
     /// Incremented by the real-time thread at the start of every callback
     pub tick: AtomicU64,
     /// False when no real-time thread runs: retired buffers are free at once
@@ -164,50 +183,82 @@ unsafe impl Send for Cache {}
 /// A complete row, valid until the end of the current callback
 #[derive(Clone, Copy)]
 pub struct Row<'a> {
-    data: &'a [f32],
-    layout: &'a Layout,
+    cache: &'a Cache,
+    r: usize,
+    /// The row's state when found complete
+    state: u64,
 }
 
 impl<'a> Row<'a> {
+    /// The page of channel c of track t
+    fn page(&self, t: usize, c: usize) -> u32 {
+        let layout = &self.cache.layout;
+        let page = self.cache.pages[self.r * layout.stride + layout.offsets[t] + c]
+            .load(Ordering::Acquire);
+        // (evicted since: silence, rather than pages perhaps taken for
+        // its next generation)
+        if self.cache.rows[self.r].state.load(Ordering::Acquire) != self.state {
+            return ZERO_PAGE;
+        }
+        page
+    }
+
     /// Channel c of track t: PAGE frames
     pub fn channel(&self, t: usize, c: usize) -> &'a [f32] {
-        let start = (self.layout.offsets[t] + c) * PAGE;
-        &self.data[start..start + PAGE]
+        match self.page(t, c) {
+            page if page >= ZERO_PAGE => &ZEROS,
+            // Safety: a complete row's pages are not written until retired
+            // and reclaimed, two ticks after its eviction
+            page => unsafe {
+                std::slice::from_raw_parts(self.cache.page_ptr(page) as *const f32, PAGE)
+            },
+        }
+    }
+
+    /// Whether track t is silent in this row (the shared zero page for
+    /// all its channels)
+    pub fn silent(&self, t: usize) -> bool {
+        (0..self.cache.layout.channels[t]).all(|c| self.page(t, c) >= ZERO_PAGE)
     }
 }
 
 impl Cache {
+    /// A cache of about budget_bytes, at least 4 rows of every channel
     pub fn new(layout: Layout, budget_bytes: usize) -> Self {
-        let row_floats = layout.row_floats();
-        let nbufs = (budget_bytes / 4).checked_div(row_floats).map_or(0, |n| n.max(4));
+        let stride = layout.stride;
+        let npages = if stride == 0 { 0 } else { (budget_bytes / 4 / PAGE).max(4 * stride) };
         // Zeroed allocation (calloc): the OS provides the pages lazily, so a
         // large budget costs nothing until used.  UnsafeCell<f32> has the
         // layout of f32.
-        let mem: Box<[f32]> = vec![0f32; nbufs * row_floats].into_boxed_slice();
+        let mem: Box<[f32]> = vec![0f32; npages * PAGE].into_boxed_slice();
         let mem = unsafe { Box::from_raw(Box::into_raw(mem) as *mut [UnsafeCell<f32>]) };
         let rows = (0..layout.rows)
-            .map(|_| RowEntry { state: AtomicU64::new(pack(NO_BUF, 0)), last_used: AtomicU64::new(0) })
+            .map(|_| RowEntry { state: AtomicU64::new(pack(0, 0)), last_used: AtomicU64::new(0) })
             .collect();
-        Cache { layout, mem, nbufs, rows, tick: AtomicU64::new(0), rt_active: AtomicBool::new(false),
-                bell: Bell::new() }
+        let pages = (0..layout.rows * stride).map(|_| AtomicU32::new(NO_PAGE)).collect();
+        let capacity = AtomicUsize::new(npages.checked_div(stride).unwrap_or(0));
+        Cache { layout, mem, npages, rows, pages, capacity, tick: AtomicU64::new(0),
+                rt_active: AtomicBool::new(false), bell: Bell::new() }
     }
 
-    pub fn buffers(&self) -> usize {
-        self.nbufs
+    /// Rows the cache can keep (see capacity)
+    pub fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
+    }
+
+    /// Pages in the pool
+    pub fn pages(&self) -> usize {
+        self.npages
     }
 
     /// The row if every track's page is decoded (real-time safe)
     pub fn complete_row(&self, r: usize) -> Option<Row<'_>> {
         let entry = self.rows.get(r)?;
-        let (buf, done) = unpack(entry.state.load(Ordering::SeqCst));
-        if buf == NO_BUF || done as usize != self.layout.tracks() {
+        let state = entry.state.load(Ordering::SeqCst);
+        if unpack(state).1 as usize != self.layout.tracks() || self.layout.tracks() == 0 {
             return None;
         }
-        let rf = self.layout.row_floats();
-        let start = buf as usize * rf;
-        // Safety: complete rows are not written until retired and reclaimed
-        let data = unsafe { std::slice::from_raw_parts(self.mem_ptr().add(start) as *const f32, rf) };
-        Some(Row { data, layout: &self.layout })
+        Some(Row { cache: self, r, state })
     }
 
     /// Whether every row overlapping frames [start, end) is complete.
@@ -229,8 +280,13 @@ impl Cache {
         }
     }
 
-    fn buf_ptr(&self, buf: u32) -> *mut f32 {
-        unsafe { self.mem_ptr().add(buf as usize * self.layout.row_floats()) }
+    fn page_ptr(&self, page: u32) -> *mut f32 {
+        unsafe { self.mem_ptr().add(page as usize * PAGE) }
+    }
+
+    /// The entry of channel c of track t in row r
+    fn entry(&self, r: usize, t: usize, c: usize) -> &AtomicU32 {
+        &self.pages[r * self.layout.stride + self.layout.offsets[t] + c]
     }
 
     /// The whole memory (a pointer from one element would only cover it)
@@ -358,18 +414,27 @@ type AddRows<'a> = dyn FnMut(&mut Vec<usize>, &mut Vec<bool>, Range<u64>) + 'a;
 pub struct Job {
     pub row: usize,
     pub track: usize,
-    buf: u32,
+    /// The pages it writes, one per channel
+    pages: Vec<u32>,
     source: Box<dyn Source>,
+    /// Whether the page came out pure silence (run_job): its pages then
+    /// go back to the pool, the shared zero page named instead
+    silent: bool,
 }
 
 /// Decoder-side bookkeeping, under the scheduler mutex
 pub struct Sched {
+    /// Each track's window (Source::window): its pages outside it are
+    /// silence, written without a job (a piece's track, between passages)
+    windows: Vec<Option<(u64, u64)>>,
     sources: Vec<Option<Box<dyn Source>>>,
     /// done[row * tracks + track]
     done: Vec<bool>,
     busy: Vec<bool>,
     /// Jobs in progress per row
     writers: Vec<u32>,
+    /// Pages of the pool each row names
+    held: Vec<u32>,
     free: Vec<u32>,
     retired: Vec<(u32, u64)>,
     pub view: View,
@@ -390,17 +455,25 @@ pub struct Sched {
     /// Threads waiting for pages (see Decoders::wait_rows): a page
     /// published is announced only then
     waiting: usize,
+    /// Whether next_job published pages of silence by itself: with no job
+    /// to finish after them, they are announced by its caller (see
+    /// Decoders::next_job)
+    silenced: bool,
 }
 
 impl Sched {
     pub fn new(cache: &Cache, sources: Vec<Box<dyn Source>>, readahead: u64) -> Self {
         let n = cache.layout.rows * cache.layout.tracks();
+        let windows: Vec<Option<(u64, u64)>> = sources.iter().map(|s| s.window()).collect();
+        cache.capacity.store(capacity(cache, &windows), Ordering::Relaxed);
         let mut s = Sched {
+            windows,
             sources: sources.into_iter().map(Some).collect(),
             done: vec![false; n],
             busy: vec![false; n],
             writers: vec![0; cache.layout.rows],
-            free: (0..cache.nbufs as u32).rev().collect(),
+            held: vec![0; cache.layout.rows],
+            free: (0..cache.npages as u32).rev().collect(),
             retired: Vec::new(),
             view: View::default(),
             target_seq: 0,
@@ -413,6 +486,7 @@ impl Sched {
             holds: Vec::new(),
             next_hold: 0,
             waiting: 0,
+            silenced: false,
         };
         s.set_readahead(cache, readahead);
         s
@@ -420,7 +494,7 @@ impl Sched {
 
     /// Set the read-ahead window (frames), at most half the cache
     pub fn set_readahead(&mut self, cache: &Cache, frames: u64) {
-        let max = (cache.nbufs / 2) as u64 * PAGE as u64;
+        let max = (cache.capacity() / 2) as u64 * PAGE as u64;
         self.readahead = frames.min(max).max(PAGE as u64);
     }
 
@@ -447,43 +521,58 @@ impl Sched {
         }
     }
 
-    /// Evict least recently used rows until `want` buffers are free (or
-    /// nothing more can go)
+    /// Evict least recently used rows until `want` pages are free or
+    /// retired (or nothing more can go): rows naming pages of the pool
+    /// only (a silent row costs nothing kept)
     fn evict(&mut self, cache: &Cache, pinned: &[bool], want: usize) {
         let tracks = cache.layout.tracks();
-        let mut candidates: Vec<(u64, usize)> = (0..cache.layout.rows)
-            .filter(|&r| !pinned[r] && self.writers[r] == 0)
-            .filter(|&r| unpack(cache.rows[r].state.load(Ordering::SeqCst)).0 != NO_BUF)
-            .map(|r| (cache.rows[r].last_used.load(Ordering::Relaxed), r))
-            .collect();
-        let need = want.saturating_sub(self.free.len() + self.retired.len());
-        if need == 0 || candidates.is_empty() {
+        let stride = cache.layout.stride;
+        let mut need = want.saturating_sub(self.free.len() + self.retired.len());
+        if need == 0 {
             return;
         }
-        let k = need.min(candidates.len());
-        if k < candidates.len() {
-            candidates.select_nth_unstable(k - 1);
-        }
+        let mut candidates: Vec<(u64, usize)> = (0..cache.layout.rows)
+            .filter(|&r| !pinned[r] && self.writers[r] == 0 && self.held[r] > 0)
+            .map(|r| (cache.rows[r].last_used.load(Ordering::Relaxed), r))
+            .collect();
+        candidates.sort_unstable();
         let tick = cache.tick.load(Ordering::SeqCst);
-        for &(_, r) in &candidates[..k] {
-            let (buf, _) = unpack(cache.rows[r].state.swap(pack(NO_BUF, 0), Ordering::SeqCst));
+        for &(_, r) in &candidates {
+            if need == 0 {
+                break;
+            }
+            // The next generation first: a reader then takes the pages it
+            // may still load for silence (see Row::page)
+            let (generation, _) = unpack(cache.rows[r].state.load(Ordering::SeqCst));
+            cache.rows[r].state.store(pack(generation.wrapping_add(1), 0), Ordering::SeqCst);
+            let at = cache.tick.load(Ordering::SeqCst).max(tick);
+            for e in &cache.pages[r * stride..(r + 1) * stride] {
+                let page = e.swap(NO_PAGE, Ordering::SeqCst);
+                if page < ZERO_PAGE {
+                    self.retired.push((page, at));
+                }
+            }
             self.done[r * tracks..(r + 1) * tracks].fill(false);
-            self.retired.push((buf, cache.tick.load(Ordering::SeqCst).max(tick)));
+            need = need.saturating_sub(self.held[r] as usize);
+            self.held[r] = 0;
             self.evicted += 1;
         }
         self.ring_when_free(cache);
     }
 
-    /// A free buffer, evicting if needed
-    fn alloc(&mut self, cache: &Cache, pinned: &[bool]) -> Option<u32> {
+    /// n free pages, evicting if needed
+    fn alloc(&mut self, cache: &Cache, pinned: &[bool], n: usize) -> Option<Vec<u32>> {
         self.reclaim(cache);
-        if self.free.is_empty() {
+        if self.free.len() < n {
             // Evict in batches: up to 5% of the cache at once
-            let batch = (cache.nbufs / 20).max(1);
+            let batch = (cache.npages / 20).max(n);
             self.evict(cache, pinned, batch);
             self.reclaim(cache);
         }
-        self.free.pop()
+        if self.free.len() < n {
+            return None;
+        }
+        Some(self.free.split_off(self.free.len() - n))
     }
 
     /// The most urgent job, if any can start now
@@ -502,16 +591,30 @@ impl Sched {
                 if self.done[i] || self.busy[i] || self.sources[t].is_none() {
                     continue;
                 }
-                let (mut buf, _) = unpack(cache.rows[r].state.load(Ordering::SeqCst));
-                if buf == NO_BUF {
-                    buf = self.alloc(cache, &pinned)?;
+                let channels = cache.layout.channels[t];
+                if !overlaps(self.windows[t], r) {
+                    // (outside its window: silence, at once, no page taken)
+                    for c in 0..channels {
+                        cache.entry(r, t, c).store(ZERO_PAGE, Ordering::Release);
+                    }
+                    self.done[i] = true;
+                    self.decoded += 1;
+                    self.silenced = true;
+                    cache.rows[r].state.fetch_add(1, Ordering::Release);
+                    continue;
+                }
+                let pages = self.alloc(cache, &pinned, channels)?;
+                if self.held[r] == 0 {
                     cache.rows[r].last_used.store(cache.tick.load(Ordering::Relaxed), Ordering::Relaxed);
-                    cache.rows[r].state.store(pack(buf, 0), Ordering::SeqCst);
+                }
+                self.held[r] += channels as u32;
+                for (c, &page) in pages.iter().enumerate() {
+                    cache.entry(r, t, c).store(page, Ordering::Release);
                 }
                 self.busy[i] = true;
                 self.writers[r] += 1;
                 let source = self.sources[t].take().unwrap();
-                return Some(Job { row: r, track: t, buf, source });
+                return Some(Job { row: r, track: t, pages, source, silent: false });
             }
         }
         None
@@ -524,6 +627,15 @@ impl Sched {
         if let Err(e) = result {
             // The page holds silence; keep playing rather than stall
             self.errors.push(format!("track {} page {}: {}", job.track, job.row, e));
+        }
+        if job.silent {
+            // (its pages back to the pool at once: read by nobody, the
+            // track not done)
+            for (c, &page) in job.pages.iter().enumerate() {
+                cache.entry(job.row, job.track, c).store(ZERO_PAGE, Ordering::Release);
+                self.free.push(page);
+            }
+            self.held[job.row] -= job.pages.len() as u32;
         }
         self.sources[job.track] = Some(job.source);
         self.busy[i] = false;
@@ -538,15 +650,63 @@ impl Sched {
         self.done[r * cache.layout.tracks() + t]
     }
 
-    pub fn free_buffers(&self) -> usize {
+    /// Pages of the pool free (not named by any row, nor retired)
+    pub fn free_pages(&self) -> usize {
         self.free.len()
     }
+
+    /// Pages of the pool the rows name
+    pub fn pages_held(&self) -> usize {
+        self.held.iter().map(|&h| h as usize).sum()
+    }
+}
+
+/// Whether row r overlaps a track's window (no window: everywhere)
+fn overlaps(window: Option<(u64, u64)>, r: usize) -> bool {
+    let first = r as u64 * PAGE as u64;
+    window.map_or(true, |(s, e)| first + PAGE as u64 > s && first < e)
+}
+
+/// Rows the pool holds, each taking the most pages any row may need: the
+/// channels of the tracks whose windows overlap it (a project of pieces
+/// needs far fewer than all its channels in any row)
+fn capacity(cache: &Cache, windows: &[Option<(u64, u64)>]) -> usize {
+    let layout = &cache.layout;
+    if layout.stride == 0 {
+        return 0;
+    }
+    // (counted as differences along the rows: +channels where a window
+    // starts, -channels after it ends)
+    let mut diff = vec![0i64; layout.rows + 1];
+    for (t, w) in windows.iter().enumerate() {
+        let ch = layout.channels[t] as i64;
+        let (a, b) = match *w {
+            None => (0, layout.rows),
+            Some((s, e)) => {
+                let a = (s / PAGE as u64) as usize;
+                let b = (e.div_ceil(PAGE as u64) as usize).min(layout.rows);
+                if a >= b {
+                    continue;
+                }
+                (a, b)
+            }
+        };
+        diff[a] += ch;
+        diff[b] -= ch;
+    }
+    let mut most = 1;
+    let mut at = 0;
+    for d in &diff[..layout.rows] {
+        at += d;
+        most = most.max(at as usize);
+    }
+    (cache.npages / most).max(1)
 }
 
 /// Rows that may be kept from eviction at once (wanted_rows): 3/4 of the
 /// cache, so that a quarter can always be evicted to decode into
 fn max_pinned(cache: &Cache) -> usize {
-    (cache.buffers() * 3 / 4).max(1)
+    (cache.capacity() * 3 / 4).max(1)
 }
 
 /// The rows overlapping frames [start, end), within the project
@@ -664,16 +824,8 @@ fn run_job_caught(cache: &Cache, job: &mut Job) -> Result<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(cache, job)))
         .unwrap_or_else(|panic| {
             // (the page silent: a panic may have left it half written, or
-            // holding what the buffer held before)
-            let layout = &cache.layout;
-            let base = cache.buf_ptr(job.buf);
-            for c in 0..layout.channels[job.track] {
-                // Safety: this job's own region, as run_job writes it
-                unsafe {
-                    std::slice::from_raw_parts_mut(
-                        base.add((layout.offsets[job.track] + c) * PAGE), PAGE).fill(0.0);
-                }
-            }
+            // holding what the pages held before)
+            job.silent = true;
             let why = panic.downcast_ref::<&str>().map(|s| s.to_string())
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "a panic".into());
@@ -682,15 +834,10 @@ fn run_job_caught(cache: &Cache, job: &mut Job) -> Result<()> {
 }
 
 pub fn run_job(cache: &Cache, job: &mut Job) -> Result<()> {
-    let layout = &cache.layout;
-    let channels = layout.channels[job.track];
-    let base = cache.buf_ptr(job.buf);
-    // Safety: this region (the track's channels in this row's buffer) is
-    // written by this job only, and read by nobody until the row completes
-    let mut dest: Vec<&mut [f32]> = (0..channels)
-        .map(|c| unsafe {
-            std::slice::from_raw_parts_mut(base.add((layout.offsets[job.track] + c) * PAGE), PAGE)
-        })
+    // Safety: these pages are written by this job only, and read by nobody
+    // until the row completes
+    let mut dest: Vec<&mut [f32]> = job.pages.iter()
+        .map(|&page| unsafe { std::slice::from_raw_parts_mut(cache.page_ptr(page), PAGE) })
         .collect();
     let first = job.row as u64 * PAGE as u64;
     let mut got = 0;
@@ -718,6 +865,8 @@ pub fn run_job(cache: &Cache, job: &mut Job) -> Result<()> {
     for d in dest.iter_mut() {
         d[got..].fill(0.0);
     }
+    // (pure silence: the shared zero page instead, see Sched::finish)
+    job.silent = dest.iter().all(|d| d.iter().all(|&v| v == 0.0));
     result
 }
 
@@ -833,11 +982,21 @@ impl Decoders {
         s.view.behind = self.reads_behind.load(Ordering::Relaxed);
     }
 
+    /// The next job (Sched::next_job), who waits for a page told of the
+    /// silent ones done on the way
+    fn next_job(&self, s: &mut Sched) -> Option<Job> {
+        let job = s.next_job(&self.cache);
+        if std::mem::take(&mut s.silenced) && s.waiting > 0 {
+            self.decoded.notify_all();
+        }
+        job
+    }
+
     /// Run one job on the calling thread; false if there was none (tests)
     pub fn run_one(&self) -> bool {
         let mut s = self.lock();
         self.refresh(&mut s);
-        let Some(mut job) = s.next_job(&self.cache) else { return false };
+        let Some(mut job) = self.next_job(&mut s) else { return false };
         drop(s);
         let r = run_job_caught(&self.cache, &mut job);
         let mut s = self.lock();
@@ -890,7 +1049,7 @@ impl Decoders {
                 return;
             }
             self.refresh(&mut s);
-            match s.next_job(&self.cache) {
+            match self.next_job(&mut s) {
                 Some(mut job) => {
                     self.wake.notify_one();
                     drop(s);
@@ -1174,7 +1333,7 @@ mod tests {
     fn eviction_keeps_budget_pins_and_recent_rows() {
         let (d, counters) = setup(&[1, 2], 400 * PAGE as u64, 30, 4);
         let cache = d.cache.clone();
-        assert_eq!(cache.buffers(), 30);
+        assert_eq!(cache.capacity(), 30);
         // Loop region of rows 0-2, then play far away
         d.lock().view.looping = Some((0, 3 * PAGE as u64));
         d.run_all();
@@ -1189,10 +1348,7 @@ mod tests {
             d.lock().view.pins = vec![(0, 3 * PAGE as u64)];
             d.run_all();
             let s = d.lock();
-            let used = (0..cache.layout.rows)
-                .filter(|&r| unpack(cache.rows[r].state.load(Ordering::SeqCst)).0 != NO_BUF)
-                .count();
-            assert!(used <= 30);
+            assert!(s.pages_held() <= cache.pages());
             drop(s);
             // Pinned rows survive
             assert!(cache.ready(0, 3 * PAGE as u64), "loop rows evicted at {p}");
@@ -1265,6 +1421,91 @@ mod tests {
         d.stop_workers(workers);
     }
 
+    fn zeros(_c: usize, _n: u64) -> f32 {
+        0.0
+    }
+
+    #[test]
+    fn silent_pages_take_no_memory() {
+        // Three pieces, windowed one after the other, and a silent file:
+        // every row takes the pages of one piece only, the shared zero
+        // page for the rest
+        let page = PAGE as u64;
+        let frames = 30 * page;
+        let mut sources: Vec<Box<dyn Source>> = (0..3u64)
+            .map(|i| {
+                let s = SynthSource::new(2, 48000, frames, ramp);
+                Box::new(crate::source::OffsetSource::new(Box::new(s), 0)
+                    .with_window(Some((10 * i * page, 10 * (i + 1) * page)))) as Box<dyn Source>
+            })
+            .collect();
+        sources.push(Box::new(SynthSource::new(1, 48000, frames, zeros)));
+        let layout = Layout::new(vec![2, 2, 2, 1], frames);
+        // (room for 10 rows of every channel: 30 rows of one piece)
+        let cache = Arc::new(Cache::new(layout, 10 * 7 * PAGE * 4));
+        let d = Decoders::new(cache.clone(), sources, 10 * page, Arc::new(AtomicU64::new(0)));
+        // (the silent file has no window: its channel counted everywhere)
+        assert_eq!(cache.capacity(), 23, "70 pages, 3 a row at most");
+        d.run_all();
+        assert!(cache.ready(0, 10 * page));
+        assert_eq!(d.lock().pages_held(), 10 * 2);
+        let row = cache.complete_row(5).unwrap();
+        assert!(!row.silent(0) && row.silent(1) && row.silent(2) && row.silent(3));
+        assert_eq!(row.channel(0, 1)[3], ramp(1, 5 * page + 3));
+        assert!(row.channel(3, 0).iter().all(|&v| v == 0.0));
+        // Played through, the whole project fits: nothing evicted
+        for p in 1..30 {
+            d.playhead.store(p * page, Ordering::Relaxed);
+            d.run_all();
+        }
+        assert!(cache.ready(0, frames));
+        let s = d.lock();
+        assert_eq!((s.pages_held(), s.evicted), (60, 0));
+    }
+
+    #[test]
+    fn a_wait_for_a_row_of_silence_ends_as_it_is_done() {
+        // Rows outside every window are done without a job: nothing else
+        // to decode, who waits for one is still woken
+        let page = PAGE as u64;
+        let source = Box::new(crate::source::OffsetSource::new(
+            Box::new(SynthSource::new(1, 48000, 40 * page, ramp)), 0)
+            .with_window(Some((0, page)))) as Box<dyn Source>;
+        let cache = Arc::new(Cache::new(Layout::new(vec![1], 40 * page), 20 * PAGE * 4));
+        let d = Decoders::new(cache.clone(), vec![source], 2 * page, Arc::new(AtomicU64::new(0)));
+        d.run_all();
+        let _hold = d.hold(30 * page, 31 * page).unwrap();
+        assert!(cache.complete_row(30).is_none());
+        let (waiter, seen) = (d.clone(), cache.clone());
+        let t0 = std::time::Instant::now();
+        let wait = std::thread::spawn(move || {
+            waiter.wait_rows(Duration::from_secs(4), |_| seen.complete_row(30).is_some())
+        });
+        while d.lock().waiting == 0 {
+            std::thread::yield_now();
+        }
+        d.run_all();        // (as a worker: the row done, no job found)
+        assert!(cache.complete_row(30).is_some());
+        assert!(wait.join().unwrap());
+        assert!(t0.elapsed() < Duration::from_secs(2), "slept until its timeout");
+    }
+
+    #[test]
+    fn a_row_evicted_while_read_reads_as_silence() {
+        let (d, _) = setup(&[1], 20 * PAGE as u64, 4, 1);
+        let cache = d.cache.clone();
+        d.run_all();
+        let row = cache.complete_row(0).unwrap();
+        assert_eq!(row.channel(0, 0)[1], ramp(0, 1));
+        let mut s = d.lock();
+        let pinned = vec![false; cache.layout.rows];
+        s.evict(&cache, &pinned, cache.pages());
+        assert!(cache.complete_row(0).is_none());
+        assert_eq!(s.pages_held(), 0);
+        assert!(row.channel(0, 0).iter().all(|&v| v == 0.0));
+        assert!(row.silent(0));
+    }
+
     /// A source whose reads panic (a decoder's bug)
     struct Panicking;
 
@@ -1287,11 +1528,10 @@ mod tests {
         let layout = Layout::new(vec![1, 1], 100 * PAGE as u64);
         let budget = 20 * layout.row_floats() * 4;
         let cache = Arc::new(Cache::new(layout, budget));
-        // (buffers that held pages before: what a panic leaves must not
+        // (pages that held sound before: what a panic leaves must not
         // show through)
-        for b in 0..cache.buffers() {
-            let rf = cache.layout.row_floats();
-            unsafe { std::slice::from_raw_parts_mut(cache.buf_ptr(b as u32), rf).fill(0.5) };
+        for page in 0..cache.pages() {
+            unsafe { std::slice::from_raw_parts_mut(cache.page_ptr(page as u32), PAGE).fill(0.5) };
         }
         let d = Decoders::new(cache, vec![synth, Box::new(Panicking)], 4 * PAGE as u64,
                               Arc::new(AtomicU64::new(0)));

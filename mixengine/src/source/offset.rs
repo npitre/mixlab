@@ -10,13 +10,30 @@ use crate::error::Result;
 pub struct OffsetSource {
     inner: Box<dyn Source>,
     offset: i64,
+    /// Where the source is heard at all, in the shifted frames (see
+    /// TrackSpec::window): silence outside, the file not read
+    window: Option<(u64, u64)>,
     /// Position in the shifted frames
     pos: u64,
 }
 
 impl OffsetSource {
     pub fn new(inner: Box<dyn Source>, offset: i64) -> Self {
-        OffsetSource { inner, offset, pos: 0 }
+        OffsetSource { inner, offset, window: None, pos: 0 }
+    }
+
+    /// Heard only within [start, end) (shifted frames): silence before,
+    /// nothing after (its length ends there), the file not read outside
+    pub fn with_window(mut self, window: Option<(u64, u64)>) -> Self {
+        self.window = window;
+        self
+    }
+
+    /// The first frame read from the file: where it starts (a positive
+    /// offset), or the window, whichever is later
+    fn first(&self) -> u64 {
+        let start = self.offset.max(0) as u64;
+        self.window.map_or(start, |(w, _)| w.max(start))
     }
 
     /// The inner frame of a shifted one (None: before the source starts)
@@ -36,11 +53,16 @@ impl Source for OffsetSource {
     }
 
     fn frames(&self) -> u64 {
-        (self.inner.frames() as i128 + self.offset as i128).max(0) as u64
+        let all = (self.inner.frames() as i128 + self.offset as i128).max(0) as u64;
+        self.window.map_or(all, |(_, end)| all.min(end))
     }
 
     fn position(&self) -> u64 {
         self.pos
+    }
+
+    fn window(&self) -> Option<(u64, u64)> {
+        self.window
     }
 
     fn seek(&mut self, frame: u64) -> Result<()> {
@@ -56,15 +78,19 @@ impl Source for OffsetSource {
     fn read(&mut self, out: &mut [&mut [f32]]) -> Result<usize> {
         let n = out.first().map_or(0, |o| o.len());
         let mut done = 0;
-        // Silence before the source starts (a positive offset)
-        if self.offset > 0 && self.pos < self.offset as u64 {
-            let k = ((self.offset as u64 - self.pos) as usize).min(n);
+        // Silence before the source starts (a positive offset) or before
+        // its window
+        let first = self.first();
+        if self.pos < first {
+            let k = ((first - self.pos) as usize).min(n);
             for o in out.iter_mut() {
                 o[..k].fill(0.0);
             }
             done = k;
             self.pos += k as u64;
         }
+        // (nothing after the window's end: the length ends there)
+        let n = n.min(done + self.frames().saturating_sub(self.pos) as usize);
         if done < n {
             // (where the file is to be read from: a first read comes
             // without a seek, the file at its start)
@@ -72,7 +98,7 @@ impl Source for OffsetSource {
             if self.inner.position() != want {
                 self.inner.seek(want)?;
             }
-            let mut rest: Vec<&mut [f32]> = out.iter_mut().map(|o| &mut o[done..]).collect();
+            let mut rest: Vec<&mut [f32]> = out.iter_mut().map(|o| &mut o[done..n]).collect();
             let got = self.inner.read(&mut rest)?;
             done += got;
             self.pos += got as u64;
@@ -117,6 +143,22 @@ mod tests {
         // A read starting inside the silence, or after it
         assert_eq!(&read_all(&mut s, 20, 20)[10..], &plain[..10]);
         assert_eq!(read_all(&mut s, 50, 10), plain[20..30].to_vec());
+    }
+
+    #[test]
+    fn a_window_is_silence_before_and_the_end_after() {
+        let plain = read_all(&mut *source(100), 0, 100);
+        let mut s = OffsetSource::new(source(100), 10).with_window(Some((30, 70)));
+        assert_eq!(s.frames(), 70);
+        let got = read_all(&mut s, 0, 200);
+        assert_eq!(got.len(), 70);
+        assert!(got[..30].iter().all(|&v| v == 0.0));
+        assert_eq!(&got[30..], &plain[20..60]);
+        assert_eq!(read_all(&mut s, 50, 10), plain[40..50].to_vec());
+        // A window past the file's end: the file's end
+        let mut long = OffsetSource::new(source(100), 0).with_window(Some((0, 500)));
+        assert_eq!(long.frames(), 100);
+        assert_eq!(read_all(&mut long, 0, 200), plain);
     }
 
     #[test]

@@ -126,6 +126,25 @@ class ModeManager:
             if after is not None:
                 after()
 
+    # While recording, the keys that do something: the others are refused, as a
+    # seek, a repeat, or the engine given its tracks again (one added,
+    # moved or deleted, an undo of that) would end the take, and a solo or
+    # the probe change what is played along with.  (No screen has another,
+    # harmful use for them but those of Mode.moves_playback: no value being
+    # adjusted nor text typed, see record_toggle.)
+    RECORDING_KEYS = frozenset({
+        ' ', 'R', '?', 'escape', 'up', 'down', 'left', 'right', 's-left', 's-right',
+        '=', '+', '-', 'j', 'k', 'l', 'm'})
+
+    def _recording(self) -> bool:
+        return getattr(getattr(self.interface, 'controller', None), 'recording', None) is not None
+
+    def _harmless(self, key: str) -> bool:
+        from .keyboard import key_above_enter
+        if self.current_mode is not None and key in self.current_mode.moves_playback:
+            return False
+        return key in self.RECORDING_KEYS or key == key_above_enter()
+
     def _process_key(self, key: str):
         """Process a key through the mode hierarchy
 
@@ -139,6 +158,15 @@ class ModeManager:
         # Ctrl+Space: everything stops, whatever the screen (see panic)
         if key == 'c-@':
             self.interface.panic()
+            return
+        # Recording: only the keys that leave the playback alone
+        if self._recording() and not self._harmless(key):
+            self.interface.notice("Recording: this key does nothing until the take ends "
+                                  "(Shift+R or Space)")
+            return
+        # (its end, from any screen: the help takes every key)
+        if self._recording() and key in (' ', 'R'):
+            self.interface.record_toggle()
             return
         # Intercept '?' for help (unless current mode explicitly handles it)
         if key == '?' and self.current_mode:

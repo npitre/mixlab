@@ -1,6 +1,8 @@
 """The Devices view (docs/technical/DEVICES_DESIGN.md): the machine's outputs and
 inputs from pw-dump, what MixLab does with each"""
 
+import pytest
+
 from mixlab.devices import scan, with_users
 
 # What pw-dump says, cut down: two sinks, a source, their cards, the defaults
@@ -42,6 +44,23 @@ def test_the_devices_as_pipewire_has_them():
         ("running", 48000, 2, "S16LE")
     assert (speakers.card, speakers.card_name, speakers.default) == (3, "Audioengine 2+", True)
     assert not outputs[1].default and inputs[0].default and inputs[0].card == 4
+
+
+def test_the_channels_of_an_input(monkeypatch):
+    """One: a mono take, else a stereo one (see start_recording): the
+    default input's, an output's monitor's, those of an input that only
+    gives their positions; none said: None"""
+    from mixlab import devices as devices_module
+    from mixlab.engine import input_channels
+
+    def source(name, **props):
+        return {"type": "PipeWire:Interface:Node", "info": {"props": {
+            "media.class": "Audio/Source", "node.name": name, **props}}}
+    objects = OBJECTS + [source("line", **{"audio.position": "[ FL, FR ]"}),
+                         source("one", **{"audio.position": "[ MONO ]"}), source("unsaid")]
+    monkeypatch.setattr(devices_module, "pw_objects", lambda: objects)
+    names = ["", "alsa_input.mic", "alsa_output.speakers.monitor", "line", "one", "unsaid", "gone"]
+    assert [input_channels(n) for n in names] == [1, 1, 2, 2, 1, None, None]
 
 
 def test_what_mixlab_does_with_each(ui_dir=None):
@@ -279,7 +298,7 @@ def test_a_device_gone_is_not_acted_on(project_dir, monkeypatch):
         screen.selected_idx = [label for label, *_ in screen.rows()].index("Latency")
         manager.process_key('enter')
         assert ctl.input == "before" and chosen_input() is None
-        assert ui.status_message == "Recording: stop it first"
+        assert ui.status_message.startswith("Recording: ")
         ctl.recording = None
     finally:
         ui.controller.disconnect()
@@ -308,6 +327,26 @@ def test_a_takes_offset_follows_the_lag_of_the_output_heard(monkeypatch):
     assert input_offset("alsa_input.mic") == -1000
     save_input_offset("alsa_input.mic", 0)
     assert input_offset("") == 0
+
+
+def test_a_latency_measured_at_one_rate_holds_at_another(monkeypatch):
+    """A latency is a time: measured in a project at 48 kHz, a take in one
+    at 96 kHz moves by twice the frames (it moved by the same ones: 7.5 ms
+    late, on a real interface)"""
+    from mixlab import devices as devices_module
+    from mixlab.engine import calibrate, calibration, device_lags, save_input_offset, take_offset
+    monkeypatch.setattr(devices_module, "pw_objects", lambda: OBJECTS)
+    save_input_offset("alsa_input.mic", -960, "alsa_output.phones", 48000)
+    assert [take_offset("alsa_input.mic", "alsa_output.phones", rate)
+            for rate in (44100, 48000, 96000)] == [-882, -960, -1920]
+    save_input_offset("alsa_input.mic", -1920, "alsa_output.phones", 96000)
+    assert take_offset("alsa_input.mic", "alsa_output.phones", 48000) == -960
+    # The outputs' lags, each measured in a project at another rate
+    calibrate("alsa_input.mic", "alsa_output.phones", -960, 48000)
+    calibrate("alsa_input.mic", "alsa_output.speakers", -2880, 96000)
+    assert calibration("alsa_input.mic") == {"alsa_output.phones": -960,
+                                             "alsa_output.speakers": -1440}
+    assert device_lags() == {"alsa_output.speakers": 10.0}
 
 
 def test_a_device_plugged_in_or_out_is_said_and_shown(project_dir, monkeypatch):
@@ -470,9 +509,14 @@ def test_an_inputs_latency_measured_on_its_line(project_dir, monkeypatch):
         assert ui.status_message == "USB-C adapter Mono: latency 10.0 ms measured"
         assert ui._seen_seq == ui._status_seq
         result[0] = None
+        monkeypatch.setattr(engine_module, "last_heard_db", -62.4)
+        monkeypatch.setattr(engine_module, "last_drifting", False)
         ui.mode_manager.process_key('enter')
         screen._thread.join()
+        # (the output that played the noise named)
+        label = next(d.label for d in scan(OBJECTS)[0] if d.name == "alsa_output.phones")
         assert ui.status_message.startswith("Nothing matched: ")
+        assert f"is {label} looped back into it" in ui.status_message
         assert ui._seen_seq != ui._status_seq
     finally:
         ui.controller.disconnect()
@@ -536,6 +580,10 @@ def test_why_a_measurement_found_nothing():
     assert not_found_text(-62.4, "next to it").startswith("the input heard almost nothing (-62 dB)")
     assert not_found_text(-20.2, "looped back into it") == (
         "the input heard sound (-20 dB) but not the noise: is it looped back into it?")
+    # The output named, where nothing else says which one played
+    assert not_found_text(-62.4, "looped back into it", output="USB Speakers") == (
+        "the input heard almost nothing (-62 dB): is USB Speakers looped back into it, "
+        "the output's volume up?")
     assert not_found_text(-20.2, "next to it", drifting=True).startswith(
         "it came back, but later or sooner each second")
 
@@ -895,3 +943,201 @@ def test_one_monitor_is_shared_by_its_followers(monkeypatch, tmp_path):
     until(lambda: monitor._process.poll() is not None, "the monitor was not ended")
     until(lambda: devices_module._monitor is None, "the monitor was not let go")
     assert started == [command]
+
+
+def test_noises_played_at_once_are_each_found():
+    """One 20 dB under the other, in a room's noise; one not played: not"""
+    import numpy as np
+    from mixlab.engine import REACH, find_noise
+    noises = [np.random.default_rng(seed).standard_normal(48000 * 4) for seed in (7, 8, 9)]
+    lead = 60000
+    room = np.random.default_rng(1).standard_normal(48000) * 0.05
+    got = (noises[0][lead + 850:lead + 850 + 48000]
+           - 0.1 * noises[1][lead - 300:lead - 300 + 48000] + room)
+    first = lead - REACH
+    assert [find_noise(got, n[first:lead + 48000 + REACH], REACH) for n in noises] \
+        == [850, -300, None]
+    assert find_noise(np.zeros(48000), noises[0], lead) is None
+
+
+def test_outputs_measured_together_move_the_one_measured_before(monkeypatch):
+    """Another start moves them all: the one not measured this time keeps
+    its difference with the others"""
+    from mixlab import devices as devices_module
+    from mixlab.engine import calibrate, calibrate_together, calibration
+    monkeypatch.setattr(devices_module, "pw_objects", lambda: OBJECTS)
+    calibrate("mic", "a", -500, 48000)
+    calibrate("mic", "b", -600, 48000)
+    calibrate("mic", "c", -800, 48000)
+    # (b alone: b only)
+    calibrate("mic", "b", -620, 48000)
+    assert calibration("mic") == {"a": -500, "b": -620, "c": -800}
+    lags = calibrate_together("mic", {"a": -600, "b": -720}, 48000)
+    assert calibration("mic") == {"a": -600, "b": -720, "c": -900}
+    assert lags == {"a": 0.0, "b": 2.5, "c": 6.25}
+
+
+def test_the_outputs_a_project_plays_to_are_measured_at_once(project_dir, monkeypatch):
+    from mixlab import devices as devices_module
+    from mixlab import engine as engine_module
+    from mixlab.engine import calibration, device_lags
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.devices import DeviceInfoMode
+    monkeypatch.setattr(devices_module, "pw_objects", lambda: OBJECTS)
+    monkeypatch.setattr(devices_module, "pw_volume", lambda node: None)
+    monkeypatch.setattr(devices_module, "alsa_controls", lambda card: [])
+    speakers, phones = "alsa_output.speakers", "alsa_output.phones"
+    answers = [({phones: -480, speakers: -240}, set()), ({phones: -600}, set()),
+               ({phones: -600}, {speakers}), ({speakers: -240}, set()), OSError("disk full")]
+    asked = []
+
+    def together(outputs, input, rate, progress):
+        asked.append((outputs, input))
+        progress(3, dict.fromkeys(outputs))
+        # (no take, no other measurement meanwhile)
+        ui.record_toggle()
+        assert ui.controller.recording is None and "Measuring" in ui.status_message
+        assert ui.measure_latency() is None
+        if isinstance(answers[0], Exception):
+            raise answers.pop(0)
+        return answers.pop(0)
+    monkeypatch.setattr(engine_module, "measure_together", together)
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        ui.project.sample_rate = 48000
+        ui.controller.input = "alsa_input.mic"
+        by_name = {o.name: o for o in scan(OBJECTS)[0]}
+
+        def used(interface, outputs, inputs):
+            for d in outputs:
+                d.users = ["Master"] if d.name == speakers else []
+            return outputs, inputs
+        monkeypatch.setattr(devices_module, "with_users", used)
+        screen = DeviceInfoMode(ui, by_name[phones])
+        ui.mode_manager.push_mode(screen)
+
+        def measure():
+            screen.selected_idx = [r.label for r in screen.rows()].index("Measure the lag")
+            ui.mode_manager.process_key('enter')
+            screen._thread.join()
+            return ui.status_message
+        assert measure().endswith("10.0 ms, lag 5.0 ms, 2 outputs measured")
+        assert asked == [([phones, speakers], "alsa_input.mic")]
+        assert device_lags() == {phones: 5.0}
+        # One not heard: said, the other kept, and their difference
+        assert "measured, but not Audioengine" in measure()
+        assert calibration("alsa_input.mic") == {phones: -600, speakers: -360}
+        assert device_lags() == {phones: 5.0}
+        assert "came back later or sooner" in measure()
+        # The one asked for not heard: nothing kept
+        before = calibration("alsa_input.mic")
+        assert "measured" not in measure()
+        assert calibration("alsa_input.mic") == before
+        # Any error: said, and no longer measuring
+        assert "disk full" in measure()
+        assert not ui.measuring and not screen.busy
+    finally:
+        ui.controller.disconnect()
+
+
+class NoiseEngine:
+    """An engine whose take has each output's noise `late` frames later
+    than it should be (None: not heard)"""
+    late: dict = {}
+
+    def __init__(self, rate, *_):
+        self.rate, self.takes = rate, 0
+
+    def set_tracks(self, files, outputs):
+        import soundfile
+        self.noises = [soundfile.read(f, dtype="float32")[0] for f in files]
+
+    def record(self, path, _):
+        self.path = path
+
+    def stop_recording(self):
+        import numpy as np
+        import soundfile
+        self.takes += 1
+        start = self.takes * self.rate
+        got = np.zeros(self.rate, dtype="float32")
+        for noise, late in zip(self.noises, self.late.values()):
+            late = late(self.takes, float(np.abs(noise).max())) if callable(late) else late
+            if late is not None:
+                got += noise[start - late:start - late + self.rate]
+        soundfile.write(self.path, got, self.rate, subtype="FLOAT")
+        return {"path": self.path, "start": start / self.rate}
+
+    def __getattr__(self, name):
+        return lambda *args: None
+
+
+@pytest.fixture
+def noises(monkeypatch, tmp_path):
+    import tempfile
+    import time
+    from mixlab import devices as devices_module, mixengine
+    monkeypatch.setattr(devices_module, "pw_objects", lambda: OBJECTS)
+    monkeypatch.setattr(mixengine, "Engine", NoiseEngine)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    yield lambda **late: monkeypatch.setattr(NoiseEngine, "late", late)
+    assert not list(tmp_path.glob("mixlab-latency-*"))
+
+
+def test_outputs_measured_together_each_found_by_its_noise(noises):
+    from mixlab.engine import failed_dir, measure_together
+    noises(a=480, b=240)
+    assert measure_together(["a", "b"], "mic", 8000) == ({"a": -480, "b": -240}, set())
+    # One moving all along: told apart from one not heard
+    noises(a=480, b=lambda n, peak: 20 * n)
+    assert measure_together(["a", "b"], "mic", 8000) == ({"a": -480}, {"b"})
+    noises(a=480, b=None)
+    assert measure_together(["a", "b"], "mic", 8000) == ({"a": -480}, set())
+    assert len(list(failed_dir().glob("*.wav"))) == 2
+
+
+def test_the_louder_attempt_never_loses_one_found(noises):
+    """b heard only once louder, a then moving: what the first attempt
+    found is kept"""
+    from mixlab.engine import measure_together
+    starts = []
+
+    def a(n, peak):
+        starts.extend([n] if n == 1 else [])
+        return 480 if len(starts) == 1 else 20 * n
+    noises(a=a, b=lambda n, peak: 240 if len(starts) == 2 else None)
+    assert measure_together(["a", "b"], "mic", 8000) == ({"a": -480}, set())
+
+
+def test_the_engine_is_told_the_outputs_cards(monkeypatch):
+    """By node, the system default's too; the master mix heard nowhere: no
+    card for it"""
+    import copy
+    from mixlab import devices as devices_module
+    from mixlab.engine import SILENT, MixEngineController, output_cards
+    objects = copy.deepcopy(OBJECTS)
+    monkeypatch.setattr(devices_module, "pw_objects", lambda: objects)
+    outputs = scan(objects)[0]
+    expected = {d.name: d.card for d in outputs if d.card is not None}
+    default = next(d for d in outputs if d.default)
+    assert len(expected) == 2 and default.card is not None
+    assert output_cards() == {**expected, "": default.card}
+
+    class Engine:
+        def set_cards(self, main, outs):
+            self.told = main, outs
+    ctl = MixEngineController(output="none")
+    ctl.engine = Engine()
+    other = next(name for name in expected if name != default.name)
+    for target, card in ((other, expected[other]), ("", default.card), (SILENT, None),
+                         ("bluez_output.x", None)):
+        ctl._target = target
+        ctl._apply_cards()
+        assert ctl.engine.told == (card, {**expected, "": default.card})

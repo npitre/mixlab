@@ -190,6 +190,38 @@ true-peak one, at -1 dBTP by default), and the same limiter can be added
 to any track (the builtin Track limiter); this one is an alternative, with
 its own settings.
 
+## Pitch correction
+
+### x42-Autotune: `lv2:http://gareus.org/oss/lv2/fat1`
+
+By Robin Gareus, "an auto-tuner based on Fons Adriaensen's zita-at1":
+it moves the voice to the nearest note among those switched on, the
+twelve notes C to B (all on by default).  "It works by resampling and
+looping the signal and does not include formant correction", and "it
+should be used to correct small errors only and not to really
+transpose a song".  Its plugin window is not needed: the notes are
+parameters, on or off.
+
+- Correction: "how much of the estimated pitch error gets corrected".
+  "Full correction may remove expression or vibrato."
+- Filter: "the amount of smoothing on the pitch correction while the
+  current note does not change".
+- Bias: "some preference for the current note", which lets it go off
+  tune more before it changes note.
+- Offset: up to two semitones up or down, added to the correction;
+  "with the Correction control set to zero the result is a constant
+  pitch change".
+- Mode: Auto (the default) uses the notes switched on unless MIDI notes
+  come in; MixLab sends none.
+
+Settings in a live show: the corrector on each singer's track with
+Correction at 0, switched on with the song's scale for a few seconds at
+a time where a note goes off (see the lesson
+[Fixing a few seconds](howto/19-fixing.md)); in one passage, gentler,
+Correction 0.5 and Filter 0.4.  A second one, renamed "Pitch shift",
+kept at Correction 0 and moved by its Offset only: +0.25 semitones for
+a song where a singer was a little flat.
+
 ## Latency
 
 A plugin that delays its track (a lookahead compressor or limiter: 1.3 ms
@@ -206,8 +238,9 @@ voice.
 - Steve Harris, [SC4 source and documentation](https://github.com/swh/ladspa/blob/master/sc4_1882.xml)
 - [LSP Compressor manual](https://lsp-plug.in/?page=manuals&section=compressor_mono)
 - [LSP Parametric Equalizer manual](https://lsp-plug.in/?page=manuals&section=para_equalizer_x8_mono)
-- Robin Gareus, [x42-eq](https://x42-plugins.com/x42/x42-eq) and
-  [x42-limiter](https://x42-plugins.com/x42/x42-limiter)
+- Robin Gareus, [x42-eq](https://x42-plugins.com/x42/x42-eq),
+  [x42-limiter](https://x42-plugins.com/x42/x42-limiter) and
+  [x42-autotune](https://x42-plugins.com/x42/x42-autotune)
 - zthmusic, [LADSPA plugins for mixing](https://linuxaudio.github.io/libremusicproduction/html/articles/ladspa-plugins-mixing-my-favorite-basic-plugins-zthmusic.html)
   and [LV2 plugins for mixing](https://linuxaudio.github.io/libremusicproduction/html/articles/lv2-plugins-mixing-my-favorite-basic-plugins-zthmusic.html)
   (2013-2014)

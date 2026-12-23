@@ -256,3 +256,17 @@ def test_a_grouped_filtered_list_keeps_its_groups_together():
     delays = [("Delay: Echo delay", "e"), ("Builtin: Gain", "g"), ("Builtin: Delay", "d")]
     assert [v for _, v in ranked(delays, "delay", category, first=("Builtin",))] == ["d", "g", "e"]
     assert [v for _, v in ranked(delays, "echo", category, first=("Builtin",))][0] == "e"
+
+
+def test_a_text_too_long_loses_its_middle():
+    """fit: the start and the end kept, as many columns as given at most;
+    column: filled with spaces"""
+    from mixlab.screen import column, fit
+    from mixlab.terminal import text_width
+    assert fit("Lead vocal 12", 13) == "Lead vocal 12"
+    assert fit("Lead vocal 12", 9) == "Lead\u2026l 12"
+    assert [len(fit("abcdef", n)) for n in range(8)] == [0, 1, 2, 3, 4, 5, 6, 6]
+    assert column("ab", 4) == "ab  "
+    for n in range(9):
+        assert text_width(fit("\u6f22\u5b57\u6f22\u5b57\u6f22", n)) <= n
+        assert text_width(column("\u6f22\u5b57\u6f22\u5b57\u6f22", n)) == n

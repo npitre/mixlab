@@ -16,13 +16,36 @@ def speed_text(speed: float) -> str:
     return f"{speed:.2f}".rstrip("0").rstrip(".") + "x"
 
 
+def marker_binding(interface) -> KeyBinding:
+    """The new marker key: a marker where the music is heard (the top
+    views, a track's screen, its pieces)"""
+    from ..keyboard import key_above_enter
+    return KeyBinding(key_above_enter(), lambda k: new_marker(interface),
+                      "New marker here", "Markers")
+
+
+def new_marker(interface) -> bool:
+    from ..interface import format_time
+    if not interface.project or not interface.project.tracks:
+        interface.notice("No project loaded")
+        return True
+    time = interface.controller.current_position
+    try:
+        marker = interface.add_marker(None, time)
+    except ValueError as e:
+        interface.status_message = str(e)
+        return True
+    interface.status_message = f"Marker {marker.number} at {format_time(time)}"
+    return True
+
+
 class TopView(Mode):
     """A top view: the bottom of the mode stack, never left with ESC.
     Left/Right go through the views (tracks, markers, scenes: the primary
     move; Shift+Left/Right do it from any screen), stopping at either end
     as a list does; Enter opens the
-    selection (its view binds 'enter'), ESC comes back out; the key above
-    Enter (keyboard.key_above_enter: < on a Canadian French console, \\ on
+    selection (its view binds 'enter'), ESC comes back out; the new
+    marker key (keyboard.key_above_enter: < on a Canadian French console, \\ on
     a US keyboard) drops a marker here."""
 
     def view_bindings(self) -> List[KeyBinding]:
@@ -30,11 +53,9 @@ class TopView(Mode):
         return []
 
     def get_key_bindings(self) -> List[KeyBinding]:
-        from ..keyboard import key_above_enter
         own = self.view_bindings()
         return own + [
-            KeyBinding(key_above_enter(), lambda k: self._new_marker(),
-                       "New marker here (the key above Enter)", "Markers"),
+            marker_binding(self.interface),
             KeyBinding('left', lambda k: self._switch(-1), "Previous view (tracks, markers, scenes, devices)", "Views"),
             KeyBinding('right', lambda k: self._switch(+1), "Next view (tracks, markers, scenes, devices)", "Views"),
             KeyBinding('s-left', lambda k: self._switch(-1), "Previous view (tracks, markers, scenes, devices)", "Views"),
@@ -76,21 +97,6 @@ class TopView(Mode):
             return True
         views = self.views()
         self.interface.mode_manager.replace_mode(views[self._index() + delta](self.interface))
-        return True
-
-    def _new_marker(self) -> bool:
-        from ..interface import format_time
-        interface = self.interface
-        if not interface.project or not interface.project.tracks:
-            interface.notice("No project loaded")
-            return True
-        time = interface.controller.current_position
-        try:
-            marker = interface.add_marker(None, time)
-        except ValueError as e:
-            interface.status_message = str(e)
-            return True
-        interface.status_message = f"Marker {marker.number} at {format_time(time)}"
         return True
 
 

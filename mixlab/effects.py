@@ -131,8 +131,11 @@ class ParamInfo:
                 value = None
             if value is not None:
                 return value
+        if self.unit == "time":
+            from .commands import parse_time
+            return parse_time(text)
         try:
-            value = float(text)
+            value = float(text.strip().rstrip("%") if self.unit == "%" else text)
         except ValueError:
             return None
         if not math.isfinite(value):
@@ -161,17 +164,27 @@ class ParamInfo:
         return self.unit == "G" and self.kind == "continuous"
 
     @property
+    def in_percent(self) -> bool:
+        """A fraction shown and typed as a percentage (the Amplitude)"""
+        return self.unit == "%" and self.max == 1.0
+
+    @property
     def shown_unit(self) -> Optional[str]:
-        return "dB" if self.in_db else self.unit
+        # (a time is shown as one, M:SS.mmm, without a unit)
+        return "dB" if self.in_db else None if self.unit == "time" else self.unit
 
     def shown(self, value: float) -> float:
         """value as shown and typed (in dB for a factor: -inf for 0)"""
+        if self.in_percent:
+            return value * 100
         if not self.in_db:
             return value
         return 20 * math.log10(value) if value > 0 else -math.inf
 
     def stored(self, shown: float) -> float:
         """The value of what is shown or typed (shown's inverse)"""
+        if self.in_percent:
+            return shown / 100
         if not self.in_db:
             return shown
         return 10 ** (shown / 20) if shown > -math.inf else 0.0
@@ -195,6 +208,9 @@ class ParamInfo:
         text = self.label(value)
         if text is not None and (self.kind in ("toggle", "choice")):
             return text
+        if self.unit == "time":
+            from .interface import format_time
+            return format_time(max(0.0, value))
         written = self.plugin_text(value)
         if written:
             return written
@@ -205,9 +221,8 @@ class ParamInfo:
             value = 0.0 if abs(value) < 0.05 else value     # (no "-0.0")
         if self.kind == "integer":
             number = f"{value:.0f}"
-        elif self.unit == "%" and self.max == 1.0:
-            # (a fraction shown as a percentage: the amplitude)
-            number = f"{value * 100:.0f}"
+        elif self.in_percent:
+            number = f"{self.shown(value):.0f}"
         elif abs(value) >= 1000:
             number = f"{value:.0f}"
         elif abs(value) >= 100 or self.shown_unit == "dB":
@@ -218,6 +233,19 @@ class ParamInfo:
         unit = self.shown_unit
         number = f"{number} {unit}" if unit else number
         return f"{number} ({text})" if text else number
+
+
+# An effect's on/off (project.Effect.on_parameter): a switch, on (1) by
+# default; ramped by its automation, the effect fades in or out
+ON_INFO = ParamInfo(name="On", default=1.0, min=0.0, max=1.0, kind="toggle")
+
+
+def own_param(effect_id: str, name: str) -> bool:
+    """Whether an effect kind has a parameter of that name of its own,
+    as far as it is known already (the catalog loaded, or the effect
+    described): nothing is loaded for it"""
+    info = _catalog.get(effect_id) if _catalog is not None else _described.get(effect_id)
+    return info is not None and any(p.name == name for p in info.params)
 
 
 @dataclass
@@ -243,7 +271,10 @@ class EffectInfo:
         return "Builtin"
 
     def param(self, name: str) -> Optional[ParamInfo]:
-        return next((p for p in self.params if p.name == name), None)
+        found = next((p for p in self.params if p.name == name), None)
+        if found is None and name == ON_INFO.name:
+            return ON_INFO
+        return found
 
 
 def _category(kind: str, name: str, lv2_class: str) -> str:
@@ -331,6 +362,9 @@ def load_catalog(sample_rate: int = 48000) -> Catalog:
     effects.append(EffectInfo("send", "Send", "MixLab", "Builtin",
                               _params(mixengine.Engine.describe_effect("send", sample_rate), "send"),
                               internal=True))
+    # MixLab's own (the engine plays them as other effects: see fades.py)
+    from .fades import infos
+    effects.extend(infos())
     return Catalog(effects)
 
 
@@ -384,6 +418,9 @@ def _describe(effect_id: str) -> Optional[EffectInfo]:
     """One effect's parameters, asked of its plugin alone (its name, maker
     and category come with the catalog)"""
     effect_id = canonical_id(effect_id)
+    from .fades import FADE_IDS, infos
+    if effect_id in FADE_IDS:
+        return next(i for i in infos() if i.effect_id == effect_id)
     with _described_lock:
         if effect_id in _described:
             return _described[effect_id]
@@ -421,12 +458,14 @@ def align_parameters(effect) -> Optional[str]:
     warning then.  When most names are unknown (not the same naming), the
     parameters are left as they are, with a warning.  Nothing to do for an
     effect the catalog does not know (not installed: the engine passes it
-    through)."""
+    through).  Its on/off is not the plugin's: it stays last."""
     info = effect_info(effect.effect_id)
     if info is None:
         return None
+    on = effect.on_parameter
+    own = effect.engine_parameters
     names = [p.name for p in info.params]
-    have = [p.name for p in effect.parameters]
+    have = [p.name for p in own]
     if have == names or len(set(names)) != len(names):
         return None
     unknown = [n for n in have if n not in names]
@@ -434,10 +473,10 @@ def align_parameters(effect) -> Optional[str]:
         return (f"{effect.effect_id} ({effect.name}): parameters {', '.join(unknown)} unknown "
                 f"to the plugin; values kept in their order, which may be wrong")
     from .project import EffectParameter
-    by_name = {p.name: p for p in effect.parameters}
+    by_name = {p.name: p for p in own}
     effect.parameters = ([by_name.get(p.name) or EffectParameter(p.name, p.default)
                           for p in info.params]
-                         + [by_name[n] for n in unknown])
+                         + [by_name[n] for n in unknown] + ([on] if on is not None else []))
     if unknown:
         return (f"{effect.effect_id} ({effect.name}): parameters {', '.join(unknown)} unknown "
                 f"to the installed plugin (saved with another version?): kept, not used")
@@ -448,6 +487,9 @@ def format_value(effect_id: str, param_name: str, value: float) -> str:
     """A parameter value as shown and spoken (unit, choice label, on/off)"""
     # Never wait for a plugin here (the screen is being drawn): plain
     # numbers for an effect not described yet
-    info = _catalog.get(effect_id) if _catalog is not None else _described.get(canonical_id(effect_id))
+    from .fades import FADE_IDS
+    info = (_catalog.get(effect_id) if _catalog is not None
+            else _describe(effect_id) if effect_id in FADE_IDS
+            else _described.get(canonical_id(effect_id)))
     param = info.param(param_name) if info else None
     return param.format(value) if param else f"{value:.2f}"

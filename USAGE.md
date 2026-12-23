@@ -1,5 +1,8 @@
 # MixLab Usage Guide
 
+New to MixLab?  The lessons in [docs/howto](docs/howto/README.md) show,
+step by step, how to do things with it.
+
 The exact rules behind what follows (where the cursor goes, how values
 step, what is heard when):
 [docs/technical/INTERFACE_DETAILS.md](docs/technical/INTERFACE_DETAILS.md).
@@ -27,23 +30,25 @@ The screen has three parts:
   and the project, with a mark when it has unsaved changes or new
   warnings
 * the body: the current view or screen
-* the status line at the bottom: what just happened
+* the status line at the bottom: what just happened (a long message takes
+  up to three rows)
 
 The cursor follows what changed, so that a braille display shows it:
 the new selection, or the status line's new message.
 
 Very few keys need to be remembered: `?` lists the keys of the current
-screen, and `:` lists every action of the current screen and every
-command, each with its key (see Choosing from a list).  An action
-without a key of its own is there by its name, as a command is: this
-guide writes it `:rename`, that is `:`, then `rename` (or a part of
-it), then Enter.
+screen, and `:` lists everything that can be done there, each with its
+key if it has one (see Choosing from a list).
+
+Some actions, such as renaming, have no key: they are run by name from
+the `:` list.  When this guide says `:rename`, press `:`, type `rename`
+(or a part of it), then press Enter.
 
 ## When something goes wrong: Ctrl+Space
 
 If the sound is too loud, a microphone howls, or MixLab plays
 something you do not expect, press Ctrl+Space.  It works from any
-screen, even while you are typing.
+screen, even while you are typing in a text field.
 
 Ctrl+Space silences everything and puts MixLab back in its plain
 state:
@@ -54,8 +59,8 @@ state:
 * it turns the probe off;
 * it sets playback forward again, at normal speed.
 
-Nothing in the project is lost: Ctrl+Z turns the monitoring back on
-(muted), and Ctrl+Up brings back the speed you had.
+Nothing in the project is lost: Ctrl+Z turns the monitoring back on,
+and Ctrl+Up brings back the speed you had.
 
 ## The two families of keys
 
@@ -67,18 +72,18 @@ Nothing in the project is lost: Ctrl+Z turns the monitoring back on
   |---|---|---|
   | **Delete: forward 1 s** | **End: forward 8 s** | **PageDown: forward 1 min** |
 
-* **The interface** is the arrows: Up/Down select in a list; in the
-  four top views (tracks, markers, scenes, devices), Left / Right go from one
-  view to the next.  Enter opens what is selected, or changes it (a
-  value: the adjust screen), ESC comes back out (in the screens below,
-  Left comes back too, except where Left / Right move in a value or
-  place a loop: the adjust and fine-tune screens).  In the tracks and effects lists, Shift+Up/Down moves the selected
+* **The interface** is the arrows.  Up / Down select in a list.  In the
+  four top views (tracks, markers, scenes, devices), Left / Right go
+  from one view to the next.  Enter opens what is selected, or changes
+  it when it is a value (in the adjust screen).  In the screens opened
+  from a view, Left comes back out (except where noted otherwise).  In
+  the tracks and effects lists, Shift+Up / Shift+Down move the selected
   entry.
 
-* **ESC** goes back one level too, but cancels on the screens made for
-  changing one thing (adjusting a parameter, fine-tuning markers, typing
-  a value or a name, choosing in a list): what was changed there is put
-  back.  In the lists, ESC just comes back.
+ESC comes back out of a screen too, as Left does.  On a screen made for
+changing one thing (adjusting a parameter, fine-tuning a marker, typing
+a value or a name, choosing in a list), it also cancels: what was changed
+there is put back.
 
 ## Choosing from a list
 
@@ -86,53 +91,59 @@ The `:` list, the effects to add, the files, the audio outputs and
 inputs, the buses to send to, the history: all are lists to choose
 from, used the same way.
 
-- A line to type in, the list below it, and how many items it holds.
+- At the top is a text field to type in, then the list, and how many
+  items it holds.
 - Typing narrows the list to the items holding what is typed, even as
-  part of a word ("rev" finds "Reverb"); several words each, in any
-  order.  The closest matches come first.  Backspace widens it again.
-- Up or Down goes into the list, then moves in it; Home and End go to
-  its first and last items.  Typing goes back to the line.
-- Enter on an item chooses it.  On the line, Enter chooses the item
+  part of a word ("rev" finds "Reverb").  When you type several words,
+  the items must hold all of them, in any order.  The closest matches
+  come first.  Backspace widens it again.
+- Up and Down move the selection in the list; the first press goes from
+  the text field to the list.  Typing goes back to the text field.
+- Home and End go to the first and last items of the list, or to the
+  start and end of the text field when you are in it.  They do not move
+  the playback here.
+- Enter on an item chooses it.  In the text field, Enter chooses the item
   named exactly as typed, or the only one left; otherwise the bell
   rings and the list's first item is selected.
-- Tab completes what is typed as far as the items agree.
+- Tab, in the text field, completes what is typed as far as the items
+  agree.
 - ESC leaves without choosing.
 - Files: typing a path from `/` lists that directory; Enter on a
   directory goes into it.
 
-## Keys available everywhere (unless the current screen uses the key)
+## Keys available everywhere (except where noted otherwise)
 
 | Key | Action |
 |-----|--------|
 | Space | Play / pause (recording: stop) |
-| Shift+R | Record a take from here, playing along: a new track with the current track's effects, volume, pan and output; again to stop (see Recording) |
-| Shift+M | Hear the input through a new monitor track with the current track's effects, volume, pan and output; on a monitor track: off / on (see Monitoring) |
-| Ctrl+Space | Stop everything at once: playback, recording, monitoring (even while typing); the probe, a repeat, playing backward and a changed speed end too |
-| Backspace | Play backward / forward again (see below) |
+| Ctrl+Space | Stop everything at once (see When something goes wrong) |
 | Insert, Delete, Home, End, PageUp, PageDown | Seek (see above) |
 | Tab / Shift+Tab | Next / previous marker |
 | 0–9 | Jump to the marker on that quick key (see Markers) |
 | g | Go to a marker number (`12`) or a time (`1:05:30`), then Enter |
-| r | Repeat the passage just heard, over and over (see Repeat below); again: play on |
-| , / . | Repeat a shorter / longer passage |
-| Ctrl+Left / Ctrl+Right | Play slower / faster (see "Speed") |
-| Ctrl+Down | Back to normal speed |
-| Ctrl+Up | Back to the previous speed |
 | = (or +) / - | Volume of the current track +1 / −1 dB |
-| j / k / l | Pan left 5 / centre / right 5 |
+| j / k / l | Pan the current track left / to the centre / right |
 | m | Mute / unmute the current track |
 | s | Solo / unsolo the current track |
 | p | Probe: hear the signal at the selection instead of the mix (see below); again: the mix |
+| Ctrl+Z / Ctrl+Y | Undo / redo the last change (see Undo and history) |
+| : | List all actions and commands, to choose one |
+| ? | Show the keys of this screen |
+| r | Repeat the passage just heard, over and over (see Repeat below); again: play on |
+| , / . | Repeat a shorter / longer passage |
+| Backspace | Play backward / forward again (see below) |
+| Ctrl+Left / Ctrl+Right | Play slower / faster (see "Speed") |
+| Ctrl+Down | Back to normal speed |
+| Ctrl+Up | Back to the previous speed |
 | Shift+A | Automate: the value takes effect from the current marker (see below) |
 | Shift+U | Stretch: the value holds from the current marker until a marker, then what was there comes back |
 | Shift+S | Apply a scene from the current marker until a marker (or a new scene) |
 | Shift+E | Where edits go here: the stretch, its scene (all its uses), the marker's automation, the base value (next) |
 | Shift+X | Remove the value where edits go (an automation, a stretch's or a scene's value) |
 | Shift+L | Link the value with others: they move together (see Linked parameters); on a linked one, unlink it |
-| Ctrl+Z / Ctrl+Y | Undo / redo the last change (see Undo and history) |
-| : | All actions and commands |
+| Shift+R | Record a take from here, playing along: a new track with the current track's effects, volume, pan and output; again to stop (see Recording) |
+| Shift+M | Hear the input through a new monitor track with the current track's effects, volume, pan and output; on a monitor track: off / on (see Monitoring) |
 | q | Quit (refuses if there are unsaved changes) |
-| ? | Keys of this screen |
 | Ctrl+L | Redraw the screen |
 
 Volume, pan and parameter changes are *automation aware*: they go to
@@ -140,22 +151,38 @@ what controls the value at the current position (see "Where edits go"
 below), and the status line says which: `(Talk at M15 only)`,
 `(marker 6)`, nothing for the base value.
 
-The value Shift+A, Shift+U, Shift+E, Shift+X and Shift+L act on: the parameter
-being adjusted, or selected in a parameters screen; anywhere else, the
-current track's volume or pan, whichever was last changed with `=`/`-`
-or `j`/`k`/`l`.
+Shift+A, Shift+U, Shift+E, Shift+X and Shift+L all act on one value.  In
+a parameters screen, it is the parameter selected or being adjusted.
+Anywhere else, it is the current track's volume or its pan, whichever
+you last changed with `=`/`-` or `j`/`k`/`l`.
 
-Mutes are saved with the project; solos are not (they are for
-listening).
+### Listening to one track or one point: solo and probe
 
-A solo lets you hear one track as it sounds in the mix.  The probe (`p`)
-lets you hear and measure the sound at one point instead, as a meter's
-probe on a circuit: in a track's effects, just before the effect
-selected (on the first one, the track as recorded); on its Output line
-or in the tracks view, the track as it leaves.  The probe follows as you
-move, from effect to effect and track to track; the status line says
-where it is ("Probe: Track 2: Bass, before Compressor") and the meters
-show its level.  `p` again: back to the mix.
+Solo and probe are two special listening modes.  They change only what
+you hear: the mix itself, its export and the project file stay as they
+are.
+
+**Solo** (`s`) plays the current track alone (like a musician playing
+solo) and silences all the others.  You hear it with its effects, volume
+and pan.  A muted track is heard too while it is soloed.  The solo moves
+with the selection: go up or down in the tracks view, and you hear each
+track in turn.  Press `s` again to go back to the mix.
+
+**Probe** (`p`) pushes the solo concept further by letting you hear a
+track alone at any point along its effects, as a meter's probe on a
+circuit.  In a track's effects, that point is just before the effect
+selected: on the first effect, you hear the track as it was recorded.  On
+the track's Output line or in the tracks view, it is the end of the
+track, after all its effects.  The probe moves with the selection too,
+from effect to effect and from track to track.  The status line says
+where it is ("Probe: Track 2: Bass, before Compressor"), and the meters
+show the level there.  Press `p` again to go back to the mix.
+
+Only one of the two is on at a time: `p` replaces the solo with the
+probe, and `s` replaces the probe with a solo of the current track.
+
+Mutes are not a way of listening but part of the mix: they are saved with
+the project, and the export follows them.
 
 ## The four top views: tracks, markers, scenes and devices
 
@@ -167,7 +194,13 @@ effects...).  In all of them:
 |-----|--------|
 | Left / Right | The previous / next view |
 | Enter | Open the selection (ESC comes back) |
-| the key above Enter | New marker where you hear the music now (`<` on a Canadian French console, else `\`) |
+| the new marker key | Create a new marker at the current playback position |
+
+The new marker key is the key above Enter: `\` on a US keyboard.  On the
+Linux console, it is the same physical key whatever the keyboard layout
+(it types `<` on a Canadian French one, for instance).  In a terminal
+window, MixLab cannot tell which key that is: there, it is whichever key
+types `\`.
 
 ### Tracks (the main view)
 
@@ -182,8 +215,9 @@ Each track with its volume, pan, mute/solo and level meter; a bus says
 | a | Add a track (file browser) |
 | :new-bus | New bus (see Buses) |
 | d d | Delete the track (press twice) |
-| :rename | Rename the track (no key of its own) |
+| :rename | Rename the track |
 | :link-track | Link this track's parameters with another track's (see Linked parameters) |
+| :duplicate | A copy of the track right after it: its file, effects, values and output |
 
 A track's file is FLAC, MP3, Opus or WAV, mono or stereo, at any sample rate.
 The first file added to a new project sets the project's sample rate, and
@@ -193,7 +227,7 @@ use for files over 4 GB.
 
 ### The master mix
 
-The first row, Master, is the sum of all the tracks, on its way out:
+The first row, Master, is all the tracks mixed together, on the way out:
 what plays and what the export writes.  It takes effects as a track
 does, except that its volume, pan and the master limiter always come
 last, after the effects added to it.  It cannot be muted, soloed,
@@ -210,19 +244,22 @@ were clipped ("clipped 241").
 
 ### Buses
 
-A bus is a track without a file: it plays what the tracks sent to it
-play, summed, through its own effects, then its volume and pan.  Send
+A bus is a track without a file: it plays what other tracks send to it,
+mixed together, through its own effects, then its volume and pan.  Send
 the drums to a Drums bus to raise them all at once, or compress them
 together; send voices to a bus with a reverb to put them in one room.  A
 bus can go to another bus.  The master mix is a bus too, the one every
-track goes to at first, with its own exceptions (see The master mix).
+track goes to by default, with its own exceptions (see The master mix).
 
 - `:new-bus` in the tracks view asks for its name.
 - Each track's and bus's screen ends with an Output line: Enter lists
   where it can go (see Outputs).
-- A bus gathers tracks' outputs and sends instead of playing a file:
-  its screen lists them above its effects, and Enter on one shows it.
-- Deleting a bus sends what went to it where it went.
+- A bus's screen has a Sources line, which says how many tracks and sends
+  the bus gathers.  Enter there lists them, and Enter on one shows it.
+  Enter on the Sources shown line chooses whether they appear in the
+  tracks view too.
+- When you delete a bus, the tracks that went to it go where the bus
+  went.
 
 A send puts a copy of a track's sound into a bus, at its own level,
 while the track still goes where it goes: voices sending to a Reverb
@@ -246,50 +283,53 @@ bus, the reverb then in one room for all.
 Each track, each bus and the master mix has an Output line at the end
 of its screen; Enter lists where it can go, the same list for all:
 
-- Master (the master mix): where every track goes at first.
+- Master (the master mix): where every track goes by default.
 - The buses it can go to (not itself, nor one it feeds already).
 - Device: System default (where your system plays: it may change while
   playing, when headphones are plugged in), then each device by its name
   ("Device: Audioengine 2+").
 - A file when exporting (stem).
 
-The master mix's list has only the devices, then Silent.  Its choice
-is saved with the project, except Silent (see below); a
-device that is not there plays to the system default instead, said in
-`:log`.  `:output` opens that list; `--output` or `MIXLAB_OUTPUT` plays
-elsewhere for one session, the project unchanged.
+The master mix's list has only the devices, then Silent.  Its choice is
+saved with the project, except Silent (see below).  If the device chosen
+is not there, the master mix plays to the system default instead, and
+`:log` says so.  `:output` opens that list.  `--output` or
+`MIXLAB_OUTPUT` chooses another device for one session, without changing
+the project.
 
-Silent is for this session only: the master mix is heard nowhere while
-the devices of their own still play (a cue mix rehearsed alone, say).
-Its Output line then says "Silent, this session (saved: …)"; choosing a
-device again ends it, and the next start plays to the saved device.
-`--output silent` starts that way; `--output none` plays nothing at all,
-the devices of their own included.
+Silent makes the master mix silent for this session only.  The tracks
+and buses that have a device of their own still play there: this lets
+you rehearse a cue mix alone, for instance.  The master mix's Output
+line then says "Silent, this session (saved: …)".  Choosing a device
+again ends it, and the next time you start MixLab, the master mix plays
+to the saved device.  `--output silent` starts MixLab that way, while
+`--output none` plays nothing at all, on any device.
 
-One thing plays to a device: the list says which ("Device: USB DAC
-(used by Cue)"), and choosing it then is refused.  To hear several on
-one device, send them to a bus, and the bus to the device.  System
-default and the same device chosen by its name count as two devices:
-two things playing there that way are not kept in time.
+Only one track, bus or mix can play to a given device.  The list says
+which one does ("Device: USB DAC (used by Cue)"), and refuses that
+device to any other.  To hear several tracks on one device, send them to
+a bus, and the bus to the device.  System default and the same device
+chosen by its name count as two devices, but what plays to one is not
+kept in time with what plays to the other.
 
 A track or bus on a device of its own is a mix of its own: another pair
 of headphones, for the person being recorded or for a second listener,
 with sends at their own levels and its own effects.  What goes there is
-not in the master mix nor in the export; soloing does not change it,
-muting a track does.  It stays in time with the master mix, a little
-apart only by each device's own delay.  A device not plugged in is waited
-for, never replaced by another (`:log` says so): plugged in while
-playing, it plays as soon as PipeWire announces it.  With `--output none` nothing plays
-there either.
+not in the master mix nor in the export.  Soloing does not change it, but
+muting a track does.  It stays in time with the master mix, except for
+the difference between the delays of the two devices (see Lining up the
+devices).  When its device is not plugged in, MixLab waits for it rather
+than play to another, and `:log` says so.  Once plugged in, even while
+playing, it is used as soon as PipeWire announces it.
 
 A stem asks for a name: the export then writes that track or bus to a
 file of its own, that name beside the export's file and in its format
-("drums.flac"), along with the mix; the status line names the
-stems written.  A stem is not in the master mix and is not heard (solo
-it to listen to it).  One thing goes to a stem: a bus gathers several.
-To have stems that add up to the mix, send the groups to their stem
-buses with sends at 0 dB at the end of their chains, the tracks still
-going to the master mix.
+("drums.flac"), along with the mix; the status line names the stems
+written.  A stem is not in the master mix and is not heard (solo it to
+listen to it).  Each stem holds a single track or bus: to put several
+tracks in one stem, gather them in a bus.  To have stems that add up to
+the mix, send the groups to their stem buses with sends at 0 dB at the
+end of their chains, the tracks still going to the master mix.
 
 ### A track's screen: its effects
 
@@ -311,7 +351,7 @@ mono track.  More volume and pan effects can be added anywhere.
 | Enter | The effect's parameters; on a detail or the Output, change it |
 | a | Add an effect after the selected one; on the details, at the start |
 | d d | Delete the effect |
-| b | Bypass on / off |
+| b | Bypass on / off, for the whole project.  To switch an effect off for a passage only, automate its On parameter, the last one |
 | f | Tune the track's offset by ear (see below) |
 | :rename | Rename the effect (also Enter on the name in its parameters); on the details, the track |
 | Left | Back to the tracks |
@@ -326,26 +366,74 @@ negative time.
 
 ### A track's details
 
-Above the effects: its name (Enter renames it), its file, what the file
-holds under it ("FLAC, 24-bit, 48000 Hz, mono, 9:46.794"), its offset,
-its mute and solo (Enter on their line toggles them, as m and s
-anywhere).  A bus's: its name, what it gathers, its mute and solo.  The
-master mix's: its sample rate.
-Enter on the file's line opens the file browser, on the current file: the file chosen replaces it at once (a new take, a
-cleaned-up export), the track's name, effects and offset kept; Ctrl+Z
-puts the old one back.
+Above the effects are the track's details:
 
-The offset shifts the file in the project: positive, it starts that
-late, silence before; negative, its first seconds are left out (a
-recording started before the others, or late).  On the offset's line,
-Enter types it (seconds, or "12 ms"); `f`, anywhere on the screen,
-tunes it by ear, as a
-marker's fine-tune: a short loop before, across or after the playback
-position plays while the time keys shift the track (Insert/Delete 1 ms,
-Home/End 10 ms, PageUp/PageDown 100 ms, earlier/later), from its start
-again at every change.  Left/Right place the loop, `,` and `.` change its
-length, Space starts and stops it, Ctrl+arrows the speed, `u` puts the
-offset back; Enter keeps it, ESC puts it back.
+- its name, which Enter changes;
+- its file, and under it what the file holds ("FLAC, 24-bit, 48000 Hz,
+  mono, 9:46.794");
+- its offset;
+- its mute and solo, which Enter on their line changes, as `m` and `s` do
+  anywhere.
+
+A bus has its name, its sources, and its mute and solo.  The master mix
+has its sample rate.
+
+Enter on the file's line opens the file browser, on the current file.
+The file you choose replaces it at once, for instance with a new take or
+a cleaned-up version.  The track keeps its name, its effects and its
+offset, and Ctrl+Z puts the old file back.
+
+The offset shifts the file in the project.  When it is positive, the
+file starts that much later, after a silence.  When it is negative, the
+beginning of the file is left out, by that much.  This lines up a
+recording that was started before or after the others.
+
+Enter on the offset's line lets you type it (in seconds, or as "12 ms").
+`f`, anywhere on the screen, tunes it by ear, as for a marker: a short
+loop plays around the playback position while you shift the track, and
+starts again at every change.
+
+- Insert / Delete shift the track 1 ms earlier / later, Home / End 10 ms,
+  PageUp / PageDown 100 ms.
+- Left / Right place the loop before, across or after the position; `,`
+  and `.` change its length.
+- Space starts and stops the loop, and Ctrl+arrows change its speed.
+- `u` puts the offset back as it was and stays there.
+- Enter keeps the new offset; ESC puts the old one back and leaves.
+
+### Cutting a track into pieces
+
+On a track's screen, `x` cuts the track where you hear it: it becomes
+pieces.  Its details then have a Pieces line (how many, from when to
+when), and Enter there lists them.  A piece can be taken out (what
+follows closing the gap, or not), trimmed, moved or copied, and `:comp`
+plays a passage from another take instead.  Each piece fades in and out,
+its fades being effects on its screen.
+`:cut-show` takes a passage out of every track at once, the markers
+after it following, and `:copy-show` plays one again elsewhere; their
+joins are fitted on the beat.
+
+The list of pieces shows where each one starts and ends and its file;
+under the one selected, its offset and its fades.  The piece heard is
+selected, following the playback.  The screen of a piece, or of any track
+with a fade, says under its file what it plays of it, fades included
+("Plays: 59:15.700 to 62:46.400 (3:30.700 of the file)").
+
+| Key | Action |
+|-----|--------|
+| Up / Down | Select a piece and go to its start |
+| Enter | The piece's screen: its fades, its offset |
+| d d | Take the piece out, what follows played earlier |
+| Shift+D twice | Take the piece out, a gap left |
+| x, [, ] | Cut the track, or trim the piece heard, at the position heard |
+| :hear-join, :tune-join, :fit-join | The selected piece's join with the one before: heard, tuned by ear, fitted |
+| :move-here, :copy-here | The selected piece, or a copy of it, starts at the position heard |
+| :splice-out | Take out the passage from the marker reached to the next, in this track only |
+| :comp, :comp-scene | Play that passage, or every passage where a scene is used, from another take |
+| :insert-take | Play a whole take at the position heard, what follows later |
+| :link-fades | One length for all the track's fades |
+| :unpiece | A track left with one piece: a plain track again |
+| Left | Back to the track |
 
 ### Parameters of an effect
 
@@ -367,13 +455,20 @@ offset back; Enter keeps it, ESC puts it back.
 | Shift+Ctrl+Up / Shift+Ctrl+Down | Maximum / minimum |
 | 0-9 . - + | Type the value (in its field, as shown: dB for a gain) |
 | Backspace / Ctrl+U | Erase a character / all of it (Left / Right move in it) |
-| Enter | Keep the value (the one typed, outside the range too); a choice: the list |
+| Enter | Keep the value (a value typed may be outside the range); on a choice: the list |
 | ESC | Put the value back as it was (its automation too), back to the parameters |
 
-The value is in a field, the cursor in it: the arrows step it and the
-field follows; typing replaces it once you press Enter (or an arrow,
-which then steps from it).  Letters are not typed: they stay the keys
-available everywhere (s solo, m mute, Shift+A automate...).
+The value is in a field, with the cursor in it.  The arrows step the
+value, and the field shows it.  To type a value instead, just type it:
+the first character takes the place of what the field shows.  To edit
+what it shows, press Left, Right or Backspace first.  A value typed takes
+effect when you press Enter, or an arrow, which then steps from it.
+Letters are not typed: they stay the keys available everywhere (`s`
+solo, `m` mute, Shift+A automate...).
+
+A marker's number, a time or a duration is typed the same way when
+MixLab asks for one.  When it offers a name, what you type is added to
+it: press Ctrl+U first to erase it.
 
 On/off parameters show "on" or "off", choices (a reverb's room type)
 their name: Up/Down go through them, Enter lists them.  Values are shown
@@ -396,7 +491,7 @@ them.  The Stretches column shows the stretches starting at a marker:
 | Up / Down | Select a marker and go there (Start: beginning of the project, End: its end) |
 | Enter | The marker's screen |
 | f | Fine-tune the marker by ear (see below) |
-| :rename | Rename the marker (no key of its own) |
+| :rename | Rename the marker |
 | b | Quick key: then a digit puts it on the marker (taken from another marker if needed); the marker's own digit removes it |
 | d d | Delete the marker, its automations and the stretches starting there |
 
@@ -433,7 +528,7 @@ The scenes: their number of values, of uses and where they are used.
 | Up / Down | Select a scene |
 | Enter | The scene's screen: its name, ramps and values |
 | n | New scene (empty) |
-| :rename | Rename the scene (no key of its own; also Enter on the name in its screen) |
+| :rename | Rename the scene (also Enter on the name in its screen) |
 | d d | Delete it; its uses keep its values, as plain stretches (the mix does not change) |
 
 In a scene's screen: on its name Enter renames it; on a ramp `i`/`o`
@@ -478,7 +573,7 @@ speed when it is not 1.  The speed applies to backward playback and to
 the fine-tune loop too; the mix and the export are not affected.
 
 Placing a marker precisely: slow down around the spot, Backspace to go
-back if too far, the key above Enter to drop the marker where it is
+back if too far, the new marker key to drop the marker where it is
 heard.
 
 ## Playing backward
@@ -521,7 +616,8 @@ First put in place what will hold the value, then adjust it: the
 adjustment goes there.
 
 1. Go to a marker (Tab/Shift+Tab, `g`, the markers view) or create one
-   (the key above Enter in a top view).  That marker becomes the *current marker*.
+   (the new marker key, in a top view, on a track's screen or in the
+   list of its pieces).  That marker becomes the *current marker*.
 2. Choose the parameter: in a parameters list (tracks -> effects ->
    parameters), the one selected; elsewhere, the current track's volume,
    or its pan if that is what you last changed.
@@ -535,9 +631,9 @@ adjustment goes there.
      switches).  With an *envelope* values are interpolated linearly
      between markers.
    * Shift+U: from that marker until a marker (Enter: the next one, or
-     type its number, or `end`): a *stretch*.  Afterwards it is what it
-     would be without the stretch: the base value, or a point
-     automation's; change those and the stretch follows.
+     type its number, or `end`): a *stretch*.  After it, the parameter
+     goes back to the value it would have without the stretch: its base
+     value, or a point automation's.
    * Shift+S: apply a *scene* (a named set of values on any tracks)
      from that marker until a marker.  A new, empty scene is offered in
      the list.  Adjusting then changes the value for this use of the
@@ -559,11 +655,14 @@ arrives at the first marker, the exit ramp starts at the second) or
 ramp ends at the second).  By default the entry is outer and the exit
 inner: the stretch's values are there from its first marker, and what
 was there is back at its second.  Their duration is the default ramp
-(`:default-ramp`).  A stretch's ramps, else its scene's, else these
-defaults apply.  In the marker screen, on a stretch's ramp, `i` and `o`
+(`:default-ramp`).  These defaults apply when neither the stretch nor
+its scene sets its ramps; what the stretch sets comes before what its
+scene sets.  In the marker screen, on a stretch's ramp, `i` and `o`
 put the ramp inside or outside the stretch, and Enter sets its duration.
 
-Stretches can overlap: the inner one, or else the later one, wins.
+Stretches can overlap.  Where two of them set the same parameter, the
+one inside the other wins; when neither is inside the other, the one
+that starts later wins.
 
 ### Where edits go
 
@@ -594,8 +693,9 @@ range, it stops there (the others go on).
   same one on the other tracks comes first; type to filter), then the
   formula.  If their values differ (base, automations, stretch or scene
   values), it asks whose to keep, and says what the other side loses.
-- A parameter can join a group: link it with any member.  Linking two
-  parameters each in a group is refused: unlink one first.
+- To add a parameter to a group, link it with any of its members.  Two
+  parameters that are each in a group already cannot be linked: unlink
+  one of them first.
 - **Unlink**: Shift+L on a linked parameter, then the first line.  It
   keeps the group's values, and the others stay linked.
 - **A whole track**: in the tracks view, `:link-track`: every parameter of the effects
@@ -611,16 +711,16 @@ and the volume and pan keys say it on the status line.
 
 ### Turning a track off: the Amplitude effect
 
-Muting a track (`m`) silences it for the whole project: it is a setting,
-not something that changes along the song.  To silence a track for a
-passage only, or fade it out and back in, use the Amplitude effect.
-The builtin Amplitude effect multiplies by 0 to 1 (shown as a
-percentage).  Insert it where wanted and automate it like any
-parameter: ramping it from 100% to 0% fades the track out to silence
-(a ramp in dB never gets there), and its gain stays as it was for when
-it comes back.  Before a reverb, the reverb's tail rings on.  Note that a
-gain lowered before a compressor is partly made up by the compressor:
--20 dB there is not off.
+Muting a track (`m`) silences it for the whole project: it is a
+setting, not something that changes along the song.  To silence a track
+for a passage only, or fade it out and back in, use the Amplitude
+effect.  The builtin Amplitude effect goes from 0% (silence) to 100% (as
+it is).  Insert it where wanted and automate it like any parameter:
+ramping it from 100% to 0% fades the track out to complete silence,
+which lowering its volume in dB never reaches, and leaves the volume as
+it was for when the track comes back.  Before a reverb, the reverb's
+tail rings on.  Note that a gain lowered before a compressor is partly
+made up by the compressor: -20 dB there is not off.
 
 ## Recording
 
@@ -647,16 +747,26 @@ an interface's input):
 ### Recording a take
 
 - Select the track the take should sound like and press Shift+R:
-  recording starts from the position, the project playing along.
+  recording starts from the position, the project playing along
+  (forward, at normal speed, even if it was not).
   Shift+R again, or Space, stops.
 - The take becomes a new track next to it, with the same effects,
   volume, pan and output as the selected track (from the Master: a
   plain new track).  Its file goes into the `takes/` directory beside
   the project.
+- The take is mono if the input has one channel, and stereo otherwise.
+  To hear only one side of a stereo take, add the Stereo to mono effect
+  and set its left and right percentages: 100 and 0 for the left side,
+  0 and 100 for the right.
 - While recording, the header says RECORDING and the status line shows
   the time recorded and the input's level, and says if it clips.
+- Nothing can cut a take short by accident: until it ends, the keys that
+  would move or change what is played (seeking, repeating, soloing,
+  editing tracks and so on) do nothing, and the status line says so.  You
+  can still look around the screens, change volumes, pans and mutes, and
+  drop markers.
 - Recording past the end of the project extends it as needed.
-- If the computer cannot keep up, the playback pauses a moment; the
+- If the computer cannot keep up, the sound is interrupted a moment; the
   take goes on, and the status line says where afterwards.
 - The person recorded can have a mix of their own in their headphones
   (more of their voice, less of the rest, say), different from what you
@@ -677,22 +787,28 @@ take will have:
   it with `m`, delete it with `d`.  Its details show the input it
   hears; Enter there chooses another.  The probe (`p`) on its first
   effect lets you hear the input as it comes in.
+- A microphone plugged into one side of a stereo input is heard on that
+  side only.  Add the Stereo to mono effect to the monitor track, set to
+  that side (left 100 and right 0, or the reverse), and pan the track as
+  you like.  Takes recorded from it get the effect too; their files
+  keep both sides.
 - Shift+M on the monitor track turns it on/off.  Muted, it still shows
-  the level and can record, but is not heard.
+  the level and can record, but is not heard: its input stays open
+  until you turn it off.
 - Shift+R on the monitor track records a take: the take sounds as you
   heard it, and the monitor track stays ready for the next one.
 - Its details say how late you hear yourself.  Part of it comes from
   the devices themselves: an interface's own direct monitoring
   (sometimes called sidetone mixing), if it has one, has no delay at
   all.
-- It is saved with the project, but a project always opens with it
-  off, so that opening a project never turns a microphone on
-  automatically.  Ctrl+Z
-  right after opening turns back on those that were on, muted.
+- It is saved with the project.  If it was on when you saved, it is on
+  again when you open the project, but muted, so that opening a project
+  never plays a microphone by surprise.  The status line says so: press
+  Ctrl+Z right after opening to unmute it, or `m` on the track.
 - A microphone heard through speakers in the same room howls: use
   headphones.  Ctrl+Space stops everything at once, from any screen:
-  playback, recording and monitoring.  Ctrl+Z then brings monitoring
-  back, muted.
+  playback, recording and monitoring.  Ctrl+Z then turns monitoring
+  back on: deal with the howl first, or mute the track with `m`.
 
 ## Lining up the devices: their lags
 
@@ -721,8 +837,9 @@ kept for every project.
 Audio interfaces made for recording do best here: their inputs and
 outputs run on one clock, so a lag measured once stays put.  Everyday
 devices (USB speakers, headphone adapters, a laptop's own sound,
-Bluetooth) each run on a clock of their own, and their lags can shift
-by a millisecond or two each time they start.  Even a good interface
+Bluetooth) each run on a clock of their own, and start a few
+milliseconds sooner or later each time.  MixLab follows that for sound
+cards, and lines them up within 10 seconds or so; not for Bluetooth.  Even a good interface
 may play later than it says (one measured here: 15 ms), so measure it
 too.
 
@@ -735,6 +852,10 @@ To measure them, with one microphone:
    microphone).  It plays noise, keep the volume low, until it comes
    back steadily: a few seconds, longer for a device just woken up.
    The status line says how late it came back, and the lag that gives.
+   If the project plays to other outputs too, one measurement does them
+   all: each plays its own noise at the same time, so put the
+   microphone where it hears every one (the headphones next to it, the
+   speakers on).  This is more exact than one after the other.
 3. Measure them all with the same microphone, in any order: the
    quickest gets 0, each other one how much later it plays.  This
    also sets the microphone's latency as an input, so takes recorded
@@ -742,7 +863,7 @@ To measure them, with one microphone:
 
 The Lag line then says, for instance, "5.8 ms after Earbud, measured
 with Adapter mic".  Measure again after changing what is plugged where,
-or if "nothing came back" (the status line says why: too quiet, the
+or if the noise was not found (the status line says why: too quiet, the
 room too noisy, the device still settling).  Enter on Lag sets it by
 hand instead: for a device no microphone can hear (a Bluetooth headset
 with its own delay published, say), or to adjust by ear; Escape leaves
@@ -759,8 +880,8 @@ who made them.
 
 - A value adjusted several times in a row (`=` pressed five times) is
   one change, until you change something else, pause for 5 seconds or
-  save; adjusted back to where it was, no change at all.  Things added
-  or removed are a change each.
+  save.  If you put it back where it was, it does not count as a change.
+  Each thing added or removed is a change of its own.
 - While you adjust a value, tune markers or type, undo waits: Enter or
   Escape first.
 - Mute, solo, the position, the speed and repeat are not undone (a
@@ -774,9 +895,10 @@ who made them.
 and when; the state now is marked `(now)`, changes undone `(undone)`,
 and the last line is the project as loaded.  Enter on a line puts the
 project as that change left it, undoing (or redoing) everything after it
-at once; type to filter.  Nothing is lost: making a change after going
-back keeps the changes undone, as a change of its own ("back 3 steps"),
-so undo can still walk back through all of them.
+at once; type to filter.  Nothing is lost if you then make a new change:
+the changes you had undone stay in the history, and going back is listed
+as a change too ("back 3 steps"), so that Ctrl+Z can still reach all of
+them.
 
 ### After a crash
 
@@ -803,8 +925,8 @@ Saving the project, or quitting MixLab, deletes the copy.
 
 ## Commands (press `:` then type to filter, Enter to run)
 
-Besides the actions of the current screen (with their keys, or by their
-names: `:rename`), `:` lists these (see Choosing from a list):
+`:` lists the actions of the current screen, and these commands, which
+work from every screen (see Choosing from a list):
 
 | Command | Key | Action |
 |---------|-----|--------|
@@ -812,7 +934,11 @@ names: `:rename`), `:` lists these (see Choosing from a list):
 | load |  | Load a project file |
 | export |  | The export screen: its range, format and file, then Export (see Export) |
 | goto | g | Go to a time (seconds, M:SS or H:MM:SS); `g` takes a marker number too |
-| sample-rate |  | The project's sample rate: what the mix runs and plays at, and what exports use unless given their own. The list says how many track files are at each rate, and what PipeWire does with the master mix at each; files at other rates are resampled. Not while recording |
+| cut-show |  | Take the passage from the marker reached to the next out of every track; the markers after it move earlier with the music |
+| copy-show |  | Play that passage again at another marker, in every track |
+| tune-show-join |  | At a marker where the whole song was cut or copied: slide what follows by ear |
+| reload-files |  | Open the tracks' audio files again, after another program changed them: MixLab does not notice by itself. The project and its unsaved changes stay as they are. Not while recording |
+| sample-rate |  | The project's sample rate: the mix runs and plays at it, and exports use it unless you choose another for them. The list says how many track files are at each rate, and what PipeWire does with the master mix at each; files at other rates are resampled. Not while recording |
 | default-ramp |  | Set the project's default step ramp (also the stretches' default ramps) |
 | scene-from-marker |  | Make a scene of the current marker's automations; the marker becomes a use of it until a marker |
 | play, pause, stop | Space (play / pause) | Play, pause, stop |
@@ -857,10 +983,18 @@ While it exports, the playback keys work (Space,
 Backspace, the six-key block, Tab, the marker keys 0-9, repeat, speed);
 the others wait until the export is done.  ESC cancels it.
 
+The file is stereo, or mono when everything heard in it is mono: mono
+tracks, none of them panned, and no effect that makes stereo, such as
+most reverbs.  A muted track does not count.  Each stem is mono or
+stereo on its own.  To make any mix mono, add Stereo to mono to the
+master mix's effects.
+
 When done, the status line says what the file holds: its loudness
 (LUFS, as streaming services measure it), its true peak (dBTP; the
 limiter keeps it at its ceiling), and the frames clipped: "Exported to
-song.flac: -14.3 LUFS, true peak -1.0 dBTP, no frames clipped".
+song.flac: -14.3 LUFS, true peak -1.0 dBTP, no frames clipped".  It
+starts with "mono" for a mono file, whose loudness reads 3 dB lower
+than that of the same sound in a stereo file.
 
 ## Remote control
 
@@ -871,14 +1005,14 @@ with `--control`, or type `:control` (again to close it).  Programs talk
 to it with `mixlab-ctl` (`tools/mixlab-ctl` when not installed; see
 [docs/REMOTE_CONTROL.md](docs/REMOTE_CONTROL.md)).
 
-- Its changes happen between your key presses.  While you are typing or
-  adjusting something, they wait until you are done.
+- Its changes happen between your key presses.  While you are typing in a
+  text field or adjusting a value, they wait until you are done.
 - The status line says who changed what, by the name the program gives
   (`mixlab-ctl --as NAME`): "Claude: Talk at M40-41, lead gain 6 dB".
 - Its changes can be undone like yours (see Undo and history).
   `:control-undo` undoes the last remote change, with whatever you
   changed since (Ctrl+Y brings yours back).
-- Nothing is saved unless you ask, and quitting is yours.
+- It saves only when you ask for it, and leaves quitting to you.
 - Everything is logged: each change in `:log`, and every request in a
   log file beside the project.
 

@@ -155,16 +155,19 @@ def test_a_failure_of_the_check_itself_is_an_error_not_a_crash(monkeypatch, capf
 
 
 def test_no_core_dump_is_left_by_a_crashing_plugin():
-    """A child checking an effect has a core size limit of 0 (a crashing
-    plugin's core dump, left behind, slow enough to pass for a hang).
-    Asked of the child itself: looking for a core file proves nothing
-    where cores go to systemd-coredump or apport."""
-    code = ("import resource, sys, types\n"
+    """A child checking an effect has a core size limit of 0 and is not
+    dumpable (a crashing plugin's core dump, left behind, slow enough to
+    pass for a hang; where cores are piped to apport or systemd-coredump
+    the limit alone does not keep the kernel from running it, and a
+    crash took over a second on Ubuntu).  Asked of the child itself:
+    looking for a core file proves nothing there."""
+    code = ("import ctypes, resource, sys, types\n"
             "fake = types.ModuleType('mixlab.mixengine')\n"
             "class Engine:\n"
             "    @staticmethod\n"
             "    def check_effect(kind, say, rate):\n"
             "        say('LIMIT %d' % resource.getrlimit(resource.RLIMIT_CORE)[0])\n"
+            "        say('DUMPABLE %d' % ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))\n"
             "fake.Engine = Engine\n"
             "sys.modules['mixlab.mixengine'] = fake\n"
             "resource.setrlimit(resource.RLIMIT_CORE, (resource.getrlimit(resource.RLIMIT_CORE)[1],) * 2)\n"
@@ -173,7 +176,7 @@ def test_no_core_dump_is_left_by_a_crashing_plugin():
     r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
                        timeout=60)
     assert r.returncode == 0, r.stderr
-    assert r.stdout == "LIMIT 0\n"
+    assert r.stdout == "LIMIT 0\nDUMPABLE 0\n"
 
 
 def test_a_checker_killed_ends_its_children(faulty, tmp_path):

@@ -36,10 +36,15 @@ fn burst_at(k: u64) -> u64 {
 const BURSTS: u64 = 60;
 /// Within 1 ms (PipeWire smooths the device's timing: seen within 0.5 ms)
 const TOLERANCE_NS: f64 = 1e6;
-/// Through the stretcher, within 8 ms: Rubber Band spreads a sharp
-/// attack ahead of it (at half speed, the burst starts about 5 ms early),
-/// while a smooth sound lands within a few frames
-const STRETCHED_NS: f64 = 8e6;
+/// Through the stretcher, within 12 ms: Rubber Band spreads a sharp
+/// attack ahead of it, while a smooth sound lands within a few frames.
+/// How far ahead depends on where the attack falls in Rubber Band's
+/// hops, and on its version: at half speed with Rubber Band 3.3.0
+/// (Ubuntu 24.04), burst after burst, 4.3 to 7.0 ms early (104 to 167
+/// frames of the project, the same values at every run); and the first
+/// burst after the start has been seen 10 ms early (239 frames), the
+/// next ones coming back to those values within two bursts
+const STRETCHED_NS: f64 = 12e6;
 
 fn burst_sample(_: usize, n: u64) -> i32 {
     for k in 1..=BURSTS {
