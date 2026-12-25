@@ -2,6 +2,21 @@
 
 Newest first.
 
+## 1.3
+
+- Exporting is faster, by a third for a concert of 2 h 36, and five times
+  for the same one cut into pieces: a track costs nothing where it does
+  not sound, and the tracks and buses go on with the next seconds while
+  the costliest finish.
+- The effects of a bus rest while nothing sounds in it, as those of a
+  track do: less processor time, playing and exporting.
+- Documentation cleanups: the engine's design document is shorter, and split
+  by subject.
+- **Projects from and to Nama (experimental):** `nama2mixlab` makes a
+  MixLab project from a [Nama](https://github.com/bolangi/nama) project,
+  and `mixlab2nama` does the reverse.  Each lists what it could not
+  convert.
+
 ## 1.2.1
 
 - `make gpkg` builds Gentoo's package, as `make rpm` and `make deb` build

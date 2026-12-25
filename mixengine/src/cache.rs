@@ -3,7 +3,7 @@
 
 //! Decoded-audio cache: rows of pages, decoder scheduling and eviction
 //!
-//! See docs/technical/ENGINE_DESIGN.md, "Disk streaming and cache".  Row r holds page
+//! See docs/technical/STREAMING_DESIGN.md, "The cache".  Row r holds page
 //! r (PAGE frames) of every track: one entry per channel, naming a page of
 //! the pool, or the shared zero page (silence: a piece's track outside its
 //! window, or a page decoded as pure silence), so that the memory a row
@@ -1260,7 +1260,7 @@ mod tests {
         assert_eq!(d.lock().readahead, 5 * PAGE as u64);
     }
 
-    /// The worked example of docs/technical/ENGINE_DESIGN.md
+    /// The worked example of docs/technical/STREAMING_DESIGN.md
     #[test]
     fn worked_example_seek_during_read_ahead() {
         let tracks = [1, 2, 1, 1];

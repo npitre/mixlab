@@ -3,8 +3,8 @@
 How the sound goes from the tracks to the outputs, and how every path is
 kept on the same frame.  The engine's part is in
 `mixengine/src/routing.rs`, `mixer.rs` and `export.rs`, and
-[ENGINE_DESIGN.md](ENGINE_DESIGN.md) (Signal flow) goes into its
-details.  The tests are in `mixengine/tests/routing.rs` and
+[ENGINE_DESIGN.md](ENGINE_DESIGN.md) says how the engine runs them.  The
+tests are in `mixengine/tests/routing.rs` and
 `tests/test_buses.py`.
 
 ## What it is for
@@ -35,10 +35,11 @@ details.  The tests are in `mixengine/tests/routing.rs` and
   the file when exporting.  It always exists and cannot be deleted.  Its
   chain is the effects added to it, then its volume and pan, then the
   master limiter.
-- **Stem**: a track or bus whose output is a file of its own, written when
-  exporting.  It is not in the master mix.  Frame n of a stem is frame n
-  of the export: a stem goes neither through the master mix's effects nor
-  through its limiter, and none of their latency is added to it.
+- **Stem** (`Output::Stem`): a track or bus whose output is a file of its
+  own, written when exporting.  It is not in the master mix.  Frame n of a
+  stem is frame n of the export: a stem goes neither through the master
+  mix's effects nor through its limiter, and none of their latency is added
+  to it.
 - **Send**: a builtin effect, anywhere in a chain, which lets the sound
   through unchanged and adds a copy of it, at its own level, to a bus.
   Before the track's volume, it is what consoles call a pre-fader send;
@@ -79,7 +80,8 @@ headphones, with an EQ of their own.
   have nothing to do with it otherwise.  Nothing else goes or sends to
   it, it sends nothing, it goes back neither to the master mix nor to a
   bus, and it is not soloed.
-- It goes to a device, or **nowhere** until its device is chosen: a bus
+- It goes to a device, or **nowhere** (`Output::Nowhere`) until its device is
+  chosen: a bus
   the master mix starts sending to goes nowhere if it went anywhere but
   to a device.  Only such a bus can go nowhere.
 - It is not exported, and cannot be a stem: that would be the mix's file
@@ -128,19 +130,20 @@ lengths: a node without one has no delay line on its output.
   already.
 - **Starting** (a start, a seek), the chains and the delay lines must
   hold what came before.  A pre-roll runs first, unheard, which each node
-  joins at its own point (ENGINE_DESIGN.md, Signal flow).
+  joins at its own point (see [Starting at a position](#starting-at-a-position)).
 - **Automation** follows the sound, not the clock: each effect reads its
   automation at the frame its audio comes from (`Chain::trail`).  A
   change automated at 10.000 s hits the frame recorded at 10.000 s on
   every path.
-- **A change of latency** while playing (a plugin whose lookahead follows
-  a setting, an effect added or bypassed, a send moved) changes leads.
-  They are checked at every block, and the nodes concerned are primed
-  again at once.  With sends, the first frames after the change may be
-  off until the next start, since a node may then feed several buses.
+- **A change of latency** while playing (a plugin whose lookahead follows a
+  setting, an effect added or bypassed, a send moved) changes leads.  They
+  are checked at every block, and the nodes concerned are primed again at
+  once (a bus by pre-rolling what feeds it, without its sends).  With sends,
+  the first frames after the change may be off until the next start, since a
+  node may then feed several buses.
 
 The delay lines are allocated with the routing, never in the real-time
-callback, and long enough for any latency the engine compensates: 2^18
+callback (`Ring`), and long enough for any latency the engine compensates: 2^18
 frames at 48 kHz, more at higher rates or when buses are deeply nested
 (`Routing::ring_size`).  A change of latency only changes how far back
 they are read.
@@ -149,7 +152,36 @@ Devices each have a lag of their own beyond this, and land a little
 sooner or later at each start, which the engine follows:
 see [DEVICES_DESIGN.md](DEVICES_DESIGN.md).
 
+### Starting at a position
+
+Each node must give out first what its consumers need first (its start: at
+most the position, before it by the latency after a send).  So each joins a
+pre-roll at its own offset (`Routing::join`): a track at its start less its
+lead, a bus less its latency too (`Mixer::prime_tracks`).
+
+1. The tracks are primed to their start
+   ([EFFECTS_DESIGN.md](EFFECTS_DESIGN.md), Latency).
+2. The pre-roll runs from the earliest join to the position, each node joining
+   at its own, processed as when playing, nothing mixed, in steps ending at
+   every join (`preroll_step`).  The delay lines and the buses' chains fill.
+
+It is spread over blocks as the tracks' priming (40% of a block's time each).
+The decoders read as far behind the position as the earliest start
+(`Status::reads_behind`).  The export runs the same pre-roll, the same steps,
+then chunks with each node at its lead: the same frames as playback.
+
+**Before the project's start,** nothing is read.  A track's start is clamped
+so that its input starts at the project's start at the earliest, unless
+looping (a bus's, its own input).  Its output may start before it, since a
+send before a lookahead must send its first frames on time: its priming then
+gets silence for what precedes the start, at position 0 for the automation.
+The export does the same.
+
 ### Processing order and exactness
+
+- `Routing::new` orders the buses (Kahn's algorithm).
+- A send (`builtin::SendFx`) goes to the bus its spec names
+  (`EffectSpec::bus`).
 
 - The tracks are processed in parallel on the mixing threads, and each
   bus on the real-time thread as soon as its inputs are done, while the
@@ -180,9 +212,10 @@ rule, worked out for what is heard in it (ENGINE_DESIGN.md, Export).
 ## Mute and solo
 
 - A muted track or bus is silent on every path: its output and its sends.
-- Soloing a track or a bus is for hearing what it produces, and nothing
-  else.  Everything goes on being processed as usual, and only two things
-  change:
+  Its level is still measured.
+- Soloing a track or a bus (`Command::Solo`) is for hearing what it
+  produces, and nothing else.  Everything goes on being processed as usual,
+  and only two things change:
   - every feed into the master mix is gated (silent), the soloed one's
     own among them if it feeds the master mix;
   - the soloed track or bus gets a *direct access* to the master mix,
@@ -300,6 +333,10 @@ the status line names the stems, with the frames clipped in them.
   that add up to the mix, send the groups to their stem buses with sends
   at 0 dB at the end of their chains, the groups still going to the
   master mix.
+- A stem is written in the same pass, frame by frame where it belongs, beside
+  the export's file (`export::stem_path`: the stem's name, the export's
+  extension and format).  Its clipped frames are counted (no limiter) and its
+  loudness measured.  It is complete or not there, as the mix.
 - When playing, a stem is processed but not heard, except soloed.
 - What goes to a device is not exported.
 - Mute silences a track on every path, so in the stems too.  A solo is
@@ -366,15 +403,31 @@ one frame off leaves a difference the size of the signal.
   seek, and exported.  A failing graph is shrunk to the smallest one that
   fails, and its seed kept (`routing.proptest-regressions`).
 - **Threads**: the same bit for bit on one and on several.
+- **Playing**: from the start, after a seek, looping, backward, and exported.
+- **Sends**: one at 0 dB after a chain, or before delays, is exactly what the
+  chain has there; a send's automated level is a gain's.
 - **Export**: what plays is what is written; stems start on the mix's
-  frame and add up to it; a solo changes none of the files.
-- **Changes while playing**: an output, a send, a reverb bus set up.
+  frame and, in 32-bit float, add up to it exactly, with delays everywhere
+  too; a track as a stem is that track alone; a solo changes none of the
+  files; a cancel leaves none.
+- **Changes while playing**: an output, a send, a reverb bus set up; a routing
+  change lands on the frame.
+- **Buses at rest**: silent while what feeds them is, their sound whole again
+  after.
 - **Solo and probe**: against the same output rendered alone, and, for the
   master mix's chain, against its later effects bypassed.
 - **Devices**: each output gets its own sound on the mix's frame, whatever
   the lags.
 - **Refusals**: loops, a second source for a device or a stem, a stem
   named as a path or as another file.
+
+Each of the tests of delays and sends was checked to fail with the delays, the
+delay lines or the pre-roll broken.
+
+There is one known difference between playing and exporting.  Playback feeds
+the mix track from its latency ahead of the position played, the export from
+the start, so a stateful effect (a filter) before a latency on the mix track
+starts from another state (a bit or two, fading).
 
 `tests/test_buses.py` covers the rest from MixLab's side: the project
 model and its file, undo, the screens, and devices that come and go.

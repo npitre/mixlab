@@ -126,10 +126,10 @@ delayed by
 
     late + lag_main - (early_o + lag_o + feed_o)
 
-where `late` is the mix track's latency and the limiter's, and `feed_o`
-is how far behind the mix its stream plays what it is given (its feed's
-delay, without what it slides by to follow its device: see [ENGINE_DESIGN.md](ENGINE_DESIGN.md), Signal flow).  When that
-would be negative, the mix is held back by the difference (the `extra`
+where `late` is the mix track's latency and the limiter's, and `feed_o` is
+how far behind the mix its stream plays what it is given (its feed's delay,
+without what it slides by to follow its device: see [Feeds](#feeds)).  When
+that would be negative, the mix is held back by the difference (the `extra`
 of `Mixer::follow_latency`), so that it is not.  A device's lag therefore
 needs no negative Delay in its bus.  One still works: its latency adds to
 `early_o`.
@@ -150,11 +150,10 @@ this does not matter.
 ### Following where the devices land
 
 A lag is what stays the same at each start.  Something else does not:
-PipeWire fills the buffers of two devices to different levels, and
-reports the same latency for both.  With two USB devices on a Raspberry
-Pi 5, the second one landed up to 4 ms before or after the first, a
-different place at each start, and moved for 5 to 10 s before staying
-there.
+PipeWire fills the buffers of two devices to different levels, and reports
+the same latency for both.  The second of two USB devices may land a few ms
+before or after the first, at a different place at each start, and move for
+several seconds before staying there.
 
 The driver knows how late each device plays: Linux gives it in
 `/proc/asound/cardN/pcmMp/subS/status` (`delay`, which includes what is on
@@ -177,12 +176,10 @@ sound card's (Bluetooth) is left alone, and so is one whose card has
 several outputs running, since which is which is not known.  `:dump` says
 what is made up for.
 
-Measured with two microphones, at each start, whichever output is the
-main one: once settled, the two devices stayed 1.4 to 1.8 ms apart with an
-input open (at cycles of 1024 and of 128 frames), and 0.95 ms without one.
-The difference between those two is probably PipeWire's resampler: it runs
-for a device following another's clock, and not for the one that leads,
-which is an input when there is one.  It is not made up for.
+Once settled, a small difference stays, half a millisecond or so more with
+an input open.  It is probably PipeWire's resampler, which runs for a device
+following another's clock, and not for the one that leads, an input when
+there is one.  It is not made up for.
 
 ### Calibrating the lags with one microphone
 
@@ -194,16 +191,14 @@ plus the microphone's.  The result is kept by microphone and output in
 rate (`OFFSET_RATE`), as an input's latency is: both are times, converted
 to the rate of the project they are used in.
 
-When the project plays to other outputs as well, they are all measured
-at once (`measure_together`): one engine plays a noise of its own on
-each, and each noise is looked for in the same recordings (`find_noise`,
-which whitens what was recorded, so that a quiet output is found under a
-loud one).  Measured one after the other, each from a start of its own,
-two outputs came out up to 4 ms off their real difference on a Raspberry
-Pi 5, and in the wrong order with one of two microphones.  Each noise is
-to be found at the same place for ten seconds in a row, rather than five:
-just started, an output may still jump by 6 ms.
-Heard together, two microphones agreed within 0.1 ms.  An output measured
+When the project plays to other outputs as well, they are all measured at
+once (`measure_together`): one engine plays a noise of its own on each, and
+each noise is looked for in the same recordings (`find_noise`, which whitens
+what was recorded, so that a quiet output is found under a loud one).
+Measured one after the other, each from a start of its own, two outputs
+could come out some ms off their real difference, even in the wrong order.
+Each noise is to be found at the same place for ten seconds in a row, rather
+than five: just started, an output may still jump.  An output measured
 before, but not heard this time, keeps its difference with those measured
 both times (`calibrate_together`).
 
@@ -251,6 +246,110 @@ When an attempt fails, the last second it recorded is kept in
 `~/.cache/mixlab/failed-measurement/`, with what it was measured with
 (the noise can be made again from its seed).  Only the last failed
 measurement is kept.
+
+## How the engine plays to several devices
+
+A track or bus that goes to a device (`Output::Device`; empty: the system
+default, PipeWire's default sink, which may move while playing) is not in
+the mix.  It plays at the position played, as the mix does.
+
+- **One source per device:** `export::outs_of` refuses two, as it does for a
+  stem.  Sounds are summed in buses only, so sharing a device is a bus's job,
+  and each device gets one stream.  Two streams on one device would also play
+  a feed's delay apart (see below).  A named device and the system default
+  being the same one is the one case not caught: they are told apart, as the
+  default may move.
+- **On the mix's frames:** it is rendered with the mix, ahead by the mix
+  track's latency, and does not go through the limiter.  Its block goes
+  through a delay line of both latencies, the fade with it.
+
+### Feeds
+
+Each block forward, the output's block is written to its feed (`feed.rs`): a
+lock-free ring, one writer, one reader, holding 341 ms at any rate.  It is
+faded as the mix, with silence for what is not mixed forward (stopped with no
+live track on, backward, through the stretcher, or a loop playing from its
+rendering): a cycle's worth each cycle.  A second PipeWire stream plays the
+feed.
+
+The engine's streams share a `node.group`: PipeWire drives them with one
+driver, the other device following it (resampled), so they do not drift
+apart.  Each is a client of its own, though, run in its own thread: the main
+stream runs before the feed's in some cycles, after it or alongside in
+others.  How much is in the feed then varies by a cycle, so the feed's stream
+does not read by that, but by the cycles' times:
+
+- PipeWire gives every stream it runs in a cycle the same time
+  (`pw_time.now`, the driver's).  The mixer marks in each feed which frame its
+  cycle starts at (`Feed::mark`).
+- The feed's stream reads the frames written before its cycle by the longer of
+  the two streams' cycles, and 128 frames more (`Feed::read_at`): those of the
+  cycle before, all written by then, whichever ran first.
+- It reads on from where it was while within 48 frames of that (the cycles'
+  wake-ups are a little off), and jumps there otherwise (at first, after
+  running dry).
+
+That delay (`Feed::delay`) only grows, as the cycles do.  It is counted in the
+output's lag (`out_ahead`; see [A device's lag](#a-devices-lag)): the mix is
+held back by it.  It includes 5 ms in reserve, which the reader uses to go
+ahead when its device plays later than the main one (`Feed::set_late`; see
+[Following where the devices land](#following-where-the-devices-land)).  It
+slides there, 3 frames in a thousand, between frames by a cubic
+(`Feed::copy_stretched`).
+
+Without the cycles' times (the tests reading the feeds), the reader keeps
+2048 frames there instead, waiting for them at first and after running dry,
+and dropping what goes beyond twice that.
+
+### The streams' properties
+
+- **`node.lock-quantum`,** on the feeds' streams: the cycle keeps its length
+  while a second device plays.  Otherwise, another program asking for
+  shorter cycles (a screen reader's speech) moves the two devices apart by
+  several ms.  The latencies PipeWire reports do not show it.
+- **`node.dont-fallback`,** on a stream to a device named: a device that is
+  not there, or goes away, must not be played elsewhere.  WirePlumber links
+  such a stream to the default device instead (a cue mix on the speakers).
+  With this, the stream waits linked to nothing.
+- **`node.dont-move`,** on every stream to a device named, the master mix's
+  too.  When a stream is linked to the device that is the default,
+  WirePlumber 0.5 marks it "follow the default" in its metadata, which then
+  overrides its target.  The stream would move with the default, which a
+  device named must not do.  One with `node.dont-fallback` is destroyed on
+  the next rescan, leaving its client and no node: a track sent to the
+  default device by name would play nowhere.
+- **`node.always-process`,** and no autoconnect, to silence the master mix
+  while devices of their own play: the main stream is linked to nothing
+  (`Engine::start_unlinked_output`), and PipeWire still runs it, by the driver
+  of its group.
+
+The silent output has no such streams.  The feeds are written all the same:
+tests read them.
+
+### A device that comes and goes
+
+WirePlumber links a stream only when it starts, so the stream must be started
+again once its device is there.  MixLab follows PipeWire's announcements for
+this, with no polling (`mixlab/engine.py`, `_watch_outputs`): while a track or
+bus plays to a device of its own, it follows the shared monitor
+([Following the devices](#following-the-devices)).
+
+- When a device it waits for appears, `Engine::restart_outputs` starts its
+  stream again at once.
+- Just after the streams were started, `Engine::revive_outputs` starts again
+  those whose feeds were not read since (`Feed::asked`), should a device have
+  appeared meanwhile.  It does not start again a stream that ran before its
+  device was unplugged, so `restart_outputs` is needed when the device comes
+  back.
+
+### Tests
+
+The engine's tests of a device followed (`feed.rs`, `follow.rs`) run a sine
+through a feed whose device becomes later or sooner, at cycles of 128 to 1024
+frames.  The frames must be exactly where they should be before and after,
+with no step or bend beyond a sine's while sliding.  They also read the
+driver's status text, and check that the looks between two writes are left
+out.  Real devices are only checked by hand, with a microphone.
 
 ## Inputs
 

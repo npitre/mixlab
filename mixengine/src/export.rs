@@ -6,16 +6,16 @@
 //! Uses the same effect chains, run on the same block size with envelopes
 //! evaluated at the same frames, the same summing order and the same
 //! master limiter as playback, so the file holds exactly what plays (apart
-//! from playback's fades).  Tracks are processed in parallel, chunk by
-//! chunk, while the mix track runs over the chunk before; then the buses,
-//! each after those feeding it; the sums are done in the same order.
+//! from playback's fades).  Tracks and buses are processed in parallel,
+//! chunk by chunk, each bus after what feeds it, a few chunks under way at
+//! once; the mix track follows; the sums are done in the same order.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::dsp::Limiter;
+use crate::dsp::{silent, Limiter};
 use crate::engine::Output;
 use crate::effects::{self, Buffers, Chain, EffectSpec, MAX_FRAMES, new_buffers};
 use crate::bail;
@@ -26,6 +26,10 @@ use crate::routing::{Dest, Input, Ring, Routing, SendRoute, sends_of};
 use crate::source::Source;
 
 const CHUNK: usize = 65536;
+
+/// Chunks under way at once (see Jobs): a bus's effects take one while its
+/// tracks take the next and the bus after it the one before
+const AHEAD: usize = 3;
 
 /// What an export wrote
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -183,12 +187,6 @@ struct Work {
     track: ExportTrack,
     chain: Chain,
     bufs: Buffers,
-    input: Vec<Vec<f32>>,
-    out_l: Vec<f32>,
-    out_r: Vec<f32>,
-    error: Option<Error>,
-    /// Its time on the last chunk
-    cost: Duration,
     /// How far ahead it reads: its effects' latency (see process_track),
     /// None before its first chunk
     ahead: Option<usize>,
@@ -199,43 +197,125 @@ struct Work {
     /// silence after, as the mix track's extra frames are)
     read: u64,
     limit: u64,
-    /// Its delay lines: its output's, if it has sends, and its sends' (the
-    /// send's index among the routing's, its effect)
+    /// Its source was left where it was while nothing was read of it (see
+    /// process_track): to be put at `read` before the next frames
+    moved: bool,
     rings: Rings,
 }
 
-/// A node's delay lines (see Routing::time), filled as it gives out
+/// A chunk of a node's sound, left and right (CHUNK frames each)
+type Sound = Box<[Vec<f32>; 2]>;
+
+/// What a node gives in one chunk: None, silence
 #[derive(Default)]
+struct Gave {
+    /// Its output, as late as its delay (Routing::out_delay)
+    out: Option<Sound>,
+    /// Each of its sends, likewise (as in Rings::sends)
+    sends: Vec<Option<Sound>>,
+    /// Soloed: its output as late as its lead (see Graph::gave)
+    solo: Option<Sound>,
+}
+
+/// Chunks of sound to use again, their contents left as they were: only
+/// what sounds takes any, few of the hundreds of tracks of a project cut
+/// into pieces
+#[derive(Default)]
+struct Pool(Mutex<Vec<Sound>>);
+
+impl Pool {
+    fn take(&self) -> Sound {
+        lock(&self.0).pop().unwrap_or_else(|| Box::new([vec![0.0; CHUNK], vec![0.0; CHUNK]]))
+    }
+
+    fn give(&self, sound: Option<Sound>) {
+        lock(&self.0).extend(sound);
+    }
+
+    /// What `ring` gives `delay` late, over the last n frames
+    fn delayed(&self, ring: &Ring, delay: usize, n: usize) -> Option<Sound> {
+        let mut sound = self.take();
+        let [l, r] = &mut *sound;
+        l[..n].fill(0.0);
+        r[..n].fill(0.0);
+        ring.add_delayed(delay, n, &mut l[..n], &mut r[..n]);
+        if silent(&l[..n]) && silent(&r[..n]) {
+            self.give(Some(sound));
+            return None;
+        }
+        Some(sound)
+    }
+}
+
+/// A node's delay lines (see Routing::time), filled as it gives out: the
+/// node reads them itself, as late as each is to be, so that what takes
+/// its sound needn't know how far it has got since
 struct Rings {
-    out: Option<Ring>,
+    /// Its output's, if it has sends, and its delay
+    out: Option<(Ring, usize)>,
+    /// Its sends' (their effect, their delay)
     sends: Vec<(usize, usize, Ring)>,
+    /// Its output's, soloed, and its lead
+    solo: Option<(Ring, usize)>,
 }
 
 impl Rings {
-    fn new(routing: &Routing, node: usize, capacity: usize) -> Self {
+    fn new(routing: &Routing, node: usize, capacity: usize, solo: bool) -> Self {
         let sends: Vec<_> = routing.node_sends[node].iter()
-            .map(|&k| (k, routing.sends[k].fx, Ring::new(capacity))).collect();
-        Rings { out: if sends.is_empty() { None } else { Some(Ring::new(capacity)) }, sends }
+            .map(|&k| (routing.sends[k].fx, routing.send_delay[k], Ring::new(capacity)))
+            .collect();
+        Rings { out: (!sends.is_empty()).then(|| (Ring::new(capacity), routing.out_delay[node])),
+                sends, solo: solo.then(|| (Ring::new(capacity), routing.lead[node])) }
     }
 
-    /// Its sends gave silence for k frames (its track not processed)
-    fn silent(&mut self, k: usize) {
-        let zero = [0f32; MAX_FRAMES];
-        for (_, _, ring) in self.sends.iter_mut() {
-            ring.push(&zero[..k], &zero[..k]);
-        }
+    /// Its sends gave silence for n frames (its effects not run)
+    fn silent(&mut self, n: usize) {
+        push_silence(self.sends.iter_mut().map(|s| &mut s.2), n);
     }
 
     /// Note what a chain's sends gave in the k frames it just processed
     fn sending(&mut self, chain: &Chain, k: usize) {
-        for (_, fx, ring) in self.sends.iter_mut() {
+        for (fx, _, ring) in self.sends.iter_mut() {
             match chain.send(*fx) {
                 Some((bufs, ch)) => ring.push(&bufs[0][..k], &bufs[ch.min(2) - 1][..k]),
-                None => {
-                    let zero = [0f32; MAX_FRAMES];
-                    ring.push(&zero[..k], &zero[..k]);
-                }
+                None => push_silence([ring], k),
             }
+        }
+    }
+
+    /// The node's n frames done, its output `out` (None: silence) and its
+    /// sends noted: what it gives of them
+    fn gave(&mut self, out: Option<Sound>, n: usize, pool: &Pool) -> Gave {
+        for (ring, _) in self.out.iter_mut().chain(self.solo.iter_mut()) {
+            match &out {
+                Some(s) => ring.push(&s[0][..n], &s[1][..n]),
+                None => push_silence([ring], n),
+            }
+        }
+        let late = |line: &Option<(Ring, usize)>| {
+            line.as_ref().and_then(|(ring, delay)| pool.delayed(ring, *delay, n))
+        };
+        let solo = late(&self.solo);
+        let sends = self.sends.iter().map(|(_, d, ring)| pool.delayed(ring, *d, n)).collect();
+        let out = match &self.out {
+            Some(_) => {
+                pool.give(out);
+                late(&self.out)
+            }
+            None => out,
+        };
+        Gave { out, sends, solo }
+    }
+}
+
+fn push_silence<'a>(rings: impl IntoIterator<Item = &'a mut Ring>, n: usize) {
+    let zero = [0f32; MAX_FRAMES];
+    for ring in rings {
+        let mut at = 0;
+        while at < n {
+            let k = (n - at).min(MAX_FRAMES);
+            ring.push(&zero[..k], &zero[..k]);
+            at += k;
         }
     }
 }
@@ -244,14 +324,191 @@ impl Rings {
 struct BusWork {
     chain: Chain,
     bufs: Buffers,
-    out_l: Vec<f32>,
-    out_r: Vec<f32>,
-    mute: bool,
     /// The position of its first frame in (from its join: see Routing),
     /// and the frames given to its chain so far
     base: u64,
     in_done: u64,
     rings: Rings,
+}
+
+/// What is to do of the chunks under way, for threads to take one job (a
+/// node over a chunk) at a time: the earliest chunk first, then the
+/// costliest.  A node takes a chunk once it is done with the one before,
+/// and a bus once all that feeds it is done with the same (the same as
+/// Mixer's order when playing, see Routing::consumers).  A bus of costly
+/// effects feeding another is thus not waited for by the whole of the next
+/// chunk: only its own effects set the pace.
+struct Jobs<'a> {
+    routing: &'a Routing,
+    tracks: usize,
+    state: Mutex<State>,
+    /// For the workers: a job is ready, or the end
+    ready: Condvar,
+    /// For the caller: a chunk is done, or a failure
+    done: Condvar,
+}
+
+struct State {
+    /// The chunks under way, `first` the number of the first
+    chunks: VecDeque<Under>,
+    first: usize,
+    /// The jobs ready: chunk, node
+    ready: Vec<(usize, usize)>,
+    /// Each node's time on the last chunk it did
+    cost: Vec<Duration>,
+    /// No more jobs are to be taken
+    stop: bool,
+    /// A worker panicked: its chunk will never be done
+    failed: bool,
+    error: Option<Error>,
+}
+
+/// A chunk under way
+struct Under {
+    /// Its frames
+    n: usize,
+    /// What each node waits for: its inputs, itself over the chunk before
+    waiting: Vec<usize>,
+    done: Vec<bool>,
+    left: usize,
+    /// Each node's cost, those after it that wait for it included
+    cost: Vec<Duration>,
+}
+
+impl<'a> Jobs<'a> {
+    /// `cost`: a first guess at each node's
+    fn new(routing: &'a Routing, tracks: usize, cost: Vec<Duration>) -> Self {
+        Jobs { routing, tracks, ready: Condvar::new(), done: Condvar::new(),
+               state: Mutex::new(State { chunks: VecDeque::new(), first: 0, ready: Vec::new(),
+                                         cost, stop: false, failed: false, error: None }) }
+    }
+
+    /// One more chunk to do, of n frames
+    fn open(&self, n: usize) {
+        let mut state = lock(&self.state);
+        let state = &mut *state;
+        // (the longest way to the end from each: a track of little cost
+        // feeding a costly bus goes early)
+        let (tracks, routing) = (self.tracks, self.routing);
+        let mut cost = state.cost.clone();
+        let nodes = cost.len();
+        for node in routing.order.iter().rev().map(|&b| tracks + b).chain(0..tracks) {
+            let after = routing.consumers[node].iter().map(|&b| cost[tracks + b]).max();
+            cost[node] += after.unwrap_or_default();
+        }
+        let mut waiting: Vec<usize> = std::iter::repeat(0).take(tracks)
+            .chain(routing.inputs.iter().map(|i| i.len())).collect();
+        if let Some(before) = state.chunks.back() {
+            for (w, done) in waiting.iter_mut().zip(&before.done) {
+                *w += usize::from(!done);
+            }
+        }
+        let chunk = state.first + state.chunks.len();
+        state.ready.extend((0..nodes).filter(|&k| waiting[k] == 0).map(|k| (chunk, k)));
+        state.chunks.push_back(Under { n, waiting, done: vec![false; nodes], left: nodes, cost });
+        self.ready.notify_all();
+    }
+
+    /// Wait for the first chunk under way to be done: its number and its
+    /// frames; or the error of a track, None if a worker panicked
+    fn first_done(&self) -> Result<Option<(usize, usize)>> {
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(e) = state.error.take() {
+                return Err(e);
+            }
+            if state.failed {
+                return Ok(None);
+            }
+            if state.chunks[0].left == 0 {
+                return Ok(Some((state.first, state.chunks[0].n)));
+            }
+            state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// The first chunk is done with: what the nodes gave is taken
+    fn close(&self) {
+        let mut state = lock(&self.state);
+        state.chunks.pop_front();
+        state.first += 1;
+    }
+
+    /// The next job, waiting for one if need be: chunk, node, frames; None
+    /// once stopped
+    fn take(&self) -> Option<(usize, usize, usize)> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.stop {
+                return None;
+            }
+            let s = &*state;
+            let next = (0..s.ready.len()).max_by_key(|&i| {
+                let (chunk, node) = s.ready[i];
+                (std::cmp::Reverse(chunk), s.chunks[chunk - s.first].cost[node])
+            });
+            if let Some(i) = next {
+                let (chunk, node) = state.ready.swap_remove(i);
+                return Some((chunk, node, state.chunks[chunk - state.first].n));
+            }
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// A job was done, in this time, or it failed
+    fn finish(&self, chunk: usize, node: usize, result: Result<Duration>) {
+        let mut state = lock(&self.state);
+        let state = &mut *state;
+        match result {
+            Ok(cost) => state.cost[node] = cost,
+            Err(e) => {
+                state.error.get_or_insert(e);
+                state.stop = true;
+                self.ready.notify_all();
+                self.done.notify_all();
+                return;
+            }
+        }
+        let at = chunk - state.first;
+        let had = state.ready.len();
+        let State { chunks, ready, .. } = state;
+        let under = &mut chunks[at];
+        under.done[node] = true;
+        under.left -= 1;
+        if at == 0 && under.left == 0 {
+            self.done.notify_all();
+        }
+        let mut one_less = |under: &mut Under, chunk: usize, node: usize| {
+            under.waiting[node] -= 1;
+            if under.waiting[node] == 0 {
+                ready.push((chunk, node));
+            }
+        };
+        for &b in &self.routing.consumers[node] {
+            one_less(under, chunk, self.tracks + b);
+        }
+        if let Some(next) = chunks.get_mut(at + 1) {
+            one_less(next, chunk + 1, node);
+        }
+        // (this thread takes one of them)
+        for _ in had + 1..state.ready.len() {
+            self.ready.notify_one();
+        }
+    }
+}
+
+/// Dropped, stops the workers: when the caller leaves, however it does,
+/// and when a worker panics, so that none waits forever for another
+struct Stop<'a>(&'a Jobs<'a>);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.stop = true;
+        state.failed |= std::thread::panicking();
+        self.0.ready.notify_all();
+        self.0.done.notify_all();
+    }
 }
 
 /// Render frames [start, end) of the mix to a 24-bit FLAC file.  `progress` gets
@@ -426,18 +683,17 @@ pub fn render_mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<us
 /// lookahead) is compensated as playback does: its first frames out are
 /// dropped, and as many more mixed at the end.
 ///
-/// The tracks of a chunk are shared out among `workers` threads one at a
-/// time, the costliest first (by their time on the chunk before), so
-/// that one costly track does not hold the others up behind it; and the
-/// mix track's chain and `sink` run on this thread over one chunk while
-/// the workers process the next.
+/// The tracks and buses of the chunks under way (AHEAD at most) are shared
+/// out among `workers` threads one at a time, the costliest first (by
+/// their time on the chunk before), each bus after what feeds it (see
+/// Jobs); the sums, the mix track's chain and `sink` run on this thread,
+/// one chunk after the other as they are done.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
        master: &[EffectSpec], rate: u32, start: u64, end: u64, extra: u64, workers: usize,
        sink: &mut dyn FnMut(&mut [f32], &mut [f32], u64) -> Result<bool>,
        outs: &mut dyn FnMut(usize, &[f32], &[f32]) -> Result<()>) -> Result<bool> {
-    // (the caller's thread runs the mix track and the buses: its mode put
-    // back after)
+    // (the caller's thread runs the mix track: its mode put back after)
     let _ftz = crate::dsp::NoDenormals::new();
     let mut master = Chain::new(master, 2, rate);
     let mut master_bufs = new_buffers();
@@ -476,33 +732,34 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
         .max().copied().unwrap_or(0);
     let capacity = longest + CHUNK + MAX_FRAMES + 1;
     let joined = |node: usize| routing.joined(node, start, None);
-    let mut bus_work: Vec<BusWork> = buses.iter().enumerate()
-        .map(|(b, spec)| {
+    let nodes = ntracks + buses.len();
+    let solo = solo.filter(|&s| s == SOLO_NOTHING || s < nodes);
+    let muted: Vec<bool> = tracks.iter().map(|t| t.mute).chain(buses.iter().map(|b| b.mute))
+        .collect();
+    // (a first guess at each one's cost: its effects)
+    let cost = tracks.iter().map(|t| t.effects.len()).chain(buses.iter().map(|b| b.effects.len()))
+        .map(|n| Duration::from_nanos(n as u64)).collect();
+    let bus_work: Vec<Mutex<BusWork>> = buses.iter().enumerate()
+        .map(|(b, _)| {
             let chain = std::mem::replace(&mut bus_chains[b], Chain::new(&[], 2, rate));
             let node = ntracks + b;
             let into = joined(node) + (routing.lead[node]
                                        + chain.compensated()) as i64;
-            BusWork { chain, bufs: new_buffers(), out_l: vec![0.0; CHUNK],
-                      out_r: vec![0.0; CHUNK], mute: spec.mute,
-                      base: offset_in(None, start, into), in_done: 0,
-                      rings: Rings::new(&routing, node, capacity) }
+            Mutex::new(BusWork { chain, bufs: new_buffers(),
+                                 base: offset_in(None, start, into), in_done: 0,
+                                 rings: Rings::new(&routing, node, capacity, solo == Some(node)) })
         })
         .collect();
     let work: Vec<Mutex<Work>> = tracks
         .into_iter()
         .enumerate()
         .map(|(t, track)| {
-            let ch = track.source.channels();
-            // (a first guess at its cost: its effects)
-            let cost = Duration::from_nanos(track.effects.len() as u64);
             let chain = std::mem::replace(&mut track_chains[t], Chain::new(&[], 1, rate));
             let ahead = (routing.lead[t] + chain.compensated()) as u64;
             let read = offset_in(None, start, joined(t) + ahead as i64);
-            Mutex::new(Work { track, chain, bufs: new_buffers(),
-                              input: vec![vec![0.0; CHUNK]; ch], out_l: vec![0.0; CHUNK],
-                              out_r: vec![0.0; CHUNK], error: None, cost, ahead: None,
-                              read, limit: end + ahead,
-                              rings: Rings::new(&routing, t, capacity) })
+            Mutex::new(Work { track, chain, bufs: new_buffers(), ahead: None,
+                              read, limit: end + ahead, moved: false,
+                              rings: Rings::new(&routing, t, capacity, solo == Some(t)) })
         })
         .collect();
     // (all at once: over a network each seek waits for a few round trips)
@@ -523,276 +780,275 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
     // The pre-roll, as playback's (Mixer::prime_tracks): from the
     // earliest join to the start, each node joining at its own, the same
     // steps; nothing mixed
-    let solo = solo.filter(|&s| s == SOLO_NOTHING || s < work.len() + bus_work.len());
-    let mut solo_ring = Ring::new(capacity);
+    let gave = (0..AHEAD).map(|_| (0..nodes).map(|_| RwLock::default()).collect()).collect();
+    let graph = ExportGraph { work, buses: bus_work, muted, routing: &routing, gave,
+                              pool: Pool::default() };
     {
-        let mut graph = ExportGraph { work: &work, buses: &mut bus_work, routing: &routing,
-                                      solo, solo_ring: &mut solo_ring };
-        let nodes = routing.lead.len();
         let mut at = (0..nodes).map(joined).min().unwrap_or(0);
         while at < 0 {
             let next = preroll_step(&routing, start, None, at);
             let n = (next - at) as usize;
-            for (t, w) in work.iter().enumerate() {
-                if joined(t) <= at {
-                    process_track(&mut lock(w), n);
-                    graph.note_solo(t, n);
+            for node in (0..ntracks).chain(routing.order.iter().map(|&b| ntracks + b)) {
+                if joined(node) <= at {
+                    graph.process(0, node, n)?;
                 }
             }
-            for &b in &routing.order {
-                if joined(ntracks + b) <= at {
-                    graph.process_bus(b, n);
-                }
-            }
+            graph.recycle(0);
             at = next;
         }
     }
-    if let Some(e) = work.iter().find_map(|w| lock(w).error.take()) {
-        return Err(e);
-    }
-    let workers = workers.clamp(1, work.len().max(1));
-    let (mut mix_l, mut mix_r) = (vec![0f32; CHUNK], vec![0f32; CHUNK]);
-    let (mut out_l, mut out_r) = (vec![0f32; CHUNK], vec![0f32; CHUNK]);
-    // Frames processed by the tracks, and by the mix track
-    let (mut done, mut mixed) = (0u64, 0u64);
-    // The mix track's latency, known once it ran (plugins report it
-    // then), and the frames handed
-    let mut latency: Option<u64> = None;
-    let mut handed = 0u64;
-    // Frames of the chunk summed in mix_l/mix_r, waiting for the mix track
-    let mut pending = 0;
-    loop {
-        // The next chunk of the tracks: all of them but for the
-        // latency's, not known before the mix track's first chunk
-        let length = total + extra + latency.unwrap_or(0);
-        let n = if latency.is_none() && pending > 0 {
-            0
-        } else {
-            (length.saturating_sub(done)).min(CHUNK as u64) as usize
-        };
-        if n == 0 && pending == 0 {
-            break;
-        }
-        let mut stop = false;
-        let mut order: Vec<usize> = (0..work.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(lock(&work[i]).cost));
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| -> Result<()> {
-            if n > 0 {
-                let (order, next, work) = (&order, &next, &work);
-                for _ in 0..workers {
-                    scope.spawn(move || {
-                        let _ftz = crate::dsp::NoDenormals::new();
-                        while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            process_track(&mut lock(&work[i]), n);
-                        }
-                    });
+    let jobs = Jobs::new(&routing, ntracks, cost);
+    std::thread::scope(|scope| -> Result<bool> {
+        let (jobs, graph) = (&jobs, &graph);
+        let _stop = Stop(jobs);
+        for _ in 0..workers.clamp(1, nodes.max(1)) {
+            scope.spawn(move || {
+                let _ftz = crate::dsp::NoDenormals::new();
+                let _stop = Stop(jobs);
+                while let Some((chunk, node, n)) = jobs.take() {
+                    let began = Instant::now();
+                    let result = graph.process(chunk, node, n);
+                    jobs.finish(chunk, node, result.map(|()| began.elapsed()));
                 }
+            });
+        }
+        let (mut mix_l, mut mix_r) = (vec![0f32; CHUNK], vec![0f32; CHUNK]);
+        // Frames given to the workers, summed, and run through the mix track
+        let (mut given, mut done, mut mixed) = (0u64, 0u64, 0u64);
+        // The mix track's latency, known once it ran (plugins report it
+        // then), and the frames handed
+        let mut latency: Option<u64> = None;
+        let mut handed = 0u64;
+        let mut under = 0;
+        loop {
+            // As many chunks as may be under way: all of them but for the
+            // latency's, not known before the mix track's first chunk
+            while under < AHEAD {
+                let n = match latency {
+                    Some(l) => (total + extra + l).saturating_sub(given).min(CHUNK as u64),
+                    None if given == 0 => (total + extra).min(CHUNK as u64),
+                    None if given + CHUNK as u64 <= total + extra => CHUNK as u64,
+                    None => 0,
+                };
+                if n == 0 {
+                    break;
+                }
+                jobs.open(n as usize);
+                given += n;
+                under += 1;
             }
-            // Meanwhile, the mix track over the chunk before
-            if pending > 0 {
-                let k = pending;
-                let mut at = 0;
-                while at < k {
-                    let b = (k - at).min(MAX_FRAMES);
-                    master_bufs[0][..b].copy_from_slice(&mix_l[at..at + b]);
-                    master_bufs[1][..b].copy_from_slice(&mix_r[at..at + b]);
-                    let ch = master.process(&mut master_bufs, &[(start + mixed + at as u64, b)]);
-                    mix_l[at..at + b].copy_from_slice(&master_bufs[0][..b]);
-                    mix_r[at..at + b].copy_from_slice(&master_bufs[ch.min(2) - 1][..b]);
-                    if latency.is_none() {
-                        latency = Some(master.compensated() as u64);
+            if under == 0 {
+                return Ok(true);
+            }
+            let Some((chunk, n)) = jobs.first_done()? else {
+                // (a worker panicked: so does the scope, once they ended)
+                return Ok(false);
+            };
+            // The outputs of their own (the stems), of the export's frames
+            let k = total.saturating_sub(done).min(n as u64) as usize;
+            if k > 0 {
+                for (o, node) in routing.outs.iter().enumerate() {
+                    mix_l[..n].fill(0.0);
+                    mix_r[..n].fill(0.0);
+                    if let Some(node) = *node {
+                        graph.add_input(chunk, Input::Out(node), &mut mix_l[..n], &mut mix_r[..n]);
                     }
-                    at += b;
+                    outs(o, &mix_l[..k], &mix_r[..k])?;
                 }
-                // (what the mix track held at first: not part of the mix)
-                let skip = latency.unwrap_or(0).saturating_sub(mixed).min(k as u64) as usize;
-                if skip < k {
-                    if !sink(&mut mix_l[skip..k], &mut mix_r[skip..k], handed)? {
-                        stop = true;
+            }
+            // The sum: the tracks, then the buses, going to the mix track;
+            // or soloing, the soloed one alone, its lead late (see
+            // Graph::gave)
+            mix_l[..n].fill(0.0);
+            mix_r[..n].fill(0.0);
+            match solo {
+                Some(SOLO_NOTHING) => {}
+                Some(s) => add(&read(&graph.gave[chunk % AHEAD][s]).solo, &mut mix_l[..n],
+                               &mut mix_r[..n]),
+                None => {
+                    for &node in &routing.top {
+                        graph.add_input(chunk, Input::Out(node), &mut mix_l[..n],
+                                        &mut mix_r[..n]);
                     }
-                    handed += (k - skip) as u64;
-                }
-                mixed += k as u64;
-            }
-            Ok(())
-        })?;
-        if stop {
-            return Ok(false);
-        }
-        pending = 0;
-        if n == 0 {
-            continue;
-        }
-        if let Some(e) = work.iter().find_map(|w| lock(w).error.take()) {
-            return Err(e);
-        }
-        // The buses, each after those feeding it
-        let mut graph = ExportGraph { work: &work, buses: &mut bus_work, routing: &routing,
-                                      solo, solo_ring: &mut solo_ring };
-        for t in 0..ntracks {
-            graph.note_solo(t, n);
-        }
-        for &b in &routing.order {
-            graph.process_bus(b, n);
-        }
-        // The outputs of their own (the stems), of the export's frames
-        let k = total.saturating_sub(done).min(n as u64) as usize;
-        if k > 0 {
-            for (o, node) in routing.outs.iter().enumerate() {
-                // (the chunk's n frames, of which the first k are the
-                // export's: a node read from its delay line gives its
-                // last frames)
-                out_l[..n].fill(0.0);
-                out_r[..n].fill(0.0);
-                if let Some(node) = *node {
-                    graph.add_input(Input::Out(node), n, &mut out_l[..n], &mut out_r[..n]);
-                }
-                outs(o, &out_l[..k], &out_r[..k])?;
-            }
-        }
-        // The sum: the tracks, then the buses, going to the mix track; or
-        // soloing, the soloed one alone, its lead late (see Graph::gave)
-        mix_l[..n].fill(0.0);
-        mix_r[..n].fill(0.0);
-        match solo {
-            Some(SOLO_NOTHING) => {}
-            Some(s) => solo_ring.add_delayed(routing.lead[s], n, &mut mix_l[..n],
-                                             &mut mix_r[..n]),
-            None => {
-                for &node in &routing.top {
-                    graph.add_input(Input::Out(node), n, &mut mix_l[..n], &mut mix_r[..n]);
                 }
             }
+            done += n as u64;
+            // (room for one more chunk, for the workers to go on with
+            // meanwhile)
+            graph.recycle(chunk);
+            jobs.close();
+            under -= 1;
+            if let Some(l) = latency {
+                let more = (total + extra + l).saturating_sub(given).min(CHUNK as u64);
+                if more > 0 {
+                    jobs.open(more as usize);
+                    given += more;
+                    under += 1;
+                }
+            }
+            // The mix track over it
+            let mut at = 0;
+            while at < n {
+                let b = (n - at).min(MAX_FRAMES);
+                master_bufs[0][..b].copy_from_slice(&mix_l[at..at + b]);
+                master_bufs[1][..b].copy_from_slice(&mix_r[at..at + b]);
+                let ch = master.process(&mut master_bufs, &[(start + mixed + at as u64, b)]);
+                mix_l[at..at + b].copy_from_slice(&master_bufs[0][..b]);
+                mix_r[at..at + b].copy_from_slice(&master_bufs[ch.min(2) - 1][..b]);
+                if latency.is_none() {
+                    latency = Some(master.compensated() as u64);
+                }
+                at += b;
+            }
+            // (what the mix track held at first: not part of the mix)
+            let skip = latency.unwrap_or(0).saturating_sub(mixed).min(n as u64) as usize;
+            if skip < n {
+                if !sink(&mut mix_l[skip..n], &mut mix_r[skip..n], handed)? {
+                    return Ok(false);
+                }
+                handed += (n - skip) as u64;
+            }
+            mixed += n as u64;
         }
-        pending = n;
-        done += n as u64;
-    }
-    Ok(true)
+    })
 }
 
-/// The tracks and buses of an export, for the buses: on the caller's
-/// thread, the tracks' frames of a chunk being done
+/// The tracks and buses of an export, and what they give
 struct ExportGraph<'a> {
-    work: &'a [Mutex<Work>],
-    buses: &'a mut [BusWork],
+    work: Vec<Mutex<Work>>,
+    buses: Vec<Mutex<BusWork>>,
+    /// The nodes muted
+    muted: Vec<bool>,
     routing: &'a Routing,
-    /// The node soloed, and its output noted (see Graph::gave)
-    solo: Option<usize>,
-    solo_ring: &'a mut Ring,
+    /// What each node gave, for each chunk under way (its number modulo
+    /// AHEAD): written by the node, then read by the buses it feeds and
+    /// for the sums, then given back (recycle)
+    gave: Vec<Vec<RwLock<Gave>>>,
+    pool: Pool,
+}
+
+/// Add what a node gave to l and r (as long as the chunk)
+fn add(sound: &Option<Sound>, l: &mut [f32], r: &mut [f32]) {
+    if let Some(s) = sound {
+        // (slices of one length: no bounds checks, vectorized)
+        let n = l.len();
+        for (m, x) in l.iter_mut().zip(&s[0][..n]) {
+            *m += x;
+        }
+        for (m, x) in r.iter_mut().zip(&s[1][..n]) {
+            *m += x;
+        }
+    }
 }
 
 impl ExportGraph<'_> {
-    /// Note the soloed node's last n frames out
-    fn note_solo(&mut self, node: usize, n: usize) {
-        if self.solo != Some(node) {
-            return;
-        }
-        match node.checked_sub(self.work.len()) {
-            None => {
-                let w = lock(&self.work[node]);
-                self.solo_ring.push(&w.out_l[..n], &w.out_r[..n]);
-            }
-            Some(b) => {
-                let bus = &self.buses[b];
-                self.solo_ring.push(&bus.out_l[..n], &bus.out_r[..n]);
+    /// A node's next n frames, its part of a chunk
+    fn process(&self, chunk: usize, node: usize, n: usize) -> Result<()> {
+        let gave = match node.checked_sub(self.work.len()) {
+            None => process_track(&mut lock(&self.work[node]), n, &self.pool)?,
+            Some(b) => self.process_bus(chunk, b, n),
+        };
+        *self.gave[chunk % AHEAD][node].write().unwrap_or_else(|e| e.into_inner()) = gave;
+        Ok(())
+    }
+
+    /// What the nodes gave of a chunk is not needed any more
+    fn recycle(&self, chunk: usize) {
+        for gave in &self.gave[chunk % AHEAD] {
+            let gave = std::mem::take(&mut *gave.write().unwrap_or_else(|e| e.into_inner()));
+            for sound in gave.sends.into_iter().chain([gave.out, gave.solo]) {
+                self.pool.give(sound);
             }
         }
     }
 
-    /// Add what an input gives (its last n frames out, as late as its
-    /// delay; nothing from a muted node) to l and r, as Graph::add_input
-    fn add_input(&self, input: Input, n: usize, l: &mut [f32], r: &mut [f32]) {
+    /// Add what an input gives of a chunk (nothing from a muted node) to l
+    /// and r, as Graph::add_input
+    fn add_input(&self, chunk: usize, input: Input, l: &mut [f32], r: &mut [f32]) {
         let rt = self.routing;
-        let tracks = self.work.len();
         let (node, send) = match input {
             Input::Out(m) => (m, None),
             Input::Send(k) => (rt.sends[k].node, Some(k)),
         };
-        let add = |rings: &Rings, out_l: &[f32], out_r: &[f32], l: &mut [f32], r: &mut [f32]| {
-            match send {
-                Some(k) => {
-                    if let Some((_, _, ring)) = rings.sends.iter().find(|t| t.0 == k) {
-                        ring.add_delayed(rt.send_delay[k], n, l, r);
+        if self.muted[node] {
+            return;
+        }
+        let gave = read(&self.gave[chunk % AHEAD][node]);
+        match send {
+            None => add(&gave.out, l, r),
+            Some(k) => {
+                if let Some(i) = rt.node_sends[node].iter().position(|&x| x == k) {
+                    // (nothing there before the node joined: see the pre-roll)
+                    if let Some(sound) = gave.sends.get(i) {
+                        add(sound, l, r);
                     }
-                }
-                None => match &rings.out {
-                    Some(ring) => ring.add_delayed(rt.out_delay[node], n, l, r),
-                    None => {
-                        // (slices of one length: no bounds checks, vectorized)
-                        for (m, x) in l[..n].iter_mut().zip(&out_l[..n]) {
-                            *m += x;
-                        }
-                        for (m, x) in r[..n].iter_mut().zip(&out_r[..n]) {
-                            *m += x;
-                        }
-                    }
-                },
-            }
-        };
-        match node.checked_sub(tracks) {
-            None => {
-                let w = lock(&self.work[node]);
-                if !w.track.mute {
-                    add(&w.rings, &w.out_l, &w.out_r, l, r);
-                }
-            }
-            Some(b) => {
-                let bus = &self.buses[b];
-                if !bus.mute {
-                    add(&bus.rings, &bus.out_l, &bus.out_r, l, r);
                 }
             }
         }
     }
 
-    /// Bus b's next n frames out: what feeds it summed (its last n frames,
-    /// see add_input), run through its chain (by blocks, as when playing)
-    fn process_bus(&mut self, b: usize, n: usize) {
-        let mut sum_l = std::mem::take(&mut self.buses[b].out_l);
-        let mut sum_r = std::mem::take(&mut self.buses[b].out_r);
-        sum_l[..n].fill(0.0);
-        sum_r[..n].fill(0.0);
+    /// Bus b's next n frames out: what feeds it summed (see add_input), run
+    /// through its chain (by blocks, as when playing)
+    fn process_bus(&self, chunk: usize, b: usize, n: usize) -> Gave {
+        let mut bus = lock(&self.buses[b]);
+        let bus = &mut *bus;
+        let mut sum = self.pool.take();
+        let [sum_l, sum_r] = &mut *sum;
+        let (sum_l, sum_r) = (&mut sum_l[..n], &mut sum_r[..n]);
+        sum_l.fill(0.0);
+        sum_r.fill(0.0);
         for &input in &self.routing.inputs[b] {
-            self.add_input(input, n, &mut sum_l, &mut sum_r);
+            self.add_input(chunk, input, sum_l, sum_r);
         }
-        let bus = &mut self.buses[b];
         let mut at = 0;
+        let mut rested = true;
         while at < n {
             let k = (n - at).min(MAX_FRAMES);
+            let segs = [(bus.base + bus.in_done, k)];
+            let silent_in = silent(&sum_l[at..at + k]) && silent(&sum_r[at..at + k]);
+            bus.in_done += k as u64;
+            if silent_in && bus.chain.rests(&segs) {
+                // (its effects at rest: silence, already there)
+                bus.rings.silent(k);
+                at += k;
+                continue;
+            }
+            rested = false;
             bus.bufs[0][..k].copy_from_slice(&sum_l[at..at + k]);
             bus.bufs[1][..k].copy_from_slice(&sum_r[at..at + k]);
-            let ch = bus.chain.process(&mut bus.bufs, &[(bus.base + bus.in_done, k)]);
+            let ch = bus.chain.process(&mut bus.bufs, &segs);
+            bus.chain.rest(silent_in, &bus.bufs, ch, k);
             bus.rings.sending(&bus.chain, k);
             sum_l[at..at + k].copy_from_slice(&bus.bufs[0][..k]);
             sum_r[at..at + k].copy_from_slice(&bus.bufs[ch.min(2) - 1][..k]);
-            bus.in_done += k as u64;
             at += k;
         }
-        if let Some(ring) = bus.rings.out.as_mut() {
-            ring.push(&sum_l[..n], &sum_r[..n]);
+        let mut out = Some(sum);
+        if rested {
+            self.pool.give(out.take());
         }
-        bus.out_l = sum_l;
-        bus.out_r = sum_r;
-        self.note_solo(self.work.len() + b, n);
+        bus.rings.gave(out, n, &self.pool)
     }
 }
 
-fn lock(w: &Mutex<Work>) -> std::sync::MutexGuard<'_, Work> {
+fn read<T>(w: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    w.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock<T>(w: &Mutex<T>) -> MutexGuard<'_, T> {
     w.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The next n frames out of a track (from `start` on), into its own
-/// buffers: decoded (silence once past the end of the export, its lead
+/// The next n frames out of a track (from `start` on): decoded (silence once past the end of the export, its lead
 /// added: see Work::lead), run through its effects.  A track whose
 /// effects delay the sound reads that far ahead, as when playing
 /// (Mixer::render): before its first frames, its chain is given the
 /// frames from the start, what comes out dropped; its input then goes on
 /// from there, and comes out as the frames from the start.
-fn process_track(w: &mut Work, n: usize) {
-    let began = Instant::now();
-    let ahead = match w.ahead {
-        Some(a) => a,
+fn process_track(w: &mut Work, n: usize, pool: &Pool) -> Result<Gave> {
+    let channels = w.track.source.channels();
+    match w.ahead {
+        Some(_) => {}
         None => {
             let a = w.chain.compensated();
             w.ahead = Some(a);
@@ -815,80 +1071,68 @@ fn process_track(w: &mut Work, n: usize) {
                 let mut got = 0;
                 while got < k {
                     let mut bufs: Vec<&mut [f32]> =
-                        w.bufs.iter_mut().take(w.input.len()).map(|b| &mut b[got..k]).collect();
-                    match w.track.source.read(&mut bufs) {
-                        Ok(0) => break,
-                        Ok(r) => got += r,
-                        Err(e) => {
-                            w.error = Some(e);
-                            return;
-                        }
+                        w.bufs.iter_mut().take(channels).map(|b| &mut b[got..k]).collect();
+                    match w.track.source.read(&mut bufs)? {
+                        0 => break,
+                        r => got += r,
                     }
                 }
-                for b in w.bufs.iter_mut().take(w.input.len()) {
+                for b in w.bufs.iter_mut().take(channels) {
                     b[got..k].fill(0.0);
                 }
                 w.chain.process(&mut w.bufs, &[(from + (at - silent) as u64, k)]);
                 at += k;
             }
-            a
         }
-    };
-    let _ = ahead;
+    }
     let frame = w.read;
     let real = w.limit.saturating_sub(frame).min(n as u64) as usize;
     w.read += n as u64;
+    let segs = [(frame, n)];
+    // (outside its window: silence, known without reading it)
+    let outside = w.track.source.window()
+        .is_some_and(|(from, to)| frame + n as u64 <= from || frame >= to);
+    if outside && (w.chain.quiet(&segs) || w.chain.rests(&segs)) {
+        w.moved = true;
+        w.rings.silent(n);
+        return Ok(w.rings.gave(None, n, pool));
+    }
+    if std::mem::take(&mut w.moved) {
+        w.track.source.seek(frame)?;
+    }
+    let mut sound = pool.take();
     let mut got = 0;
     while got < real {
-        let mut bufs: Vec<&mut [f32]> = w.input.iter_mut().map(|b| &mut b[got..real]).collect();
-        match w.track.source.read(&mut bufs) {
-            Ok(0) => break,
-            Ok(k) => got += k,
-            Err(e) => {
-                w.error = Some(e);
-                return;
-            }
+        let mut bufs: Vec<&mut [f32]> = sound.iter_mut().take(channels).map(|b| &mut b[got..real]).collect();
+        match w.track.source.read(&mut bufs)? {
+            0 => break,
+            k => got += k,
         }
     }
-    for b in w.input.iter_mut() {
+    for b in sound.iter_mut().take(channels) {
         b[got..n].fill(0.0);
     }
     // (its input silent: past its end, or the file's own silence)
-    let silent_in = w.input.iter().take(w.track.source.channels())
-        .all(|b| b[..n].iter().all(|&v| v == 0.0));
-    if w.chain.quiet(&[(frame, n)]) || (silent_in && w.chain.rests(&[(frame, n)])) {
-        // (outside its window, or its effects at rest on silence: silence,
-        // not processed; its sends silent)
-        w.out_l[..n].fill(0.0);
-        w.out_r[..n].fill(0.0);
-        let mut at = 0;
-        while at < n {
-            let k = (n - at).min(MAX_FRAMES);
-            w.rings.silent(k);
-            at += k;
-        }
-        if let Some(ring) = w.rings.out.as_mut() {
-            ring.push(&w.out_l[..n], &w.out_r[..n]);
-        }
-        w.cost = began.elapsed();
-        return;
+    let silent_in = sound.iter().take(channels).all(|b| silent(&b[..n]));
+    if silent_in && w.chain.rests(&segs) {
+        // (its effects at rest on silence: silence, not processed)
+        pool.give(Some(sound));
+        w.rings.silent(n);
+        return Ok(w.rings.gave(None, n, pool));
     }
     // Same block size as playback
     let mut at = 0;
     while at < n {
         let k = (n - at).min(MAX_FRAMES);
-        for (c, inp) in w.input.iter().enumerate() {
+        for (c, inp) in sound.iter().take(channels).enumerate() {
             w.bufs[c][..k].copy_from_slice(&inp[at..at + k]);
         }
         let ch = w.chain.process(&mut w.bufs, &[(frame + at as u64, k)]);
         w.chain.rest(silent_in, &w.bufs, ch, k);
         w.rings.sending(&w.chain, k);
-        w.out_l[at..at + k].copy_from_slice(&w.bufs[0][..k]);
-        w.out_r[at..at + k].copy_from_slice(&w.bufs[ch.min(2) - 1][..k]);
+        sound[0][at..at + k].copy_from_slice(&w.bufs[0][..k]);
+        sound[1][at..at + k].copy_from_slice(&w.bufs[ch.min(2) - 1][..k]);
         at += k;
     }
-    if let Some(ring) = w.rings.out.as_mut() {
-        ring.push(&w.out_l[..n], &w.out_r[..n]);
-    }
-    w.cost = began.elapsed();
+    Ok(w.rings.gave(Some(sound), n, pool))
 }

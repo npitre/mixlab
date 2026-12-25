@@ -124,7 +124,7 @@ channels.  Its volume stays first, before its effects, as a track's (a
 bus's would end its chain).  Outside its window, a piece costs little: its
 pages are the cache's shared zero page, neither decoded nor kept in
 memory, and it is neither processed nor summed (its effects, if they keep
-a state, once at rest: see ENGINE_DESIGN.md, Chains at rest).
+a state, once at rest: see EFFECTS_DESIGN.md, Chains at rest).
 
 ### A piece's span
 

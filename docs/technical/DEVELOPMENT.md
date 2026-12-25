@@ -30,7 +30,7 @@ libdbus (the shim's RealtimeKit request; `mixengine/build.rs`).
 A change to what Python and the engine say to each other must raise two
 numbers, which are compared as the engine loads: `INTERFACE` in
 `mixengine/src/python.rs` and `ENGINE_INTERFACE` in `mixlab/engine.py`
-(see [ENGINE_DESIGN.md](ENGINE_DESIGN.md), Python interface).
+(see [ENGINE_INTERFACE.md](ENGINE_INTERFACE.md)).
 
 A running MixLab keeps the module it loaded mapped in memory: building
 over it while it runs can crash it. Rename the loaded file first (a new
@@ -209,6 +209,16 @@ plugins: run it before an update goes out.
   known faults.  The tests check that the checker finds each of them
   (`mixengine/tests/check.rs`, `tests/test_check_plugins.py`); without a C
   compiler, those tests are skipped.
+- `tools/nama2mixlab` and `tools/mixlab2nama` convert projects from and
+  to [Nama](https://github.com/bolangi/nama); once installed, they are
+  commands (`mixlab/nama_import.py`, `mixlab/nama_export.py`).  They are
+  experimental: tried on few real projects, with Nama 2.003.  The
+  comments at the top of both modules explain how the two programs
+  differ.  Nama does not make up for the delays of its mix, so
+  `mixlab2nama` has the files of the delayed tracks read ahead instead.
+  It writes by how much in the Nama project's `mixlab.json`, with the
+  names MixLab had.  `nama2mixlab` reads that file, so that a project
+  comes back as it was.
 - `tools/fetch-demos.sh`, run by `make demos`: downloads the demo
   projects' audio (`demos/demos.list`: each archive's address and
   SHA-256), checks it and unpacks it beside the project files.  The
@@ -265,6 +275,8 @@ mixlab/
   recovery.py             Unsaved changes written aside, offered back
                           after a crash
   check_plugins.py        The plugin checker (mixlab-check-plugins)
+  nama_import.py          Projects from Nama (nama2mixlab)
+  nama_export.py          Projects to Nama (mixlab2nama)
   interface.py            The screen (header, view, status line, where
                           the cursor goes) and application-level actions
   screen.py               A screen's view: its lines, cursor, wrapping
@@ -317,7 +329,14 @@ These are in `docs/technical`, apart from the user guides.
 
 - [INTERFACE_DETAILS.md](INTERFACE_DETAILS.md): the exact rules of the
   interface (cursor, steps, what is heard when), beyond USAGE.md.
-- [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the audio engine.
+- [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the audio engine: how the sound
+  flows, its threads, playing and exporting.
+- [STREAMING_DESIGN.md](STREAMING_DESIGN.md): the source files, resampling,
+  and the cache of decoded audio.
+- [EFFECTS_DESIGN.md](EFFECTS_DESIGN.md): the built-in effects, the plugins,
+  their latency, the effect catalog and the plugin checks.
+- [ENGINE_INTERFACE.md](ENGINE_INTERFACE.md): what the engine offers to
+  Python.
 - [AUTOMATION_DESIGN.md](AUTOMATION_DESIGN.md): automation, stretches,
   scenes and linked parameters: how values are combined, and what the
   engine receives.
@@ -329,7 +348,8 @@ These are in `docs/technical`, apart from the user guides.
   a track: pieces of files, as tracks going to a folded bus, cut in and
   out by fades.
 - [DEVICES_DESIGN.md](DEVICES_DESIGN.md): the devices view, where
-  what MixLab plays to and records from is gathered.
+  what MixLab plays to and records from is gathered, and how the engine
+  plays to several devices at once.
 - [PROJECT_FORMAT.md](PROJECT_FORMAT.md): the project file format.
   `tests/test_project_format.py` checks that MixLab saves its example
   back unchanged, so a change to what the file holds must update it.

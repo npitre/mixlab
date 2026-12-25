@@ -1,0 +1,63 @@
+.TH MIXLAB2NAMA 1 2026-12-25 "MixLab 1.3" "User Commands"
+.\" No hyphenation, no justification: easier on a braille display
+.nh
+.ds AD l
+.ad l
+.SH NAME
+mixlab2nama \- make a Nama project from a MixLab project
+.SH SYNOPSIS
+.B mixlab2nama
+.RB [ \-\-force ]
+.RB [ \-\-buffer
+.IR FRAMES ]
+.I PROJECT DIRECTORY
+.SH DESCRIPTION
+.B mixlab2nama
+reads a
+.BR mixlab (1)
+project file and creates a project for Nama, the recorder and mixer built
+on ecasound.
+.I DIRECTORY
+is the Nama project to create, such as
+.IR ~/nama/my_song .
+The MixLab project is only read.
+Its audio files are copied to WAV, which Nama needs: they can take much
+more room than the originals.
+.PP
+The automations, scenes and stretches become ecasound controllers.
+A track cut into pieces becomes a bus with a track for each piece.
+The command ends with two lists: what sounds different, and what was left
+out.
+.BR nama2mixlab (1)
+brings such a project back to MixLab.
+.PP
+LADSPA effects are kept.
+Nama has no LV2 or CLAP effects: LSP's are replaced by their LADSPA
+versions, a few others by a similar LADSPA effect, and the rest are left
+out.
+LSP's are written as ecasound presets, in the file
+.I effect_presets
+of the new project: add its lines to
+.I ~/.ecasound/effect_presets
+before opening the project, and remove Nama's
+.IR .effects_cache.json .
+.PP
+This command is experimental: it has been tried on few real projects, with
+Nama 2.003.
+Listen to the result before relying on it, and keep the original project.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show a summary of the options.
+.TP
+.B \-\-force
+Write over the Nama project already there.
+Its WAV files are kept when they have the right length.
+.TP
+.BI \-\-buffer " FRAMES"
+Nama's buffer size when it mixes down (1024 by default).
+Each bus and each send delays the sound by that much, which the new
+project makes up for.
+.SH SEE ALSO
+.BR mixlab (1),
+.BR nama2mixlab (1)

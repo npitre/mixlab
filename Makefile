@@ -24,8 +24,9 @@
 # Rust 1.75 or newer (Ubuntu 24.04's); CARGO=cargo-1.91, say, for another
 CARGO ?= cargo
 
-# Where make install puts MixLab: $(PREFIX)/bin/mixlab, mixlab-ctl and
-# mixlab-check-plugins; $(PREFIX)/lib/mixlab (the program, the engine);
+# Where make install puts MixLab: $(PREFIX)/bin/mixlab, mixlab-ctl,
+# mixlab-check-plugins, nama2mixlab and mixlab2nama;
+# $(PREFIX)/lib/mixlab (the program, the engine);
 # $(PREFIX)/share/doc/mixlab (the user's documents; the technical ones in
 # docs/technical, as in the source tree, so that their links still work);
 # $(PREFIX)/share/man/man1 (the commands' manual pages)
@@ -36,7 +37,7 @@ MIXLAB_BIN = $(DESTDIR)$(PREFIX)/bin
 MIXLAB_LIB = $(PREFIX)/lib/mixlab
 MIXLAB_DOC = $(DESTDIR)$(PREFIX)/share/doc/mixlab
 MIXLAB_MAN = $(DESTDIR)$(PREFIX)/share/man/man1
-MAN_PAGES = mixlab.1 mixlab-ctl.1 mixlab-check-plugins.1
+MAN_PAGES = mixlab.1 mixlab-ctl.1 mixlab-check-plugins.1 nama2mixlab.1 mixlab2nama.1
 # The paths go unquoted into commands (rm -rf among them) and launchers:
 # only letters, digits and / . _ + - are taken; a space, a quote, a ; or
 # a * is refused rather than given to the shell
@@ -108,11 +109,15 @@ install:
 	printf '#!/bin/sh\nexec python3 %s/mixlab.py "$$@"\n' '$(MIXLAB_LIB)' > $(MIXLAB_BIN)/mixlab.new
 	chmod 755 $(MIXLAB_BIN)/mixlab.new && mv -f $(MIXLAB_BIN)/mixlab.new $(MIXLAB_BIN)/mixlab
 	install -m 755 tools/mixlab-ctl $(MIXLAB_BIN)/mixlab-ctl
-	@# (the plugin checker: mixlab/check_plugins.py, on the engine above)
-	printf '#!/bin/sh\nexport PYTHONPATH=%s$${PYTHONPATH:+:$$PYTHONPATH}\nexec python3 -P -m mixlab.check_plugins "$$@"\n' \
-	    '$(MIXLAB_LIB)' > $(MIXLAB_BIN)/mixlab-check-plugins.new
-	chmod 755 $(MIXLAB_BIN)/mixlab-check-plugins.new
-	mv -f $(MIXLAB_BIN)/mixlab-check-plugins.new $(MIXLAB_BIN)/mixlab-check-plugins
+	@# (the other commands: modules of mixlab/, on the engine above)
+	for command in mixlab-check-plugins:check_plugins nama2mixlab:nama_import \
+	        mixlab2nama:nama_export; do \
+	    name=$${command%%:*}; \
+	    printf '#!/bin/sh\nexport PYTHONPATH=%s$${PYTHONPATH:+:$$PYTHONPATH}\nexec python3 -P -m mixlab.%s "$$@"\n' \
+	        '$(MIXLAB_LIB)' "$${command##*:}" > $(MIXLAB_BIN)/$$name.new && \
+	    chmod 755 $(MIXLAB_BIN)/$$name.new && \
+	    mv -f $(MIXLAB_BIN)/$$name.new $(MIXLAB_BIN)/$$name || exit 1; \
+	done
 	install -m 644 README.md USAGE.md CHANGES.md COPYING NOTICES $(MIXLAB_DOC)/
 	install -m 644 docs/*.md $(MIXLAB_DOC)/docs/
 	install -m 644 demos/README.md $(MIXLAB_DOC)/demos/
@@ -128,12 +133,13 @@ install:
 	@# builds set every file's date to the changelog's)
 	python3 -m compileall -q --invalidation-mode checked-hash -d $(MIXLAB_LIB) \
 	    $(DESTDIR)$(MIXLAB_LIB)
-	@echo "Installed: $(PREFIX)/bin/mixlab (and mixlab-ctl, mixlab-check-plugins)"
+	@echo "Installed: $(PREFIX)/bin/mixlab (and mixlab-ctl, mixlab-check-plugins, nama2mixlab, mixlab2nama)"
 
 uninstall:
 	$(CHECK_PATHS)
 	rm -rf $(DESTDIR)$(MIXLAB_LIB) $(MIXLAB_DOC)
-	rm -f $(MIXLAB_BIN)/mixlab $(MIXLAB_BIN)/mixlab-ctl $(MIXLAB_BIN)/mixlab-check-plugins
+	rm -f $(MIXLAB_BIN)/mixlab $(MIXLAB_BIN)/mixlab-ctl $(MIXLAB_BIN)/mixlab-check-plugins \
+	    $(MIXLAB_BIN)/nama2mixlab $(MIXLAB_BIN)/mixlab2nama
 	rm -f $(addprefix $(MIXLAB_MAN)/,$(MAN_PAGES))
 
 clean:

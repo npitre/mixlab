@@ -8,7 +8,7 @@ mod common;
 
 use std::process::Command as Cmd;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{tmp_dir, write_wav24};
 use mixengine::cache::{Cache, Decoders, Layout, PAGE};
@@ -16,12 +16,12 @@ use mixengine::dsp::LIMITER_LATENCY;
 use mixengine::effects::{self, Chain, EffectSpec};
 use mixengine::envelope::Envelope;
 use mixengine::encode::{Encoding, ExportFormat, Mp3Mode};
-use mixengine::engine::{Engine, TrackSpec};
-use mixengine::export::{ExportTrack, export, export_as};
+use mixengine::engine::{Engine, Output, TrackSpec};
+use mixengine::export::{ExportBus, ExportTrack, export, export_as, export_routed};
 use mixengine::mixer::{BLOCK, Command, MASTER, Mixer, Status};
 use mixengine::queue;
 use mixengine::source::synth::SynthSource;
-use mixengine::source::{self, Source};
+use mixengine::source::{self, OffsetSource, Source};
 
 fn a(_c: usize, n: u64) -> f32 {
     ((n as f32) * 0.01).sin() * 0.4
@@ -276,6 +276,41 @@ fn the_file_does_not_depend_on_how_tracks_are_shared_out() {
         match &first {
             None => first = Some(mix),
             Some(f) => assert!(*f == mix, "{workers} workers"),
+        }
+    }
+}
+
+#[test]
+fn the_file_does_not_depend_on_how_buses_are_shared_out() {
+    // Buses feeding others, one fed by nothing, of unequal costs: the same
+    // file whatever the number of threads, with and without a solo, over
+    // more chunks than are under way at once
+    let dir = tmp_dir("export_bus_workers");
+    let frames = 500_000u64;
+    let to = [Output::Bus(0), Output::Bus(1), Output::Bus(3), Output::Master];
+    for solo in [None, Some(7), Some(10)] {
+        let mut first = None;
+        for workers in [1, 2, 5, 20] {
+            let tracks = (0..9).map(|i| {
+                let (c, f) = FNS[i % FNS.len()];
+                ExportTrack { source: Box::new(SynthSource::new(c, 48000, frames, f)),
+                              effects: effects(i % FNS.len()), mute: i == 4,
+                              output: to[i % to.len()].clone() }
+            }).collect();
+            // (bus 2, nothing goes to; 0 and 1 to bus 3, it to bus 4)
+            let buses: Vec<ExportBus> = [Output::Bus(3), Output::Bus(3), Output::Master,
+                                         Output::Bus(4), Output::Master].into_iter().enumerate()
+                .map(|(b, output)| ExportBus { effects: effects(b % FNS.len()), mute: false, output })
+                .collect();
+            let out = dir.join(format!("mix{workers}.flac"));
+            export_routed(tracks, &buses, solo, &master(), 48000, 0, frames, &out,
+                          &ExportFormat::default(), workers, &mut |_| true).unwrap();
+            let mix = read_flac(&out);
+            assert!(mix.0.iter().any(|&x| x != 0.0));
+            match &first {
+                None => first = Some(mix),
+                Some(f) => assert!(*f == mix, "{workers} workers, solo {solo:?}"),
+            }
         }
     }
 }
@@ -728,6 +763,139 @@ fn a_mono_file_holds_the_same_sound_in_every_format() {
         if let (Some((lufs, _)), true) = (ffmpeg_ebur128(&out), name.starts_with(['a', 'c'])) {
             let ours = report.loudness.integrated.unwrap();
             assert!((ours - lufs).abs() <= 0.1, "{name}: {ours} vs ffmpeg {lufs}");
+        }
+    }
+}
+
+/// A track heard in a window only, noting what is read of it
+struct Piece {
+    inner: OffsetSource,
+    reads: Arc<AtomicU64>,
+}
+
+impl Source for Piece {
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+    fn frames(&self) -> u64 {
+        self.inner.frames()
+    }
+    fn position(&self) -> u64 {
+        self.inner.position()
+    }
+    fn seek(&mut self, frame: u64) -> mixengine::error::Result<()> {
+        self.inner.seek(frame)
+    }
+    fn read(&mut self, out: &mut [&mut [f32]]) -> mixengine::error::Result<usize> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read(out)
+    }
+    fn window(&self) -> Option<(u64, u64)> {
+        self.inner.window()
+    }
+}
+
+#[test]
+fn a_piece_is_read_only_where_it_sounds() {
+    // Pieces far apart in an export of many chunks, with and without
+    // effects holding something: the same file as whole tracks silent
+    // outside, and nothing read elsewhere
+    const WINDOWS: [(u64, u64); 3] = [(10_000, 40_000), (600_000, 700_000), (950_000, 1_000_000)];
+    fn cut<const W: usize>(c: usize, n: u64) -> f32 {
+        if (WINDOWS[W].0..WINDOWS[W].1).contains(&n) { b(c, n) } else { 0.0 }
+    }
+    let whole: [fn(usize, u64) -> f32; 3] = [cut::<0>, cut::<1>, cut::<2>];
+    let dir = tmp_dir("export_pieces");
+    let frames = 2_000_000u64;
+    let effects = |t: usize| match t {
+        0 => vec![EffectSpec::new("gain", &[-3.0])],
+        1 => vec![EffectSpec::new("gain", &[2.0]), EffectSpec::new("highpass", &[150.0])],
+        _ => vec![EffectSpec::new("delay", &[150.0]), EffectSpec::new("pan", &[30.0])],
+    };
+    let reads: Vec<Arc<AtomicU64>> = (0..3).map(|_| Arc::default()).collect();
+    let mut mixes = Vec::new();
+    for pieces in [false, true] {
+        let tracks = (0..3).map(|t| {
+            let source: Box<dyn Source> = if pieces {
+                let synth = Box::new(SynthSource::new(2, 48000, frames, b));
+                Box::new(Piece { inner: OffsetSource::new(synth, 0).with_window(Some(WINDOWS[t])),
+                                 reads: reads[t].clone() })
+            } else {
+                Box::new(SynthSource::new(2, 48000, frames, whole[t]))
+            };
+            ExportTrack { source, effects: effects(t), mute: false, output: None.into() }
+        }).collect();
+        let out = dir.join(format!("pieces-{pieces}.flac"));
+        export(tracks, &[], 48000, 5_000, frames, &out, 2, &mut |_| true).unwrap();
+        mixes.push(read_flac(&out));
+    }
+    assert!(mixes[0].0.iter().any(|&x| x != 0.0));
+    assert!(mixes[0] == mixes[1]);
+    for r in &reads {
+        // (31 chunks: at most 3 of them hold a piece; one more at the
+        // start, for the effects not known yet to be at rest)
+        let r = r.load(Ordering::Relaxed);
+        assert!((1..=12).contains(&r), "{r} reads");
+    }
+}
+
+/// Fails, or panics, once read past frame 300000
+struct Failing(u64, bool);
+
+impl Source for Failing {
+    fn channels(&self) -> usize {
+        1
+    }
+    fn sample_rate(&self) -> u32 {
+        48000
+    }
+    fn frames(&self) -> u64 {
+        2_000_000
+    }
+    fn position(&self) -> u64 {
+        self.0
+    }
+    fn seek(&mut self, frame: u64) -> mixengine::error::Result<()> {
+        self.0 = frame;
+        Ok(())
+    }
+    fn read(&mut self, out: &mut [&mut [f32]]) -> mixengine::error::Result<usize> {
+        if self.0 > 300_000 {
+            assert!(!self.1, "a panic, as asked");
+            return Err(mixengine::error::Error("the disk is gone".into()));
+        }
+        out[0].fill(0.1);
+        self.0 += out[0].len() as u64;
+        Ok(out[0].len())
+    }
+}
+
+#[test]
+fn a_track_that_fails_ends_the_export() {
+    // Several chunks under way, a bus waiting for the track: its error is
+    // the export's; a panic goes to the caller; no thread waits forever,
+    // and no file is left
+    let dir = tmp_dir("export_failing");
+    let out = dir.join("mix.flac");
+    for workers in [1, 4] {
+        for panics in [false, true] {
+            let track = |source: Box<dyn Source>| ExportTrack {
+                source, effects: effects(0), mute: false, output: Output::Bus(0) };
+            let tracks = vec![track(Box::new(Failing(0, panics))),
+                              track(Box::new(SynthSource::new(1, 48000, 2_000_000, FNS[0].1)))];
+            let buses = [ExportBus { effects: effects(1), mute: false, output: Output::Master }];
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                export_routed(tracks, &buses, None, &master(), 48000, 0, 2_000_000, &out,
+                              &ExportFormat::default(), workers, &mut |_| true)
+            }));
+            match result {
+                Ok(r) => assert!(!panics && r.unwrap_err().to_string().contains("the disk is gone")),
+                Err(_) => assert!(panics),
+            }
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a file left");
         }
     }
 }

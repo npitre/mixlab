@@ -351,11 +351,11 @@ struct TrackState {
     /// instead of its frames
     live: bool,
     /// Left silent without going through its chain (stopped, the live
-    /// tracks alone: see render): what its chain kept of the last block
+    /// tracks alone: see render; or at rest): what its chain kept of the last block
     /// processed (a send's copy, the probe's) is not to be given again
     skipped: bool,
     /// Whether the input gathered last was all silence (the cache's zero
-    /// page, or past the end): see Chain::rest
+    /// page, or past the end; a bus's, what feeds it): see Chain::rest
     in_silent: bool,
 }
 
@@ -442,6 +442,19 @@ impl TrackState {
         let n = segs.iter().map(|s| s.1).sum();
         self.chain.rest(self.in_silent, &self.bufs, ch, n);
         ch
+    }
+
+    /// process, for a bus, its buffers holding what feeds it summed: not
+    /// run, its effects at rest, while that is silence (as a track's, see
+    /// render_from)
+    fn process_sum(&mut self, node: usize, segs: &[(u64, usize)], ctx: &TrackCtx) -> usize {
+        let n = segs.iter().map(|s| s.1).sum();
+        self.in_silent = dsp::silent(&self.bufs[0][..n]) && dsp::silent(&self.bufs[1][..n]);
+        if self.in_silent && self.chain.rests(segs) {
+            self.skipped = true;
+            return 1;
+        }
+        self.process(node, segs, ctx)
     }
 
     /// Whether track t's input for segs is all silence (the cache's zero
@@ -762,7 +775,7 @@ impl Graph<'_> {
         bus.bufs = bufs;
         let (segs, k) = segments_in(self.ctx.looping, read, n);
         bus.next_in = Some(advance_in(self.ctx.looping, read, n));
-        bus.out_ch = bus.process(tracks + b, &segs[..k], &self.ctx);
+        bus.out_ch = bus.process_sum(tracks + b, &segs[..k], &self.ctx);
         self.gave(tracks + b, n, note);
     }
 }
@@ -909,7 +922,7 @@ impl Flow<'_> {
         bus.bufs = bufs;
         let (segs, k) = segments_in(self.ctx.looping, read, n);
         bus.next_in = Some(advance_in(self.ctx.looping, read, n));
-        bus.out_ch = bus.process(node, &segs[..k], self.ctx);
+        bus.out_ch = bus.process_sum(node, &segs[..k], self.ctx);
         self.ctx.status.lap(P_BUSES, at);
         unsafe { self.done(node) };
     }

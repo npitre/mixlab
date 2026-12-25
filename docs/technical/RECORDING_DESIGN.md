@@ -2,9 +2,8 @@
 
 How MixLab records an input while the project plays (a part redone, a
 voice added, a voice-over), and lets the person recorded hear
-themselves.  The engine's part is in `mixengine/src/record.rs`, and
-[ENGINE_DESIGN.md](ENGINE_DESIGN.md) (Recording, Live tracks) goes into
-its details.  MixLab's is in `mixlab/interface.py` (`record_toggle`,
+themselves.  The engine's part is in `mixengine/src/record.rs`.
+MixLab's is in `mixlab/interface.py` (`record_toggle`,
 `finish_take`, `monitor_toggle`) and `mixlab/engine.py`
 (`start_recording`, `set_monitor`, `measure_input_offset`).  Punch in and
 out, and two inputs at once, are not built: see Later.
@@ -127,17 +126,23 @@ played:
     interrupted): silence takes their place.
 
   A jump is told from a dropout by the mixer: what is heard is published
-  with the stretch of playback it is in, whose number changes at each
-  jump (`Run::leg` in `heard.rs`).  A block of the input in the same
-  stretch, but more than 32 frames off where the take is, is a dropout
-  (more at higher rates and in longer blocks: `tolerance`).
-  Within 32 frames, it is the rounding of times, or their slow slide
-  just after the devices were opened (see Clocks), and the sound is left
-  as it is.
-  The take reports each dropout, where and how long; MixLab logs it as a
-  warning and says it on the status line.
+  with the stretch of playback it is in, whose number changes at each jump
+  (`Run::leg` in `heard.rs`).  A block of the input in the same stretch, but
+  more than 32 frames off where the take is, is a dropout (more at higher
+  rates and in longer blocks: `tolerance`).  Within 32 frames, it is the
+  rounding of times, or their slow slide just after the devices were opened
+  (see Clocks), and the sound is left as it is.  The take reports each
+  dropout, where and how long (`Take.pauses`); MixLab logs it as a warning
+  and says it on the status line.
 - A stop looks like a pause to the writer: MixLab ends the take when the
   playback stops.
+- A frame's place gets an offset as well, for what the input's latency as
+  reported leaves out (`Engine::set_input_offset`, see below).
+- A take begins with the first block placed while playing forward at speed 1.
+  It ends when `Engine::stop_recording` is called, or by itself when the
+  playback jumps, goes backward or changes speed.
+- The position heard is shared by the sessions (`Engine::heard`): a rebuild
+  does not leave the input placing by an old one.
 - The end of the project does not stop a take: while one is being
   recorded, playing goes on past the end, in silence, until stopped
   (Command::PastEnd: a take longer than the tracks; a project with no
@@ -159,29 +164,25 @@ Latency in the input's details.
   (0.5 ms), in 40 s at most.  The status line gives the seconds and what
   each found.  If the first 15 never find it, it is tried once more,
   10 dB louder.  The output is given 1.5 s to wake first.
-- **Why wait**: two devices with clocks of their own (a USB microphone,
-  USB speakers) drift when just opened.  PipeWire brings the one
-  following the other's clock to its buffer's target by bending its
-  rate, unseen in the latencies it reports.  Measured, for about 10 s
-  the noise came back up to 40 frames a second later or sooner.  Then it
-  landed, 4 ms apart from one opening to the next, and wandered by a ms
-  or so over minutes.  A take moves as much, so such a pair is known to a
-  ms or two, whatever is measured.
-- **The input is opened first**, the output joining it.  The order
-  matters: USB speakers opened before a USB microphone played 28 ms later
-  than when they joined it already running (53 ms against 25), and
-  nothing reported tells the two apart.  A take does the same: when it
-  opens the input with the playback stopped, the outputs are opened anew
-  after it (`MixEngineController._take_input`).  While playing, they are
-  left as they are, not cut; nor are they opened anew for an input on its
-  own clock (see Clocks).  The measurement takes the input on its own
-  clock when a take would.
+- **Why wait**: two devices with clocks of their own (a USB microphone, USB
+  speakers) drift when just opened.  PipeWire brings the one following the
+  other's clock to its buffer's target by bending its rate, unseen in the
+  latencies it reports, for about 10 s.  It then lands some ms apart from one
+  opening to the next, and wanders by a ms or so over minutes.  A take moves
+  as much, so such a pair is known to a ms or two, whatever is measured.
+- **The input is opened first**, the output joining it.  The order matters:
+  USB speakers opened before a USB microphone play later than when they join
+  it already running, and nothing reported tells the two apart.  A take does
+  the same: when it opens the input with the playback stopped, the outputs
+  are opened anew after it (`MixEngineController._take_input`).  While
+  playing, they are left as they are, not cut; nor are they opened anew for
+  an input on its own clock (see Clocks).  The measurement takes the input
+  on its own clock when a take would.
 - **The outputs' latency is waited for.**  Over the first cycles of an
   output just opened, the device's buffer fills and the latency PipeWire
-  reports grows, so what is heard slips later (1095, 2119, then 2631
-  frames on a USB interface).  A take begun meanwhile would lose those
-  frames at its start.  So the take plays once the latency has held for
-  80 ms, or after 0.6 s at most (`_await_output_latency`), whatever
+  reports grows, so what is heard slips later.  A take begun meanwhile would
+  lose those frames at its start.  So the take plays once the latency has
+  held for 80 ms, or after 0.6 s at most (`_await_output_latency`), whatever
   opened the outputs: the take's input, a monitor track, the project.
 - **What a take moves by** (`take_offset`): the difference measured, plus
   the lag of the output the noise was played by, minus the lag of the
@@ -192,41 +193,43 @@ Latency in the input's details.
 
 ## Writing safely
 
-- The real-time thread hands the captured frames to a writer thread
-  through a ring buffer of a few seconds; it never touches the disk.  A
-  buffer overrun (the disk too slow) loses frames, counted and said on
-  the status line, never a glitch in playback.
-- The take is a FLAC file at the project's rate, 24 bits (what
-  interfaces' converters give, even those that send 32-bit samples), at
-  libFLAC's fastest level: less than half a WAV's size, for about 0.1%
-  of one of a Raspberry Pi 5's cores.  (The engine can still write a
-  take as WAV, its header's sizes brought up to date every second: the
-  lag measurement does.)
-- A take from a 16-bit device costs about what a 16-bit file would, so
-  there is no need to write 16 bits for one.  PipeWire converts 16-bit
-  samples to float by dividing by 32768 (`S16_SCALE` in PipeWire 1.0.5
-  and 1.6.0).  The engine turns floats into 24 bits by multiplying by
-  2^23 and rounding, so each sample comes out as the device's value
-  times 256, its low 8 bits zero.  FLAC finds such "wasted bits" in each
-  block and leaves them out of the encoding.  Checked with a null sink
-  forced to 16 bits: every sample recorded from its monitor came out as
-  the source's times 256.  One minute of audio at level 0 took
-  4,358,408 bytes as 16-bit FLAC and 4,360,908 bytes as 24-bit FLAC
-  with empty low bits, 0.06% more.  Anything that changes the samples
-  on the way fills those bits with what it computed, which FLAC then
-  keeps: a PipeWire source volume below 100%, resampling, or channels
-  mixed together.  Writing 16 bits up front would lose that, and a WAV
-  take would not drop the empty bits.
-- What is written is handed to the kernel every second.  A thread of
-  the take's own brings it to the disk (fdatasync) every second, and
-  once more when the take ends, without the stop waiting for it.
+- The input is a PipeWire capture stream in the engine's group
+  (`Output::start_capture`; or a synthetic one, `Engine::push_input`, for
+  tests).  It measures its level and, while armed, hands what it gets to a
+  writer thread; it never touches the disk.
+- They go through a lock-free queue of blocks allocated up front, each placed.
+  It holds about 5 s of input at any rate: 256 blocks at 48 kHz, and more
+  above, as the cycles are counted in frames.  A full queue (the disk too
+  slow) loses frames, counted and said on the status line, never a glitch in
+  playback; silence takes their place in the take.
+- The take is mono when the input has one channel, stereo otherwise.  A mono
+  take keeps the first of the two channels that PipeWire gives.
+- The take is a FLAC file at the project's rate, 24 bits (what interfaces'
+  converters give, even those that send 32-bit samples), at libFLAC's
+  fastest level: less than half a WAV's size, for next to no processor
+  time.  (The engine can still write a take as WAV, its header's sizes
+  brought up to date every second: the lag measurement does.  It ends at 4
+  GB, the most its header can state.)
+- A take from a 16-bit device costs about what a 16-bit file would, so there
+  is no need to write 16 bits for one.  PipeWire converts 16-bit samples to
+  float by dividing by 32768 (`S16_SCALE`).  The engine turns floats into 24
+  bits by multiplying by 2^23 and rounding, so each sample comes out as the
+  device's value times 256, its low 8 bits zero.  FLAC finds such "wasted
+  bits" in each block and leaves them out of the encoding.  Anything that
+  changes the samples on the way fills those bits with what it computed,
+  which FLAC then keeps: a PipeWire source volume below 100%, resampling, or
+  channels mixed together.  Writing 16 bits up front would lose that, and a
+  WAV take would not drop the empty bits.
+- What is written is handed to the kernel every second, so that the file is
+  whole if MixLab crashes.  A thread of the take's own brings it to the disk,
+  against a power cut (see [The writer's threads](#the-writers-threads)).
 - libFLAC writes the length (and MD5) in the header only when the take
-  ends.  After a crash, a power cut or a full disk, the length is 0.
-  Each frame carries its position and checksums, so the engine reads
-  such a file up to its last whole frame (found from the end of the
-  file, see ENGINE_DESIGN.md), as libFLAC's own tools and ffmpeg do.
-  libsndfile gives no length for such a file; it stops at the frame cut
-  short, with an error, after delivering the rest.
+  ends.  After a crash, a power cut or a full disk, the length is 0.  Each
+  frame carries its position and checksums, so the engine reads such a file
+  up to its last whole frame (found from the end of the file, see
+  [STREAMING_DESIGN.md](STREAMING_DESIGN.md), FLAC), as libFLAC's own tools
+  and ffmpeg do.  libsndfile gives no length for such a file; it stops at
+  the frame cut short, with an error, after delivering the rest.
 - The recovery file (see INTERFACE_DETAILS.md, "Crash recovery") notes
   the take under way: its file, where it begins (`Engine.take_start()`,
   known from its first block) and the track it goes to.  When the
@@ -238,8 +241,32 @@ Latency in the input's details.
   length, it also says how to make a whole file of it with another tool
   (ffmpeg, which reads it up to its last whole frame too).
 - A write that fails (a full disk) ends the take there, keeping what
-  was written.  MixLab says at once where the take stops and why,
-  without waiting for the person recording to stop.
+  was written (so does the flush each second failing).  `Take.error` says
+  why.  MixLab says at once where the take stops and why, without waiting for
+  the person recording to stop.
+
+### The writer's threads
+
+The writer, `mixengine-takes`, sleeps until there is something to do:
+
+- The input's side wakes it once it has queued 1024 frames, about 21 ms at
+  48 kHz, however short the input's cycles are.  Waking it from the real-time
+  thread is an unpark: no lock, and a futex wake only when the writer is
+  asleep.
+- A start or stop of a take wakes it too, and during a take it also wakes once
+  a second to bring the file up to date.
+- While the input is open without a take, as when monitoring, the input's side
+  queues nothing and the writer doesn't wake at all.
+
+The writer never waits for the disk.  That is the job of another thread,
+`mixengine-sync`, one per take, which calls fdatasync, sleeps a second, and
+starts over.  When the take ends, the writer flags it and wakes it from its
+sleep without waiting for it: it calls fdatasync one last time, over the whole
+take, and ends.  A disk slow to sync only spaces the syncs out.
+
+An fdatasync waits for everything the system has to write: on an SD card,
+that can be over 10 s.  If the writer waited for it, the queue would fill up
+and lose input, and stopping the take would have to wait too.
 
 ## Clocks
 
@@ -249,12 +276,10 @@ resamples one stream to follow the graph's driver.  The take is placed
 by time as above either way.
 
 PipeWire does not see that two streams share a clock.  Run by one driver
-(the engine's streams are in one `node.group`), it resamples one of them
-to follow the other all the same.  When the devices have just been
-opened, it takes about 6 s to settle, and what is recorded slides
-meanwhile: by up to 15 ms against what was played, on a Scarlett 2i2 and
-on a headphone adapter.  `pw-play` and `pw-record` slide as much when
-given one group, and not at all without.  So:
+(the engine's streams are in one `node.group`), it resamples one of them to
+follow the other all the same.  When the devices have just been opened, it
+takes several seconds to settle, and what is recorded slides meanwhile, by
+up to 15 ms against what was played.  So:
 
 - **On one card, the input is on its own** (`one_clock`, `_apart`,
   `Engine::start_input_apart`): when the input and every output playing
@@ -274,18 +299,15 @@ given one group, and not at all without.  So:
   the project's start: its offset is then negative.  A sudden step is
   still a dropout.
 
-Checked on a Raspberry Pi 5 with the two devices above, each recording
-what it plays, the first take of a new session: takes of 8 s landed
-within 10 frames of where they were played, from end to end.  Takes of
-2.5 s, ended before the times had settled, were 2.4 ms late, steadily.
-A take from a monitor track, whose input is in the group, may be 1 to
-2 ms off.
+A take of a few seconds only, ended before the times have settled, may be 2
+or 3 ms late, steadily.  A take from a monitor track, whose input is in the
+group, may be 1 to 2 ms off.
 
 ## Monitoring: hearing oneself through MixLab
 
 A monitor track (`Track.input`, `is_monitor`) is a track whose source is
-an input instead of a file: in the engine a live track
-(ENGINE_DESIGN.md, Live tracks), what the input gets read as it comes,
+an input instead of a file: in the engine a live track (see
+[Live tracks](#live-tracks)), what the input gets read as it comes,
 through the track's chain, sends and output like any track's.  So the
 person recorded hears themselves through the effects their take will
 have, in the master mix or a cue mix, and the probe on its first effect
@@ -311,20 +333,16 @@ is the input as it comes in.
   take <n>" from "<name> monitor"; `take_after`: just above it), and
   takes its effects and output whatever is selected then, what was
   heard; it stays right under the take, selected, on.
-- **Small cycles**: while one is on, the engine's streams ask PipeWire
-  for 128-frame cycles (`set_stream_frames`, `MONITOR_FRAMES`), started
-  anew with it, the input first and the outputs joining it (see Where a
-  take goes in time); 1024 again once none is.  How late the input is
-  heard (`monitor_latency`): the input's and the master mix's device's
-  latencies as reported, the live tracks' delay (a cycle and 128
-  frames), and what the input's measured latency adds beyond what is
-  reported.  Measured on a Scarlett 2i2 input monitored to a USB-C
-  headphone adapter: 128-frame cycles, about 38 ms, mostly the two
-  devices' own: the Scarlett delays 15 to 18 ms beyond what it
-  reports, whatever the cycles (measured through a loopback cable at
-  1024, 256 and 128 frames; 10.5 ms at 64).
-  An interface's direct monitoring remains the way to hear oneself
-  without delay, dry.
+- **Small cycles**: while one is on, the engine's streams ask PipeWire for
+  128-frame cycles (`set_stream_frames`, `MONITOR_FRAMES`), started anew
+  with it, the input first and the outputs joining it (see Where a take goes
+  in time); 1024 again once none is.  How late the input is heard
+  (`monitor_latency`): the input's and the master mix's device's latencies
+  as reported, the live tracks' delay (a cycle and 128 frames), and what the
+  input's measured latency adds beyond what is reported.  With USB devices,
+  most of it is their own, some tens of ms, whatever the cycles.  An
+  interface's direct monitoring remains the way to hear oneself without
+  delay, dry.
 - **Saved, loaded muted**: saved with its input and state ("input",
   "monitor: on/off", no file).  One saved on is on again when the project
   opens, its input taken, but muted, so that opening a project never
@@ -344,18 +362,38 @@ is the input as it comes in.
   stopped.  Playing backward or at another speed, it is silent, and the
   status line says so.  It is never in an export.
 
+### Live tracks
+
+A live track (`TrackSpec::live`, `live` in Python's set_tracks) plays what the
+input gets as it gets it, instead of a file, through its effects to where it
+goes, as any track: its sends, a bus, a device of its own.
+
+- **Its source has no frames** (`source::LiveSource`, two channels: it adds
+  nothing to the project's length).
+- **Its sound** comes through a feed (`Engine::live`, the outputs' kind: see
+  [DEVICES_DESIGN.md](DEVICES_DESIGN.md), Feeds), which the capture stream
+  writes, marked with its cycles' times.  The mixer reads it once a block
+  (`Mixer::read_live`), behind by the longer of the capture's cycles and a
+  block, and 128 frames.  The live tracks share those frames.
+- **Never ahead:** a live track gets those frames in place of its own, read as
+  they come.  Its chain's latency is not made up for: it is heard that much
+  later.
+- **Only as it is played:** forward at speed 1, and stopped
+  (`Mixer::block_live`: the live tracks mixed alone, the others silent, through
+  the buses and the mix track's effects to the outputs, the position still).
+  Backward, through the stretcher, in a rendering ahead or an export, the live
+  tracks are silent.
+- **The output cache** is neither written nor played from with a live track on:
+  what the input got is not the project's, and is never played back.
+
 ### What monitoring leaves to improve
 
 - **The measured latency is kept for one cycle size**, the one it was
   measured at, 1024 frames usually.  What an input's latency adds beyond
-  what PipeWire reports may change with the cycles.  Measured four times
-  at each: a Scarlett 2i2 through a loopback cable 15.2 ms at 1024
-  frames, 17.6 ms at 128 (each within 0.1 ms); a USB-C headphone
-  adapter's earbud by its microphone 19.7 ms and 19.0 ms.  So a take
-  recorded while monitoring may land a few ms off (the Scarlett's 2.4 ms
-  late), as much as devices with clocks of their own wander between
-  openings anyway.  Keeping the latencies and lags per cycle size, both
-  measured at once, would fix it.
+  what PipeWire reports may change with the cycles.  So a take recorded while
+  monitoring may land a few ms off, as much as devices with clocks of their
+  own wander between openings anyway.  Keeping the latencies and lags per
+  cycle size, both measured at once, would fix it.
 - **The whole engine runs in the small cycles** while monitoring, the
   project's tracks too.  They could be split in two.  The nodes fed only
   by files would be computed ahead, in large blocks, into a buffer.  The
@@ -387,11 +425,11 @@ A muted track is silent on every path, so in the cue mix too.  A solo
 changes only what goes into the master mix, so the operator soloing a
 track changes nothing in the cue mix.
 
-Two devices play at different moments: their lags, measured once, and
-where each lands at each start, which the engine follows, line them up
-([DEVICES_DESIGN.md](DEVICES_DESIGN.md)).  An input opened with the
-playback stopped has the outputs opened anew, and they took up to 8 s to
-line up again on a Raspberry Pi 5.
+Two devices play at different moments: their lags, measured once, and where
+each lands at each start, which the engine follows, line them up
+([DEVICES_DESIGN.md](DEVICES_DESIGN.md)).  An input opened with the playback
+stopped has the outputs opened anew, and they may take several seconds to
+line up again.
 
 ## File format
 
@@ -468,20 +506,23 @@ PIECES_DESIGN.md).
 None needs a microphone: the input is synthetic, given its frames by the
 test (`Engine::push_input`).
 
-- `mixengine/tests/record.rs`: the output is fed back into the input as
-  it is heard, and the take must hold the frames of the project at the
-  positions it is placed at, every one of them.  That is checked with
-  other cycles than the output's, after a seek, with a measured latency,
-  and through each kind of dropout.  Also: jumps, the end of the project, a file read
-  while it is written, a write that fails, and the writer's threads
-  asleep when they should be.
-- `mixengine/tests/live.rs`: monitor tracks in the engine, stopped,
-  playing, muted, backward and at another speed.
+- `mixengine/tests/record.rs`: the output is fed back into the input as it
+  is heard, and the take must hold the frames of the project at the
+  positions it is placed at, every one of them.  That is checked with other
+  cycles than the output's, after a seek, with a measured latency, and
+  through each kind of dropout.  Also: jumps, the end of the project, a file
+  read while it is written, a write that fails, and the writer's threads
+  asleep when they should be.  Each was checked to fail with the placement
+  one frame off, or the offset ignored.
+- `mixengine/tests/live.rs`: monitor tracks in the engine.  Stopped, the
+  synthetic input comes out frame for frame; muted, nothing; playing, what
+  comes out is the project as without the live track plus the input.  Played
+  forward with the input heard, then backward, past the turn it is the same as
+  with an input that got nothing.  Also at another speed.
 - `tests/test_record.py`, `tests/test_monitor.py`: MixLab's side, the
   tracks made, the "rec" row, undo, saving and loading, Ctrl+Space, and
   the latency found in a recording.
 - `tests/test_recovery.py`: a take cut short by a crash.
 
-Not tested automatically: real devices and their clocks (measured by
-hand, with the results above), very long takes, and a disk too slow to
-keep up.
+Not tested automatically: real devices and their clocks (measured by hand),
+very long takes, and a disk too slow to keep up.

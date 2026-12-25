@@ -20,6 +20,8 @@ COMMANDS = {
     "mixlab.1": [sys.executable, str(ROOT / "mixlab.py"), "--help"],
     "mixlab-ctl.1": [sys.executable, str(ROOT / "tools" / "mixlab-ctl"), "--help"],
     "mixlab-check-plugins.1": None,    # (no --help: its options are -j and WORDs)
+    "nama2mixlab.1": [sys.executable, str(ROOT / "tools" / "nama2mixlab"), "--help"],
+    "mixlab2nama.1": [sys.executable, str(ROOT / "tools" / "mixlab2nama"), "--help"],
 }
 
 

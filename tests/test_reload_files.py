@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """The tracks' files stay open as the tracks change, and are opened again on
-:reload-files (docs/technical/ENGINE_DESIGN.md, disk streaming)"""
+:reload-files (docs/technical/STREAMING_DESIGN.md, Files kept open)"""
 
 import os
 

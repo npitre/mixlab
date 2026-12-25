@@ -161,7 +161,8 @@ src_install() {
 	emake -C .. install PREFIX="${EPREFIX}/usr" DESTDIR="${D}"
 
 	# The launchers run the Python the engine was built for
-	sed -i -e "s|exec python3 |exec ${EPYTHON} |" "${ED}"/usr/bin/mixlab{,-check-plugins} || die
+	sed -i -e "s|exec python3 |exec ${EPYTHON} |" \
+		"${ED}"/usr/bin/{mixlab,mixlab-check-plugins,nama2mixlab,mixlab2nama} || die
 	python_fix_shebang "${ED}"/usr/bin/mixlab-ctl "${ED}"/usr/lib/mixlab/mixlab.py
 
 	# The documents in Gentoo's place, where the manual pages say, and not

@@ -1,0 +1,54 @@
+.TH NAMA2MIXLAB 1 2026-12-25 "MixLab 1.3" "User Commands"
+.\" No hyphenation, no justification: easier on a braille display
+.nh
+.ds AD l
+.ad l
+.SH NAME
+nama2mixlab \- make a MixLab project from a Nama project
+.SH SYNOPSIS
+.B nama2mixlab
+.RB [ \-o
+.IR FILE ]
+.RB [ \-\-force ]
+.RB [ \-\-presets
+.IR FILE ]
+.I PROJECT
+.SH DESCRIPTION
+.B nama2mixlab
+reads a project of Nama, the recorder and mixer built on ecasound, and
+writes a project for
+.BR mixlab (1).
+.I PROJECT
+is the Nama project's directory, such as
+.IR ~/nama/my_song .
+It is only read.
+The new project plays the same audio files, where they are: keep them.
+.PP
+Tracks, buses, sends, volumes, pans, fades, regions, marks, sequences,
+inserts with effects of their own, LADSPA effects and ecasound's presets
+and controllers are converted.
+The command ends with two lists: what sounds different, and what was left
+out.
+.PP
+This command is experimental: it has been tried on few real projects, with
+Nama 2.003.
+Listen to the result before relying on it, and keep the original project.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show a summary of the options.
+.TP
+.BR \-o ", " \-\-output " \fIFILE\fR"
+The project file to write.
+By default, it is named after the Nama project, in the current directory.
+.TP
+.B \-\-force
+Write over a file already there.
+.TP
+.BI \-\-presets " FILE"
+Read ecasound effect presets from this file too, besides ecasound's own
+and
+.IR ~/.ecasound/effect_presets .
+.SH SEE ALSO
+.BR mixlab (1),
+.BR mixlab2nama (1)

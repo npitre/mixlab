@@ -5,7 +5,7 @@
 //!
 //! A chain processes a track's block in place, effect after effect.  A
 //! track starts mono or stereo (its file) and can become stereo along the
-//! chain (pan, a stereo plugin); see docs/technical/ENGINE_DESIGN.md, "Effects".
+//! chain (pan, a stereo plugin); see docs/technical/EFFECTS_DESIGN.md.
 //!
 //! Automation: parameters may follow an envelope.  Effects that support it
 //! (gain, pan) get a value per sample.  The others get their parameters set
@@ -385,6 +385,11 @@ pub struct Chain {
     /// Frames of silence out for silence in, beyond its latency, before
     /// it rests (see rest_after)
     rest_after: usize,
+    /// Frames not given to its effects since they rest (see catch_up)
+    skipped: usize,
+    /// The plugins' cycle (see plugin_cycle), and what they get to end
+    /// it: None without a plugin
+    cycle: Option<(usize, Buffers)>,
 }
 
 /// Below this, what a chain gives counts as silence (-140 dB) for resting
@@ -415,6 +420,14 @@ fn rest_after(specs: &[EffectSpec], rate: u32) -> usize {
         frames += (builtin::TIME_DELAY_MAX_MS * rate as f32 / 1000.0).ceil() as usize;
     }
     frames
+}
+
+/// Frames after which a plugin with a cycle of its own is taken to be at
+/// the same point of it: an autotune looks for the pitch every 512 frames
+/// at 48 kHz, in a buffer of 2048 (x42's fat1), others work on such
+/// blocks too; twice that at 96 kHz, 4 times at 192
+fn plugin_cycle(rate: u32) -> usize {
+    2048 * match rate { 0..=63_999 => 1, 64_000..=127_999 => 2, _ => 4 }
 }
 
 const GIVEN: u64 = 1 << 40;
@@ -493,7 +506,11 @@ impl Chain {
                                 trail: std::collections::VecDeque::with_capacity(TRAIL),
                                 given: GIVEN, cap: delay_max(rate), stateless, window: None,
                                 quiet_run: 0, resting: false,
-                                rest_after: rest_after(specs, rate) };
+                                rest_after: rest_after(specs, rate), skipped: 0,
+                                cycle: None };
+        if chain.slots.iter().any(|s| s.plugin) {
+            chain.cycle = Some((plugin_cycle(rate), new_buffers()));
+        }
         chain.learn_latency();
         chain
     }
@@ -534,7 +551,7 @@ impl Chain {
     }
 
     /// Whether its effects are at rest for these frames of silence
-    /// (segments).  With a plugin in the chain, an automated value other
+    /// (segments): then they are not to be given to it (see catch_up).  With a plugin in the chain, an automated value other
     /// than when it came to rest wakes it: a generator may be brought in
     /// (its On, its level, an Amplitude after it), which its input, still
     /// silent, does not tell.
@@ -546,7 +563,30 @@ impl Chain {
                 self.wake();
             }
         }
+        if self.resting {
+            self.skipped += segs.iter().map(|s| s.1).sum::<usize>();
+        }
         self.resting
+    }
+
+    /// Before its next frames, from project frame `from` on: its plugins
+    /// given the end of the silence they rested through, all but a whole
+    /// number of cycles.  Silence leaves an autotune as it was one cycle before, so it
+    /// goes on as if it had never stopped; stopped in the middle, it would
+    /// look for the pitch at other moments, and splice the sound elsewhere.
+    fn catch_up(&mut self, from: u64) {
+        let skipped = std::mem::take(&mut self.skipped);
+        let Some((cycle, mut bufs)) = self.cycle.take() else { return };
+        let mut left = skipped % cycle;
+        while left > 0 {
+            let n = left.min(MAX_FRAMES);
+            for b in bufs.iter_mut() {
+                b[..n].fill(0.0);
+            }
+            self.run(&mut bufs, &[(from.saturating_sub(left as u64), n)]);
+            left -= n;
+        }
+        self.cycle = Some((cycle, bufs));
     }
 
     /// Not at rest any more: what it gives is to be looked at again
@@ -743,6 +783,13 @@ impl Chain {
     /// what precedes its start).
     /// Returns the channels at the end of the chain.
     pub fn process(&mut self, bufs: &mut Buffers, segs: &[(u64, usize)]) -> usize {
+        if self.skipped > 0 {
+            self.catch_up(segs[0].0);
+        }
+        self.run(bufs, segs)
+    }
+
+    fn run(&mut self, bufs: &mut Buffers, segs: &[(u64, usize)]) -> usize {
         let first = self.given;
         self.note_given(segs);
         let n = (self.given - first) as usize;
@@ -1249,6 +1296,62 @@ mod tests {
             at += block;
         }
         assert_eq!(at.div_ceil(block), (10 * 48000usize).div_ceil(block));
+    }
+
+    /// A plugin working by cycles of 512 frames, as an autotune does: its
+    /// gain depends on where in one it is
+    struct Cyclic(usize);
+
+    impl Effect for Cyclic {
+        fn channels_out(&self) -> usize { 1 }
+        fn param_count(&self) -> usize { 0 }
+        fn set_param(&mut self, _i: usize, _v: f32) {}
+        fn process(&mut self, bufs: &mut Buffers, range: Range<usize>) {
+            for v in &mut bufs[0][range] {
+                *v *= 1.0 + (self.0 % 512) as f32 / 512.0;
+                self.0 += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_plugin_goes_on_after_a_rest_as_if_it_had_run() {
+        // Sound, silences of any length, sound again: the same as without
+        // a rest
+        for rate in [48000, 96000] {
+            for pause in [500_000, 1_100_000, 1_100_123] {
+                let sound = |pos: usize| !(1000..1000 + pause).contains(&pos);
+                let mut outs = Vec::new();
+                for rests in [false, true] {
+                    let mut chain = Chain::new(&[EffectSpec::new("lv2:urn:none", &[])], 1, rate);
+                    chain.slots[0].effect = Box::new(Cyclic(0));
+                    let (mut bufs, mut out, mut rested) = (new_buffers(), Vec::new(), 0);
+                    let mut pos = 0;
+                    while pos < pause + 5000 {
+                        // (blocks cut short, as at the end of a loop)
+                        let n = if pos == 300 * 256 { 77 } else { 256 };
+                        for (i, v) in bufs[0][..n].iter_mut().enumerate() {
+                            *v = if sound(pos + i) { 0.5 } else { 0.0 };
+                        }
+                        let silent = crate::dsp::silent(&bufs[0][..n]);
+                        let segs = [(pos as u64, n)];
+                        if rests && silent && chain.rests(&segs) {
+                            rested += n;
+                        } else {
+                            let ch = chain.process(&mut bufs, &segs);
+                            if rests {
+                                chain.rest(silent, &bufs, ch, n);
+                            }
+                        }
+                        out.extend_from_slice(&bufs[0][..n]);
+                        pos += n;
+                    }
+                    assert_eq!(rested > 0, rests && pause > 10 * rate as usize);
+                    outs.push(out);
+                }
+                assert!(outs[0] == outs[1], "{rate} Hz, {pause} frames");
+            }
+        }
     }
 
     /// A plugin's tone: sound whatever it gets

@@ -58,6 +58,11 @@ pub fn mix_track(input: &[&[f32]], g0: f32, g1: f32, pan: (f32, f32),
     peak
 }
 
+/// Whether these are all zeros
+pub fn silent(samples: &[f32]) -> bool {
+    samples.iter().all(|&v| v == 0.0)
+}
+
 /// Add a track's processed block to the stereo mix: a mono track feeds
 /// both sides at unity (as ecasound's channel copy), stereo goes left and
 /// right.  Returns the track's peak.

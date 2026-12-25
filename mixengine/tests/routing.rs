@@ -388,6 +388,48 @@ fn the_export_through_buses_is_what_plays() {
 
 
 #[test]
+fn a_bus_rests_while_what_feeds_it_is_silent() {
+    // A tone, a long silence, the tone again, through two buses in a row
+    // and a send, each bus with a filter whose tail goes on far below what
+    // is heard: at rest, exactly nothing comes out.  Playing and exported,
+    // the same frames, the second tone whole
+    use mixengine::dsp::LIMITER_LATENCY;
+    use mixengine::encode::{Encoding, ExportFormat};
+    let dir = tmp_dir("routing-bus-rests");
+    let path = dir.join("tones.wav");
+    write_wav24(&path, 1, 48000, 120_000, |_, n| {
+        if n < 5_000 || (90_000..100_000).contains(&n) {
+            ((n as f32 * 0.05).sin() * 2e6) as i32
+        } else { 0 }
+    });
+    let filter = || EffectSpec::new("highpass", &[20.0]);
+    let g = Graph {
+        tracks: vec![(vec![EffectSpec::send(2, -6.0)], Some(1))],
+        buses: vec![(vec![filter()], None), (vec![delay(300), filter()], Some(0)),
+                    (vec![filter()], None)],
+        master: Vec::new(),
+    };
+    let mut e = g.engine(&[path]);
+    e.play().unwrap();
+    let (pl, pr, starts) = run(&e, 460);
+    assert_eq!(starts[0], 0);
+    let file = dir.join("mix.wav");
+    let n = 110_000;
+    let format = ExportFormat { encoding: Encoding::Wav { bits: 32 }, dither: false };
+    e.file_job(Some((0, n))).unwrap().run_as(&file, &format, &mut |_| true).unwrap();
+    let mut s = mixengine::source::open(&file).unwrap();
+    let mut el = vec![0f32; n as usize];
+    assert_eq!(s.read(&mut [&mut el[..]]).unwrap(), n as usize);
+    for (i, &x) in el.iter().enumerate().skip(FADED) {
+        let p = i + LIMITER_LATENCY;
+        assert!(x == pl[p] && x == pr[p], "frame {i}: {x} vs {}", pl[p]);
+    }
+    assert!(el[10_000..12_000].iter().all(|&x| x != 0.0), "the filters' tails");
+    assert!(el[60_000..89_000].iter().all(|&x| x == 0.0), "at rest");
+    assert!(el[90_100..99_900].iter().any(|&x| x.abs() > 0.1), "awake again");
+}
+
+#[test]
 fn buses_mix_the_same_on_one_thread_and_several() {
     // The tracks are processed on several threads, each bus as soon as
     // what feeds it is done (1, 2 and 3 fed by tracks, one of them a

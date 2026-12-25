@@ -14,7 +14,7 @@
 //! Mixer::out_ahead).  Without the cycles' times (tests), it keeps the
 //! ring at a fill of its own instead: it waits (silence) until that much
 //! is there, then takes frames as asked, and drops what goes beyond
-//! twice that.  See docs/technical/ROUTING_DESIGN.md, a bus to a device.
+//! twice that.  See docs/technical/DEVICES_DESIGN.md, "Feeds".
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
