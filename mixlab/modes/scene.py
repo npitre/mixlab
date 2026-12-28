@@ -32,7 +32,7 @@ class ScenesView(TopView):
     Key bindings:
     - Up/Down: select a scene
     - Enter: the scene's screen (its ramps and values)
-    - n: a new scene (empty: give it values with Shift+E at one of its uses)
+    - a: add a scene (empty: give it values with Shift+E at one of its uses)
     - Rename: the : list
     - d d: delete (a scene in use: its uses keep their values, as plain
       stretches)
@@ -48,7 +48,7 @@ class ScenesView(TopView):
             KeyBinding('up', lambda k: self._navigate(-1), "Previous scene", "Scenes"),
             KeyBinding('down', lambda k: self._navigate(+1), "Next scene", "Scenes"),
             KeyBinding('enter', lambda k: self._open(), "The scene's screen: its ramps and values", "Scenes"),
-            KeyBinding('n', lambda k: self._new(), "New scene (empty)", "Scenes"),
+            KeyBinding('a', lambda k: self._new(), "Add a scene (empty)", "Scenes"),
             KeyBinding('@rename', lambda k: self._rename(), "Rename the scene", "Scenes"),
             KeyBinding('d', lambda k: self._delete(),
                        "Delete the scene (its uses keep its values; press twice)", "Scenes"),
@@ -60,7 +60,7 @@ class ScenesView(TopView):
     def _selected(self):
         scenes = self._scenes()
         if not scenes:
-            self.interface.notice("No scenes: n makes one, Shift+S applies one from the current marker")
+            self.interface.notice("No scenes: a adds one, Shift+S applies one from the current marker")
             return None
         self.selected_idx = max(0, min(self.selected_idx, len(scenes) - 1))
         return scenes[self.selected_idx]
@@ -132,7 +132,7 @@ class ScenesView(TopView):
         page.line(f"  {'Name':<24} {'Values':>6} {'Uses':>5}  Where")
         page.head()
         if not scenes:
-            page.line("  No scenes: n makes one; Shift+S applies one (or a new one) from the current marker")
+            page.line("  No scenes: a adds one; Shift+S applies one (or a new one) from the current marker")
         self.selected_idx = max(0, min(self.selected_idx, len(scenes) - 1)) if scenes else 0
         for i, scene in enumerate(scenes):
             uses = project.scene_uses(scene)
@@ -143,12 +143,12 @@ class ScenesView(TopView):
                       style='class:selected' if selected else '', at=selected)
         page.foot()
         page.blank()
-        page.line("Enter the scene, n new, d d delete, Left/Right other views")
+        page.line("Enter the scene, a add, d d delete, Left/Right other views")
         # (its uses all listed: a long row goes on below)
         return page.view(wrap=True, cursor=(1, 0))
 
     def on_enter(self):
-        self.interface.status_message = "Scenes - Up/Down select, Enter its values, n new, Left/Right other views"
+        self.interface.status_message = "Scenes - Up/Down select, Enter its values, a add, Left/Right other views"
 
 
 def dissolve_scene(project, scene):
@@ -195,7 +195,8 @@ class SceneScreen(Mode):
     Key bindings:
     - Up/Down: select a line
     - on the name: Enter renames the scene
-    - on a ramp: i inner, o outer, Enter duration (empty: the default)
+    - on a ramp: i inner, o outer (again: the default side), Enter
+      duration (empty: the default)
     - on a value: Enter adjusts or types it (heard at the current
       position when within one of the scene's uses), d d removes it
     - Left/ESC: back to the scenes
@@ -221,8 +222,8 @@ class SceneScreen(Mode):
                        "Rename; adjust or type the value; the ramp's duration", "Actions"),
             KeyBinding('@rename', lambda k: rename_scene(self.interface, self.scene),
                        "Rename the scene", "Actions"),
-            KeyBinding('i', lambda k: self._side("inner"), "The ramp inside the scene's stretches", "Ramps"),
-            KeyBinding('o', lambda k: self._side("outer"), "The ramp outside the scene's stretches", "Ramps"),
+            KeyBinding('i', lambda k: self._side("inner"), "The ramp inside the scene's stretches (again: the default side)", "Ramps"),
+            KeyBinding('o', lambda k: self._side("outer"), "The ramp outside the scene's stretches (again: the default side)", "Ramps"),
             KeyBinding('d', lambda k: self._delete(), "Remove the value from the scene (press twice)", "Actions"),
             KeyBinding('left', lambda k: self._exit(), "Back to the scenes", "Navigation"),
             KeyBinding('escape', lambda k: self._exit(), "Back to the scenes", "Navigation"),
@@ -251,7 +252,7 @@ class SceneScreen(Mode):
 
     def _format(self, v) -> str:
         from ..effects import format_value
-        return format_value(v.effect.effect_id, v.parameter.name, v.value)
+        return format_value(v.effect.effect_id, v.parameter.name, v.value, v.effect)
 
     def _describe(self, row) -> str:
         if row[0] == "name":
@@ -304,7 +305,9 @@ class SceneScreen(Mode):
         if row[0] not in ("entry", "exit"):
             self.interface.status_message = "Select the entry or exit ramp first"
             return True
-        setattr(self.scene, row[0], Ramp(side, getattr(self.scene, row[0]).duration))
+        ramp = getattr(self.scene, row[0])
+        # (the side it has already: the default again)
+        setattr(self.scene, row[0], Ramp(None if ramp.side == side else side, ramp.duration))
         self._refresh()
         self._say(self._describe(row))
         return True
@@ -381,7 +384,7 @@ class SceneScreen(Mode):
                     f"{self._format(v)[:12]:>12}")
         page.foot()
         page.blank()
-        page.line("name: Enter rename; ramp: Enter its duration, i/o inner/outer; value: Enter adjust or type, "
+        page.line("name: Enter rename; ramp: Enter its duration, i/o inner/outer (again: default); value: Enter adjust or type, "
                   "d d remove; Left back")
         return page.view()
 

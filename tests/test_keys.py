@@ -219,6 +219,33 @@ def test_renaming_has_no_key_but_is_in_the_action_list(project_dir):
         ui.controller.disconnect()
 
 
+def test_enter_with_nothing_found_says_so_and_keeps_the_text(project_dir):
+    from mixlab.interface import MixLabInterface
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        manager = ui.mode_manager
+        for k in ":tune-join":              # (a piece's: not in this view)
+            manager.process_key(k)
+        commands = manager.current_mode
+        for keys in (['enter'], ['down', 'enter']):
+            for k in keys:
+                manager.process_key(k)
+            assert manager.current_mode is commands
+            assert ui.status_message == "No action or command of this screen matches: tune-join"
+            assert commands.selector.text_input.text == "tune-join"
+        # Corrected, it is run
+        manager.process_key('c')
+        for _ in "tune-joinc":
+            manager.process_key('backspace')
+        for k in "rename":
+            manager.process_key(k)
+        manager.process_key('enter')
+        assert manager.current_mode is not commands
+    finally:
+        ui.controller.disconnect()
+
+
 def test_enter_on_a_value_opens_the_adjust_screen(project_dir):
     """An effect's number, a marker's automation, a scene's value: Enter
     opens the adjust screen (stepped or typed there)"""
@@ -418,6 +445,11 @@ def test_r_repeats_the_passage_just_heard_and_the_time_keys_move_it(project_dir)
         passage = ctl.repeating
         manager.process_key(' ')
         assert ctl.repeating == passage and not ctl.is_playing
+        # (and so does :pause)
+        ctl.play()
+        from mixlab.commands import CommandRegistry
+        CommandRegistry(ui).execute("pause")
+        assert ctl.repeating == passage and not ctl.is_playing and ", paused" in ui.status_message
         assert ui.status_message.startswith("Repeating (r to play on, paused)")
         manager.process_key('delete')
         assert ctl.repeating == pytest.approx((passage[0] + 1, passage[1] + 1))

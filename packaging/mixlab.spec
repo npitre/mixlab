@@ -4,7 +4,7 @@
 #   rpmbuild -bb packaging/mixlab.spec --define "_sourcedir $PWD/dist"
 
 Name:           mixlab
-Version:        1.3
+Version:        1.4
 Release:        1%{?dist}
 Summary:        Accessible digital audio workstation for the terminal
 
@@ -90,6 +90,9 @@ python3 mixlab.py --version
 %{_mandir}/man1/mixlab2nama.1*
 
 %changelog
+* Sun Dec 27 2026 Nicolas Pitre <nico@fluxnic.net> - 1.4-1
+- MixLab 1.4: see CHANGES.md
+
 * Fri Dec 25 2026 Nicolas Pitre <nico@fluxnic.net> - 1.3-1
 - MixLab 1.3: see CHANGES.md
 

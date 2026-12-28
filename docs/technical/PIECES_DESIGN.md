@@ -52,7 +52,8 @@ This holds for any track playing a file, a piece or not.  What is heard
 is the same with and without it, so a fade does not count when
 something before it has the sound first:
 
-- a send before a fade sends what the fade silences: neither fade counts;
+- a send or an envelope send before a fade gets what the fade silences:
+  neither fade counts;
 - a delay, a reverb, a compressor or any plugin before a fade-in is
   still heard after it with what it got before: the fade-in does not
   count (a fade-out after them does);
@@ -168,7 +169,7 @@ On a track's screen (a file track, a track made of pieces, or a piece):
 | `x` | Cut the track at the position heard (a file track becomes pieces) |
 | `[` / `]` | The piece heard starts / ends at the position heard |
 | `:splice-out` | Take out the passage from the marker reached to the next; what follows plays earlier |
-| `:comp` | Play that passage from another take: one of the other tracks (at its own offset), or another file |
+| `:comp` | Choose by ear which take plays that passage: one of the track's own, another track (at its own offset), or another file |
 | `:comp-scene` | Play every passage where a scene is used (its stretches) from another take: a concert's talks from the raw recordings, its songs from cleaned ones |
 | `:insert-take` | Play a take whole at the position heard (another track's file, or another file); what follows plays later by its length |
 | `:cut-show` (anywhere) | Take that passage out of every track playing a file; the markers from the next one on, and the fades of any track, bus or the master mix, move earlier, their automation with them, so the marker at the passage's end is then at the same time as the one reached; the stretches lying within the passage go with it; the join fitted |
@@ -238,15 +239,35 @@ closes the gaps.
 
 Takes are recorded as tracks of their own, at the time they were played:
 Shift+R on a track made of pieces records one beside it, as on any track
-(its effects, its output).  `:comp` lists the other tracks playing a file,
-each played at its own offset.  A take that has itself been cut into
-pieces is not listed.  "Another file..." opens the file browser, which
-opens at once when there is no track to list.  A file in the track's own
+(its effects, its output).  Shift+P records one that goes in place by
+itself ([RECORDING_DESIGN.md](RECORDING_DESIGN.md), Punch in and out).
+`:comp` lists (`modes/takes.py`) the track's own takes first, oldest
+first, then the other tracks playing a file, each played at its own
+offset, then what else the track's pieces play (a file at several
+offsets, if passages were taken out).  Only what plays something in the
+passage is listed, and not a take that has itself been cut into pieces.
+What the passage plays now is among them, marked.  "Another file..."
+opens the file browser, which opens at once when there is nothing else to
+list.  A file in the track's own
 list of takes (the takes it or its pieces were made from) plays where it
 was recorded.  Any other file plays at the offset of the piece it
 replaces, as a recording of the same performance by another machine would.
 The pieces under the passage are cut at its ends and left out between;
 nothing else moves.
+
+The list has no filter to type in, so that its keys can be those of
+listening.  Each line selected is put in place at once, and plays over and
+over with a second before and after.  The project is really changed, so the
+joins and the track's effects are heard as they will be.  The first
+selection cuts the pieces; the next ones only change the file and the
+offset of the piece put there.  ESC, or going back to what was there,
+restores the project from a copy taken as the list opened
+(`history.restore`), so the keys that would change anything else are
+refused meanwhile.  Kept, the choice is one step for undo.
+
+A take is named by its number among those listed, and by when it was
+recorded, not by its file.  These times are worked out once, as the list
+opens: a line that changes every second would disturb a braille reader.
 
 ## What the commands do under the hood
 
@@ -269,7 +290,10 @@ steps that can be done by hand.  The functions named here are in
   10 ms, centred on the cut.  The fade-out the first piece had goes to
   the second.  `x` cuts the piece heard; the commands cut every piece
   playing at that time, since pieces may overlap.  Where a cut exists
-  already, nothing happens.
+  already, nothing happens.  An envelope send elsewhere that moves the
+  piece, or a send to a sidechain input of it, is copied where it is, for
+  the second one.  When a piece is taken out, so is what moved it, if the
+  same track moves another piece of that track.
 - **Setting an end** (`set_cut`): a fade is moved so that its middle is
   at a time, or added if the piece has none.  `[` and `]` do only this:
   the offset stays, so the sound does not move.
@@ -388,9 +412,11 @@ The track's volume then comes before the piece's effects, not after: a
 compressor on the piece gets another level if that volume is not 0 dB.
 
 It refuses, saying why, when there are more pieces (they cannot be one
-file), when the piece has a pan (two pans do not add up), and when
+file), when the piece has a pan (two pans do not add up), when
 another track or a send goes to the track (a plain track takes no other
-sound).
+sound), and when something in the piece sends to, or moves, the track or
+what feeds it: the track would do it to itself.  An envelope send that
+moves the piece's volume or pan then moves the track's.
 
 ### What is refused
 

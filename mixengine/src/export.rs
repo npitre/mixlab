@@ -22,7 +22,7 @@ use crate::bail;
 use crate::error::{Error, Result};
 use crate::loudness::{Loudness, Meter};
 use crate::mixer::{MASTER, offset_in, preroll_step, SOLO_NOTHING};
-use crate::routing::{Dest, Input, Ring, Routing, SendRoute, sends_of};
+use crate::routing::{moves_of, sends_of, Dest, Input, Line, Ring, Routing};
 use crate::source::Source;
 
 const CHUNK: usize = 65536;
@@ -115,13 +115,19 @@ pub fn outs_of<'a>(outputs: impl IntoIterator<Item = &'a Output>) -> Result<Outs
     Ok(outs)
 }
 
-/// The routing of an export's tracks and buses (checked)
-fn routing_of(tracks: &[ExportTrack], buses: &[ExportBus]) -> Result<(Routing, Outs)> {
+/// The routing of an export's tracks and buses, and what their envelope
+/// sends move, in the mix track (`master`) too (checked)
+fn routing_of(tracks: &[ExportTrack], buses: &[ExportBus], master: &[EffectSpec], rate: u32)
+              -> Result<(Routing, Outs)> {
     let sends = sends_of(tracks.iter().map(|t| &t.effects[..])
                        .chain(buses.iter().map(|b| &b.effects[..])));
+    let nodes: Vec<_> = tracks.iter().map(|t| &t.effects[..])
+        .chain(buses.iter().map(|b| &b.effects[..])).enumerate()
+        .chain([(MASTER, master)]).collect();
+    let moves = moves_of(&nodes, rate);
     let mut outs = outs_of(tracks.iter().map(|t| &t.output).chain(buses.iter().map(|b| &b.output)))?;
     let bus_out = outs.dests.split_off(tracks.len());
-    let routing = Routing::new(std::mem::take(&mut outs.dests), bus_out, sends).map_err(Error)?;
+    let routing = Routing::new(std::mem::take(&mut outs.dests), bus_out, sends, moves).map_err(Error)?;
     Ok((routing, outs))
 }
 
@@ -142,7 +148,7 @@ fn file_channels(rt: &Routing, tracks: &[ExportTrack], buses: &[ExportBus], solo
     let mut out: Vec<usize> = tracks.iter().zip(&into)
         .map(|(t, &ch)| effects::chain_channels(&t.effects, ch)).collect();
     out.resize(nt + buses.len(), 2);
-    for &b in &rt.order {
+    for b in rt.order.iter().filter_map(|&m| m.checked_sub(nt)) {
         // (nothing heard going in: silence, as good as mono)
         let mono = rt.inputs[b].iter().all(|input| match *input {
             Input::Out(m) => muted(m) || out[m] == 1,
@@ -194,7 +200,8 @@ struct Work {
     /// Routing::time: as playback has it; its priming reads the latency
     /// before, silence before the project's start), and where what it
     /// plays ends (the end of the export, its lead and latency added:
-    /// silence after, as the mix track's extra frames are)
+    /// silence after, as the mix track's extra frames are; the mix track's
+    /// latency too when envelope sends move something in it)
     read: u64,
     limit: u64,
     /// Its source was left where it was while nothing was read of it (see
@@ -213,6 +220,9 @@ struct Gave {
     out: Option<Sound>,
     /// Each of its sends, likewise (as in Rings::sends)
     sends: Vec<Option<Sound>>,
+    /// What its envelope sends move each parameter by (the first side of
+    /// each, already as late as it is to be: see Rings::moves)
+    moves: Vec<Option<Sound>>,
     /// Soloed: its output as late as its lead (see Graph::gave)
     solo: Option<Sound>,
 }
@@ -234,6 +244,9 @@ impl Pool {
 
     /// What `ring` gives `delay` late, over the last n frames
     fn delayed(&self, ring: &Ring, delay: usize, n: usize) -> Option<Sound> {
+        if !ring.sounds(delay, n) {
+            return None;
+        }
         let mut sound = self.take();
         let [l, r] = &mut *sound;
         l[..n].fill(0.0);
@@ -255,6 +268,11 @@ struct Rings {
     out: Option<(Ring, usize)>,
     /// Its sends' (their effect, their delay)
     sends: Vec<(usize, usize, Ring)>,
+    /// Its envelope sends' (see routing::Follower), by number
+    lines: Vec<(usize, Line)>,
+    /// What they move: which move (Routing::moves), its line's index here,
+    /// its delay, its factor
+    moves: Vec<(usize, usize, usize, f32)>,
     /// Its output's, soloed, and its lead
     solo: Option<(Ring, usize)>,
 }
@@ -264,17 +282,32 @@ impl Rings {
         let sends: Vec<_> = routing.node_sends[node].iter()
             .map(|&k| (routing.sends[k].fx, routing.send_delay[k], Ring::new(capacity)))
             .collect();
-        Rings { out: (!sends.is_empty()).then(|| (Ring::new(capacity), routing.out_delay[node])),
-                sends, solo: solo.then(|| (Ring::new(capacity), routing.lead[node])) }
+        let lines: Vec<_> = routing.node_followers[node].iter()
+            .map(|&f| (f, Line::new(capacity))).collect();
+        let moves = routing.moves.iter().enumerate()
+            .filter_map(|(k, m)| {
+                let line = lines.iter().position(|l| l.0 == m.from)?;
+                Some((k, line, m.delay, m.factor))
+            })
+            .collect();
+        Rings { out: routing.is_late(node)
+                    .then(|| (Ring::new(capacity), routing.out_delay[node])),
+                sends, lines, moves, solo: solo.then(|| (Ring::new(capacity), routing.lead[node])) }
     }
 
     /// Its sends gave silence for n frames (its effects not run)
     fn silent(&mut self, n: usize) {
         push_silence(self.sends.iter_mut().map(|s| &mut s.2), n);
+        for (_, line) in self.lines.iter_mut() {
+            line.push(None, n);
+        }
     }
 
     /// Note what a chain's sends gave in the k frames it just processed
-    fn sending(&mut self, chain: &Chain, k: usize) {
+    fn sending(&mut self, chain: &Chain, k: usize, routing: &Routing) {
+        for (f, line) in self.lines.iter_mut() {
+            routing.followers[*f].note(chain, false, false, k, line);
+        }
         for (fx, _, ring) in self.sends.iter_mut() {
             match chain.send(*fx) {
                 Some((bufs, ch)) => ring.push(&bufs[0][..k], &bufs[ch.min(2) - 1][..k]),
@@ -304,7 +337,18 @@ impl Rings {
             }
             None => out,
         };
-        Gave { out, sends, solo }
+        let moves = self.moves.iter().map(|&(_, i, delay, factor)| {
+            let mut sound = pool.take();
+            let m = &mut sound[0][..n];
+            m.fill(0.0);
+            self.lines[i].1.add_delayed(delay, factor, m);
+            if silent(m) {
+                pool.give(Some(sound));
+                return None;
+            }
+            Some(sound)
+        }).collect();
+        Gave { out, sends, moves, solo }
     }
 }
 
@@ -340,7 +384,6 @@ struct BusWork {
 /// chunk: only its own effects set the pace.
 struct Jobs<'a> {
     routing: &'a Routing,
-    tracks: usize,
     state: Mutex<State>,
     /// For the workers: a job is ready, or the end
     ready: Condvar,
@@ -377,8 +420,8 @@ struct Under {
 
 impl<'a> Jobs<'a> {
     /// `cost`: a first guess at each node's
-    fn new(routing: &'a Routing, tracks: usize, cost: Vec<Duration>) -> Self {
-        Jobs { routing, tracks, ready: Condvar::new(), done: Condvar::new(),
+    fn new(routing: &'a Routing, cost: Vec<Duration>) -> Self {
+        Jobs { routing, ready: Condvar::new(), done: Condvar::new(),
                state: Mutex::new(State { chunks: VecDeque::new(), first: 0, ready: Vec::new(),
                                          cost, stop: false, failed: false, error: None }) }
     }
@@ -389,15 +432,14 @@ impl<'a> Jobs<'a> {
         let state = &mut *state;
         // (the longest way to the end from each: a track of little cost
         // feeding a costly bus goes early)
-        let (tracks, routing) = (self.tracks, self.routing);
+        let routing = self.routing;
         let mut cost = state.cost.clone();
         let nodes = cost.len();
-        for node in routing.order.iter().rev().map(|&b| tracks + b).chain(0..tracks) {
-            let after = routing.consumers[node].iter().map(|&b| cost[tracks + b]).max();
+        for node in routing.last_first() {
+            let after = routing.consumers[node].iter().map(|&m| cost[m]).max();
             cost[node] += after.unwrap_or_default();
         }
-        let mut waiting: Vec<usize> = std::iter::repeat(0).take(tracks)
-            .chain(routing.inputs.iter().map(|i| i.len())).collect();
+        let mut waiting = routing.waiting.clone();
         if let Some(before) = state.chunks.back() {
             for (w, done) in waiting.iter_mut().zip(&before.done) {
                 *w += usize::from(!done);
@@ -484,8 +526,8 @@ impl<'a> Jobs<'a> {
                 ready.push((chunk, node));
             }
         };
-        for &b in &self.routing.consumers[node] {
-            one_less(under, chunk, self.tracks + b);
+        for &m in &self.routing.consumers[node] {
+            one_less(under, chunk, m);
         }
         if let Some(next) = chunks.get_mut(at + 1) {
             one_less(next, chunk + 1, node);
@@ -551,7 +593,7 @@ pub fn export_routed(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option
     let part = part_path(path);
     let mut guard = Part(&part, false);
     // (the stems: their files beside it, each complete or not there)
-    let stems = routing_of(&tracks, buses)?.1.stems;
+    let stems = routing_of(&tracks, buses, master, rate)?.1.stems;
     if let Some(name) = stems.iter().find(|n| n.is_empty() || **n == "." || **n == ".."
                                           || n.contains(['/', '\\'])) {
         bail!("the stem \"{name}\" is no file name: rename it");
@@ -591,7 +633,7 @@ fn render(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
           workers: usize, progress: &mut dyn FnMut(f64) -> bool)
           -> Result<Option<ExportReport>> {
     let total = end.saturating_sub(start);
-    let (routing, outs) = routing_of(&tracks, buses)?;
+    let (routing, outs) = routing_of(&tracks, buses, master, rate)?;
     let devices = outs.devices;
     let (channels, stem_channels) = file_channels(&routing, &tracks, buses, solo, master,
                                                   devices.len());
@@ -695,10 +737,10 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
        outs: &mut dyn FnMut(usize, &[f32], &[f32]) -> Result<()>) -> Result<bool> {
     // (the caller's thread runs the mix track: its mode put back after)
     let _ftz = crate::dsp::NoDenormals::new();
+    let mut routing = routing_of(&tracks, buses, master, rate)?.0;
     let mut master = Chain::new(master, 2, rate);
     let mut master_bufs = new_buffers();
     let total = end.saturating_sub(start);
-    let mut routing = routing_of(&tracks, buses)?.0;
     let ntracks = tracks.len();
     let mut track_chains: Vec<Chain> = tracks.iter()
         .map(|t| {
@@ -721,15 +763,20 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
             if node < ntracks { &track_chains[node] } else { &bus_chains[node - ntracks] }
         };
         let latency = |node: usize| chain(node).compensated();
-        let before = |t: &SendRoute| {
-            chain(t.node).compensated_before(t.fx)
+        let before = |node: usize, fx: usize| {
+            if node == MASTER { &master } else { chain(node) }.compensated_before(fx)
         };
         routing.time(&latency, &before);
+    }
+    // (each one's parameters moved, the mix track's last)
+    for (chain, moved) in track_chains.iter_mut().chain(&mut bus_chains).chain([&mut master])
+        .zip(&mut routing.moved) {
+        chain.set_moved(moved);
     }
     // (the delay lines hold a chunk plus the longest delay read from
     // them: a send's can exceed its node's lead by the latency after it)
     let longest = routing.lead.iter().chain(&routing.out_delay).chain(&routing.send_delay)
-        .max().copied().unwrap_or(0);
+        .copied().chain(routing.moves.iter().map(|m| m.delay)).max().unwrap_or(0);
     let capacity = longest + CHUNK + MAX_FRAMES + 1;
     let joined = |node: usize| routing.joined(node, start, None);
     let nodes = ntracks + buses.len();
@@ -739,6 +786,9 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
     // (a first guess at each one's cost: its effects)
     let cost = tracks.iter().map(|t| t.effects.len()).chain(buses.iter().map(|b| b.effects.len()))
         .map(|n| Duration::from_nanos(n as u64)).collect();
+    // (the last frames come out of the mix track its latency later: what
+    // moves it is then to be real still, not the silence after the end)
+    let held = if routing.movers[nodes].is_empty() { 0 } else { master.compensated() as u64 };
     let bus_work: Vec<Mutex<BusWork>> = buses.iter().enumerate()
         .map(|(b, _)| {
             let chain = std::mem::replace(&mut bus_chains[b], Chain::new(&[], 2, rate));
@@ -757,8 +807,11 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
             let chain = std::mem::replace(&mut track_chains[t], Chain::new(&[], 1, rate));
             let ahead = (routing.lead[t] + chain.compensated()) as u64;
             let read = offset_in(None, start, joined(t) + ahead as i64);
-            Mutex::new(Work { track, chain, bufs: new_buffers(), ahead: None,
-                              read, limit: end + ahead, moved: false,
+            // (moved: it joined for its latency's worth, as a bus, instead
+            // of being primed: see Routing::time)
+            let ahead_known = routing.waits[t].then(|| chain.compensated());
+            Mutex::new(Work { track, chain, bufs: new_buffers(), ahead: ahead_known,
+                              read, limit: end + ahead + held, moved: false,
                               rings: Rings::new(&routing, t, capacity, solo == Some(t)) })
         })
         .collect();
@@ -768,7 +821,8 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
             .map(|w| scope.spawn(move || {
                 let mut w = lock(w);
                 // (its priming reads its latency before its input)
-                let from = w.read.saturating_sub(w.chain.compensated() as u64);
+                let primed = if w.ahead.is_none() { w.chain.compensated() as u64 } else { 0 };
+                let from = w.read.saturating_sub(primed);
                 w.track.source.seek(from)
             }))
             .collect();
@@ -788,7 +842,8 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
         while at < 0 {
             let next = preroll_step(&routing, start, None, at);
             let n = (next - at) as usize;
-            for node in (0..ntracks).chain(routing.order.iter().map(|&b| ntracks + b)) {
+            let free = (0..ntracks).filter(|&t| !routing.waits[t]);
+            for node in free.chain(routing.order.iter().copied()) {
                 if joined(node) <= at {
                     graph.process(0, node, n)?;
                 }
@@ -797,7 +852,7 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
             at = next;
         }
     }
-    let jobs = Jobs::new(&routing, ntracks, cost);
+    let jobs = Jobs::new(&routing, cost);
     std::thread::scope(|scope| -> Result<bool> {
         let (jobs, graph) = (&jobs, &graph);
         let _stop = Stop(jobs);
@@ -820,6 +875,9 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
         let mut latency: Option<u64> = None;
         let mut handed = 0u64;
         let mut under = 0;
+        // What moves the mix track's parameters, a chunk's worth each
+        let movers = &routing.movers[nodes];
+        let mut master_moves = vec![vec![0f32; CHUNK]; master.moved_mut().len()];
         loop {
             // As many chunks as may be under way: all of them but for the
             // latency's, not known before the mix track's first chunk
@@ -872,6 +930,10 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
                     }
                 }
             }
+            for (slot, m) in master_moves.iter_mut().enumerate() {
+                m[..n].fill(0.0);
+                graph.add_moves(chunk, movers, slot, &mut m[..n]);
+            }
             done += n as u64;
             // (room for one more chunk, for the workers to go on with
             // meanwhile)
@@ -892,6 +954,9 @@ fn mix(tracks: Vec<ExportTrack>, buses: &[ExportBus], solo: Option<usize>,
                 let b = (n - at).min(MAX_FRAMES);
                 master_bufs[0][..b].copy_from_slice(&mix_l[at..at + b]);
                 master_bufs[1][..b].copy_from_slice(&mix_r[at..at + b]);
+                for (m, by) in master.moved_mut().iter_mut().zip(&master_moves) {
+                    m.buf[..b].copy_from_slice(&by[at..at + b]);
+                }
                 let ch = master.process(&mut master_bufs, &[(start + mixed + at as u64, b)]);
                 mix_l[at..at + b].copy_from_slice(&master_bufs[0][..b]);
                 mix_r[at..at + b].copy_from_slice(&master_bufs[ch.min(2) - 1][..b]);
@@ -945,7 +1010,10 @@ impl ExportGraph<'_> {
     /// A node's next n frames, its part of a chunk
     fn process(&self, chunk: usize, node: usize, n: usize) -> Result<()> {
         let gave = match node.checked_sub(self.work.len()) {
-            None => process_track(&mut lock(&self.work[node]), n, &self.pool)?,
+            None => {
+                let moves = self.moves_into(chunk, node, n);
+                process_track(&mut lock(&self.work[node]), n, &self.pool, self.routing, &moves)?
+            }
             Some(b) => self.process_bus(chunk, b, n),
         };
         *self.gave[chunk % AHEAD][node].write().unwrap_or_else(|e| e.into_inner()) = gave;
@@ -956,35 +1024,83 @@ impl ExportGraph<'_> {
     fn recycle(&self, chunk: usize) {
         for gave in &self.gave[chunk % AHEAD] {
             let gave = std::mem::take(&mut *gave.write().unwrap_or_else(|e| e.into_inner()));
-            for sound in gave.sends.into_iter().chain([gave.out, gave.solo]) {
+            for sound in gave.sends.into_iter().chain(gave.moves).chain([gave.out, gave.solo]) {
                 self.pool.give(sound);
             }
         }
     }
 
     /// Add what an input gives of a chunk (nothing from a muted node) to l
-    /// and r, as Graph::add_input
-    fn add_input(&self, chunk: usize, input: Input, l: &mut [f32], r: &mut [f32]) {
+    /// and r, as Graph::add_input: false if it gives only silence
+    fn add_input(&self, chunk: usize, input: Input, l: &mut [f32], r: &mut [f32]) -> bool {
         let rt = self.routing;
         let (node, send) = match input {
             Input::Out(m) => (m, None),
             Input::Send(k) => (rt.sends[k].node, Some(k)),
         };
         if self.muted[node] {
+            return false;
+        }
+        let gave = read(&self.gave[chunk % AHEAD][node]);
+        let sound = match send {
+            None => &gave.out,
+            // (nothing there before the node joined: see the pre-roll)
+            Some(k) => match rt.node_sends[node].iter().position(|&x| x == k)
+                .and_then(|i| gave.sends.get(i)) {
+                Some(sound) => sound,
+                None => return false,
+            },
+        };
+        add(sound, l, r);
+        sound.is_some()
+    }
+
+    /// Add all that moves a node's parameter (`slot`), over a chunk, to `to`
+    fn add_moves(&self, chunk: usize, movers: &[usize], slot: usize, to: &mut [f32]) {
+        let together = movers.iter().any(|&k| self.routing.moves[k].together != 0);
+        let mut room = if together { vec![0.0; to.len()] } else { Vec::new() };
+        crate::routing::sum_moves(self.routing, movers, slot, to, &mut room,
+                                  |k, to, most| self.add_move(chunk, k, to, most));
+    }
+
+    /// Add what move k gives of a chunk to `to` (nothing from a muted node);
+    /// `most`: keep the largest instead
+    fn add_move(&self, chunk: usize, k: usize, to: &mut [f32], most: bool) {
+        let node = self.routing.followers[self.routing.moves[k].from].node;
+        if self.muted[node] {
             return;
         }
         let gave = read(&self.gave[chunk % AHEAD][node]);
-        match send {
-            None => add(&gave.out, l, r),
-            Some(k) => {
-                if let Some(i) = rt.node_sends[node].iter().position(|&x| x == k) {
-                    // (nothing there before the node joined: see the pre-roll)
-                    if let Some(sound) = gave.sends.get(i) {
-                        add(sound, l, r);
-                    }
+        // (nothing there before the node joined)
+        let at = self.routing.node_moves(node).position(|m| m == k);
+        if let Some(Some(by)) = at.and_then(|i| gave.moves.get(i)) {
+            for (o, v) in to.iter_mut().zip(&by[0]) {
+                if most {
+                    crate::routing::largest(o, *v);
+                } else {
+                    *o += v;
                 }
             }
         }
+    }
+
+    /// A node's movements over a chunk, one per parameter moved: None, not
+    /// moved
+    fn moves_into(&self, chunk: usize, node: usize, n: usize) -> Vec<Option<Vec<f32>>> {
+        let rt = self.routing;
+        let movers = &rt.movers[node];
+        let slots = movers.iter().map(|&k| rt.moves[k].slot + 1).max().unwrap_or(0);
+        let mut moves: Vec<Option<Vec<f32>>> = (0..slots).map(|slot| {
+            let mut to = vec![0.0; n];
+            self.add_moves(chunk, movers, slot, &mut to);
+            Some(to)
+        }).collect();
+        for m in &mut moves {
+            if m.as_ref().is_some_and(|m| silent(m)) {
+                *m = None;
+            }
+        }
+        moves
     }
 
     /// Bus b's next n frames out: what feeds it summed (see add_input), run
@@ -997,37 +1113,51 @@ impl ExportGraph<'_> {
         let (sum_l, sum_r) = (&mut sum_l[..n], &mut sum_r[..n]);
         sum_l.fill(0.0);
         sum_r.fill(0.0);
+        let mut fed = false;
         for &input in &self.routing.inputs[b] {
-            self.add_input(chunk, input, sum_l, sum_r);
+            fed |= self.add_input(chunk, input, sum_l, sum_r);
         }
+        let moves = self.moves_into(chunk, self.work.len() + b, n);
         let mut at = 0;
-        let mut rested = true;
+        let mut silence = true;
         while at < n {
             let k = (n - at).min(MAX_FRAMES);
             let segs = [(bus.base + bus.in_done, k)];
-            let silent_in = silent(&sum_l[at..at + k]) && silent(&sum_r[at..at + k]);
+            let silent_in = !fed || silent(&sum_l[at..at + k]) && silent(&sum_r[at..at + k]);
             bus.in_done += k as u64;
-            if silent_in && bus.chain.rests(&segs) {
+            moving(&mut bus.chain, &moves, at, k);
+            if silent_in && bus.chain.rests(&segs, bus.chain.is_moved(k)) {
                 // (its effects at rest: silence, already there)
                 bus.rings.silent(k);
                 at += k;
                 continue;
             }
-            rested = false;
             bus.bufs[0][..k].copy_from_slice(&sum_l[at..at + k]);
             bus.bufs[1][..k].copy_from_slice(&sum_r[at..at + k]);
             let ch = bus.chain.process(&mut bus.bufs, &segs);
             bus.chain.rest(silent_in, &bus.bufs, ch, k);
-            bus.rings.sending(&bus.chain, k);
+            silence &= bus.chain.gave_silence();
+            bus.rings.sending(&bus.chain, k, self.routing);
             sum_l[at..at + k].copy_from_slice(&bus.bufs[0][..k]);
             sum_r[at..at + k].copy_from_slice(&bus.bufs[ch.min(2) - 1][..k]);
             at += k;
         }
         let mut out = Some(sum);
-        if rested {
+        if silence {
             self.pool.give(out.take());
         }
         bus.rings.gave(out, n, &self.pool)
+    }
+}
+
+/// A chain's movements for its next k frames, `at` in a chunk's (see
+/// ExportGraph::moves_into)
+fn moving(chain: &mut Chain, moves: &[Option<Vec<f32>>], at: usize, k: usize) {
+    for (m, by) in chain.moved_mut().iter_mut().zip(moves) {
+        match by {
+            Some(by) => m.buf[..k].copy_from_slice(&by[at..at + k]),
+            None => m.buf[..k].fill(0.0),
+        }
     }
 }
 
@@ -1045,7 +1175,8 @@ fn lock<T>(w: &Mutex<T>) -> MutexGuard<'_, T> {
 /// (Mixer::render): before its first frames, its chain is given the
 /// frames from the start, what comes out dropped; its input then goes on
 /// from there, and comes out as the frames from the start.
-fn process_track(w: &mut Work, n: usize, pool: &Pool) -> Result<Gave> {
+fn process_track(w: &mut Work, n: usize, pool: &Pool, routing: &Routing,
+                 moves: &[Option<Vec<f32>>]) -> Result<Gave> {
     let channels = w.track.source.channels();
     match w.ahead {
         Some(_) => {}
@@ -1092,7 +1223,8 @@ fn process_track(w: &mut Work, n: usize, pool: &Pool) -> Result<Gave> {
     // (outside its window: silence, known without reading it)
     let outside = w.track.source.window()
         .is_some_and(|(from, to)| frame + n as u64 <= from || frame >= to);
-    if outside && (w.chain.quiet(&segs) || w.chain.rests(&segs)) {
+    let moved = moves.iter().any(|m| m.is_some());
+    if outside && (w.chain.quiet(&segs) || w.chain.rests(&segs, moved)) {
         w.moved = true;
         w.rings.silent(n);
         return Ok(w.rings.gave(None, n, pool));
@@ -1114,7 +1246,7 @@ fn process_track(w: &mut Work, n: usize, pool: &Pool) -> Result<Gave> {
     }
     // (its input silent: past its end, or the file's own silence)
     let silent_in = sound.iter().take(channels).all(|b| silent(&b[..n]));
-    if silent_in && w.chain.rests(&segs) {
+    if silent_in && w.chain.rests(&segs, moved) {
         // (its effects at rest on silence: silence, not processed)
         pool.give(Some(sound));
         w.rings.silent(n);
@@ -1122,17 +1254,24 @@ fn process_track(w: &mut Work, n: usize, pool: &Pool) -> Result<Gave> {
     }
     // Same block size as playback
     let mut at = 0;
+    let mut silence = true;
     while at < n {
         let k = (n - at).min(MAX_FRAMES);
         for (c, inp) in sound.iter().take(channels).enumerate() {
             w.bufs[c][..k].copy_from_slice(&inp[at..at + k]);
         }
+        moving(&mut w.chain, moves, at, k);
         let ch = w.chain.process(&mut w.bufs, &[(frame + at as u64, k)]);
         w.chain.rest(silent_in, &w.bufs, ch, k);
-        w.rings.sending(&w.chain, k);
+        silence &= w.chain.gave_silence();
+        w.rings.sending(&w.chain, k, routing);
         sound[0][at..at + k].copy_from_slice(&w.bufs[0][..k]);
         sound[1][at..at + k].copy_from_slice(&w.bufs[ch.min(2) - 1][..k]);
         at += k;
     }
-    Ok(w.rings.gave(Some(sound), n, pool))
+    let mut out = Some(sound);
+    if silence {
+        pool.give(out.take());
+    }
+    Ok(w.rings.gave(out, n, pool))
 }

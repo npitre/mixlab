@@ -203,3 +203,109 @@ fn ladspa_sidechain_inputs_are_not_track_channels() {
         assert_ne!(out[0][30000..30100], out[1][30000..30100]);
     }
 }
+
+#[test]
+fn a_compressor_listens_to_its_sidechain() {
+    // A steady sound compressed while its sidechain is loud, once told to
+    // listen to it: LV2, LADSPA and CLAP
+    let lsp = "http://lsp-plug.in/plugins";
+    let kinds = [("ladspa:sc2".to_string(), ""), ("ladspa:sc3".to_string(), "Chain balance"),
+                 (format!("lv2:{lsp}/lv2/sc_compressor_mono"), "Sidechain type"),
+                 (format!("lv2:{lsp}/lv2/sc_compressor_stereo"), "Sidechain type"),
+                 (format!("ladspa:{lsp}/ladspa/sc_compressor_mono"), "Sidechain type"),
+                 ("clap:in.lsp-plug.sc_compressor_stereo".to_string(), "Sidechain type"),
+                 ("lv2:http://calf.sourceforge.net/plugins/SidechainCompressor".to_string(),
+                  "S/C Route")];
+    for (kind, switch) in &kinds {
+        let Ok(params) = effects::describe(kind, 48000) else {
+            eprintln!("{kind} not installed, skipped");
+            continue;
+        };
+        assert!(effects::sidechain_channels(kind, 48000) > 0, "{kind}");
+        let values: Vec<f32> = params.iter().map(|p| match &p.name[..] {
+            n if n == *switch => p.choices.iter().find(|c| c.1 == "External").map_or(
+                if p.max > 1.0 { 2.0 } else { 1.0 }, |c| c.0),
+            // (low enough for what it is given)
+            n if n == "Threshold" || n.starts_with("Threshold level") || n.starts_with("Attack threshold") => {
+                p.min + (p.max - p.min) * 0.01
+            }
+            n if n.starts_with("Ratio") => p.max.min(10.0),
+            _ => p.default,
+        }).collect();
+        let mut e = effects::create(kind, 2, 48000).unwrap();
+        for (i, &v) in values.iter().enumerate() {
+            e.set_param(i, v);
+        }
+        // The level it gives: before, during and after the sidechain sounds
+        let mut level = |loud: bool| {
+            let mut bufs = new_buffers();
+            let mut sum = 0f32;
+            for b in 0..200 {
+                let side: Vec<f32> = (0..MAX_FRAMES).map(|i| 0.7 * noise(b * MAX_FRAMES + i, 0)).collect();
+                for (c, buf) in bufs.iter_mut().enumerate() {
+                    e.set_sidechain(c, loud.then_some(&side[..]));
+                    for (i, x) in buf.iter_mut().enumerate() {
+                        *x = 0.01 * ((b * MAX_FRAMES + i) as f32 * 0.05).sin();
+                    }
+                }
+                e.process(&mut bufs, 0..MAX_FRAMES);
+                if b >= 150 {
+                    sum += bufs[0].iter().chain(&bufs[1][..]).map(|x| x * x).sum::<f32>();
+                }
+            }
+            sum.sqrt()
+        };
+        let (before, during, after) = (level(false), level(true), level(false));
+        eprintln!("{kind}: {before} {during} {after}");
+        assert!(before > 0.0 && during < 0.7 * before && after > 0.9 * before,
+                "{kind}: {before} {during} {after}");
+    }
+}
+
+#[test]
+fn a_clap_sidechain_in_two_ports_gets_both_sides() {
+    // LSP's stereo multiband plugins have a port for each side in CLAP: the
+    // same sound as in LV2, whichever side the sidechain is loud on
+    for name in ["mb_ringmod_sc_stereo", "sc_mb_limiter_stereo"] {
+        let kinds = [format!("lv2:http://lsp-plug.in/plugins/lv2/{name}"),
+                     format!("clap:in.lsp-plug.{name}")];
+        if kinds.iter().any(|k| effects::describe(k, 48000).is_err()) {
+            eprintln!("{name} not installed, skipped");
+            continue;
+        }
+        let levels = kinds.map(|kind| {
+            assert_eq!(effects::sidechain_channels(&kind, 48000), 2, "{kind}");
+            let mut e = effects::create(&kind, 2, 48000).unwrap();
+            for (i, p) in effects::describe(&kind, 48000).unwrap().iter().enumerate() {
+                if let Some(c) = p.choices.iter().find(|c| c.1 == "External") {
+                    e.set_param(i, c.0);
+                }
+            }
+            [(0.7f32, 0.7f32), (0.7, 0.0), (0.0, 0.7)].map(|gains| {
+                let mut sums = [0f32; 2];
+                for b in 0..200 {
+                    let sine = |g: f32| -> Vec<f32> {
+                        (0..MAX_FRAMES).map(|i| g * ((b * MAX_FRAMES + i) as f32 * 0.13).sin())
+                            .collect()
+                    };
+                    e.set_sidechain(0, Some(&sine(gains.0)));
+                    e.set_sidechain(1, Some(&sine(gains.1)));
+                    let mut bufs = new_buffers();
+                    for buf in bufs.iter_mut() {
+                        buf.copy_from_slice(&sine(0.3));
+                    }
+                    e.process(&mut bufs, 0..MAX_FRAMES);
+                    if b >= 150 {
+                        for (sum, buf) in sums.iter_mut().zip(&bufs) {
+                            *sum += buf.iter().map(|x| x * x).sum::<f32>();
+                        }
+                    }
+                }
+                sums.map(f32::sqrt)
+            })
+        });
+        for (a, b) in levels[0].iter().flatten().zip(levels[1].iter().flatten()) {
+            assert!((a - b).abs() < 0.02 * a.max(1.0), "{name}: {levels:?}");
+        }
+    }
+}

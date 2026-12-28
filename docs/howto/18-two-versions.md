@@ -54,9 +54,11 @@ same time: each passage plays one or the other.
    on its screen.
 2. Listen through the song.  Where the clean version sounds damaged,
    put a marker where the passage starts and one where it ends.
-3. Go to the first marker, type `:comp`, choose "Another file...", and
-   choose the original recording.  The passage now plays from the
-   original, at the same time as before, crossfaded in and out.
+3. Go to the first marker, type `:comp`, go down to "Another file...",
+   press Enter, and choose the original recording.  The passage now
+   plays from the original, over and over, at the same time as before,
+   crossfaded in and out.  Up and Down compare it with the clean
+   version.  Press Enter to keep it.
 
 Do the same for each damaged passage.  The list of the track's pieces
 (Enter on its Pieces line) says which recording each one plays:

@@ -83,7 +83,8 @@ headphones, with an EQ of their own.
 - It goes to a device, or **nowhere** (`Output::Nowhere`) until its device is
   chosen: a bus
   the master mix starts sending to goes nowhere if it went anywhere but
-  to a device.  Only such a bus can go nowhere.
+  to a device.  (Any other bus can go nowhere too: one made for its
+  envelope only, [ENVELOPE_SEND_DESIGN.md](ENVELOPE_SEND_DESIGN.md).)
 - It is not exported, and cannot be a stem: that would be the mix's file
   again.
 - It has no lead (see Time).  It gets the mix already late by the latency
@@ -352,13 +353,14 @@ the status line names the stems, with the frames clipped in them.
   Master […]".  Enter lists, for a track or bus, the master mix, the
   buses that would not make a loop, the system default and the devices
   (each with what plays to it already), then a file when exporting, which
-  asks for its name.  A track made of pieces is not in the list, except
+  asks for its name, and Nowhere for a bus.  A track made of pieces is not in the list, except
   for its own pieces.  The master mix's list has the devices, and Silent
   for the session.  That of a bus getting the master mix has the devices
   and Nowhere.
-- `:send` adds a send after the effect selected, and asks for its bus.
-  Its To line ("To: Reverb […]"), or `:send-elsewhere`, changes the bus,
-  or sends nowhere.
+- `:send` adds a send after the effect selected, and asks where it goes: a
+  bus, or the sidechain input of an effect (see
+  [ENVELOPE_SEND_DESIGN.md](ENVELOPE_SEND_DESIGN.md)).  Its To line ("To:
+  Reverb […]"), or `:send-elsewhere`, changes that, or sends nowhere.
 - A bus's screen has a Sources line, how many tracks, buses and sends
   land in it; Enter lists them in a screen of their own
   (`modes/source_list.py`).  Its "Sources shown" line keeps the tracks
@@ -378,13 +380,6 @@ A file whose routing breaks the rules above is mended when it is loaded.
 
 ## Later
 
-- **Sidechain**: a send feeding an effect's sidechain input instead of a
-  bus (the backing vocals ducking under the lead).  It would be one more
-  input of its node, under the same rule of time.  The plugin hosts give
-  the sidechain inputs silence today.
-- **The Nowhere output for every track and bus**: only a bus getting the
-  master mix has it today.  Another would use it to be only a sidechain's
-  source, or only metered.
 - **Other channels of the same interface** as outputs: a device is one
   stereo output today.
 

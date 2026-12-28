@@ -1,4 +1,4 @@
-# Lesson 21: Mixing with an assistant
+# Lesson 23: Mixing with an assistant
 
 An AI assistant that can run commands on your computer, such as Claude
 Code, can work in your MixLab session while you do: you ask in plain
@@ -31,16 +31,17 @@ you would ask a sound engineer sitting next to you.
 - Each change appears on the status line with who made it and what it
   does: "Claude: Lead vocal up 2 dB at the second chorus".
 - Its changes happen between your key presses.  While you are typing in a
-  text field or adjusting a value, they wait until you are done.
+  text field or adjusting a value, they are refused: it tries again once
+  you are done.
 - `:log` lists every change it made.
 
 ## You stay in charge
 
 - Its changes are undone like yours, with Ctrl+Z, and they appear in
   `:history` under its name.  `:control-undo` goes straight back to
-  before its last change: whatever you changed since is undone with it,
-  and Ctrl+Y brings yours back.
-- It does not save, and does not quit: that is yours to do.
+  before its last change: whatever you changed since is undone with it.
+  Ctrl+Y then brings everything back in order, its change first.
+- It is told to save only when you ask, and MixLab refuses to quit for it.
 
 ## What you learned
 
@@ -48,4 +49,4 @@ you would ask a sound engineer sitting next to you.
 - Its changes are shown, logged, and undone like yours.
 
 This is the last lesson.  The [list of lessons](README.md) and
-[USAGE.md](../../USAGE.md) are there whenever you need them.
+the [manual](../manual/README.md) are there whenever you need them.

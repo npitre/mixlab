@@ -43,12 +43,12 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .effects import align_parameters
 from .logger import get_logger
-from .project import SYSTEM_DEFAULT, Effect, EffectParameter, Project, Track
+from .project import SYSTEM_DEFAULT, Effect, EffectParameter, Project, Track, file_key, file_trouble
 
 
 # The engine's interface this code expects: mixengine's INTERFACE (see
 # mixengine/src/python.rs), raised with it
-ENGINE_INTERFACE = 30
+ENGINE_INTERFACE = 36
 
 
 def import_mixengine():
@@ -1003,6 +1003,10 @@ class MixEngineController:
         self._frames = self.NORMAL_FRAMES
         self.recording: Optional[dict] = None
         self.take_ended = None
+        self.sought = 0.0               # where the last seek went (seconds)
+        # A passage recorded again: (tracks, start, end), the track and its
+        # pieces silent there (see set_punch)
+        self._punch = None
         # (the ticker and stop_recording both take the engine's ended
         # take: one at a time, so neither loses it)
         self._take_lock = threading.Lock()
@@ -1036,6 +1040,7 @@ class MixEngineController:
         # buses: the project's list may be reordered without the engine
         # knowing
         self._order: List[Track] = []
+        self._missing_files: set = set()        # (their paths: see note_missing)
         self._ntracks = 0
         # Where each one goes, as the engine was given it (see _outputs)
         self._given: list = []
@@ -1049,6 +1054,8 @@ class MixEngineController:
         self._outputs_lock = threading.Lock()
         # The buses being given to the engine (see _bus_index)
         self._giving: Optional[List[Track]] = None
+        # What the engine was given of the envelope sends (see _moves)
+        self._moves_given: dict = {}
         self._warned: set = set()
         self.speed = 1.0              # playback speed (pitch kept)
         # The point probed: (a track, a bus or the mix track; just before
@@ -1075,10 +1082,23 @@ class MixEngineController:
         return self.engine.state()
 
     def _has_tracks(self) -> bool:
-        """Something to play: file tracks, a monitor track on, or a take
-        being recorded (in a project with none yet, playing goes on past
-        the end: see start_recording)"""
-        return bool(self.project and (self.project.engine_tracks or self.recording is not None))
+        """The engine has something: tracks or buses, or a take being
+        recorded in a project with none yet"""
+        return bool(self.project and (self.project.tracks or self.recording is not None))
+
+    def _can_sound(self) -> bool:
+        """Something to play: file tracks, a monitor track on, a take being
+        recorded (playing goes on past the end: see start_recording), or a
+        sound made in a bus or in the master mix"""
+        return self._has_tracks() and bool(
+            self.playing_tracks() or self.recording is not None or self._makes_sound())
+
+    def _makes_sound(self) -> bool:
+        """An oscillator in a bus or in the master mix.  In a project with
+        no file, playing then has no end (the engine's rule too:
+        Mixer::sounds)"""
+        return any(e.effect_id == "oscillator"
+                   for t in [*self.project.buses, self.project.mix_track] for e in t.effects)
 
     def monitoring(self) -> Optional[Track]:
         """The monitor track on, if any"""
@@ -1197,17 +1217,53 @@ class MixEngineController:
     def _resolve_file(self, track: Track) -> str:
         if track.is_monitor:
             return ""
-        path = Path(track.file)
-        if not path.is_absolute():
-            base = self.project.filepath.parent if self.project and self.project.filepath else Path.cwd()
-            path = base / path
-        return str(path)
+        return str(self.project.resolve_file(track.file) if self.project else Path(track.file))
+
+    # A track whose file is missing when the project is opened is silent:
+    # the engine is not given it, as a monitor track that is off.  A file
+    # deleted later plays on, as the engine keeps it open.
+
+    def note_missing(self, files, opened=frozenset()):
+        """Those of these files (as Track.file) that cannot be opened, but
+        for those the engine has open (opened: see open_files): what plays
+        them is silent, until they are back when the files are opened again
+        (reload_files), or a file is chosen (file_chosen)"""
+        paths = {str(self.project.resolve_file(f)) for f in files if f}
+        self._missing_files |= {file_key(p) for p in paths
+                                if file_key(p) not in opened and file_trouble(Path(p))}
+
+    def open_files(self) -> set:
+        """The files the engine plays, by file_key"""
+        return {file_key(self._resolve_file(t)) for t in self._order[:self._ntracks]
+                if not t.is_monitor and t.file}
+
+    def file_chosen(self, file: str):
+        """A file (as Track.file) was chosen, so it is there: what plays it
+        is heard again, if it was missing, once the tracks are given"""
+        self._missing_files = self._missing_files - {file_key(str(self.project.resolve_file(file)))}
+
+    def file_missing(self, track: Track) -> bool:
+        return bool(self._missing_files) and not track.is_bus and not track.is_mix \
+            and not track.is_monitor and bool(track.file) \
+            and file_key(self._resolve_file(track)) in self._missing_files
+
+    def tracks_missing(self) -> List[Track]:
+        """The tracks (pieces too) whose file is missing"""
+        return [t for t in self.project.file_tracks if self.file_missing(t)] if self.project else []
+
+    def playing_tracks(self) -> List[Track]:
+        """The project's engine_tracks but those whose file is missing"""
+        return [t for t in self.project.engine_tracks if not self.file_missing(t)]
 
     def _effect_specs(self, track: Track) -> list:
         """The engine's effect list for a track"""
         from .services import envelope_points
 
+        from . import envelope_sends
         from .fades import engine_spec, is_fade
+        from .project import uid_of
+        plans = envelope_sends.plans(self.project) \
+            if any(e.moves is not None for e in track.effects) else {}
 
         def specs(effect):
             if is_fade(effect.effect_id):
@@ -1216,14 +1272,48 @@ class MixEngineController:
             extra_keys = {}
             if effect.is_send:
                 extra_keys["bus"] = self._bus_index(self.project.send_target(effect))
+                if effect.moves is not None:
+                    extra_keys["sidechain"] = uid_of(effect.moves[0])
+            elif effect.moves is not None:
+                extra_keys["moves"] = envelope_sends.specs(
+                    self.project, effect, plans.get(id(effect), envelope_sends.NOTHING))
             on = effect.on_parameter
             if on is not None:
                 extra_keys["on"] = float(on._base_value)
                 extra_keys["on_envelope"] = envelope_points(on)
             envelopes = [envelope_points(p) for p in effect.engine_parameters]
-            return {"kind": effect.effect_id, "params": params, "enabled": bool(effect.enabled),
+            if self._punched(track, effect):
+                params, envelopes = [params[0]], [self._punch_points(effect)]
+                return {"kind": effect.effect_id, "id": uid_of(effect), "params": params,
+                        "enabled": True, "envelopes": envelopes}
+            return {"kind": effect.effect_id, "id": uid_of(effect), "params": params,
+                    "enabled": bool(effect.enabled),
                     "envelopes": envelopes, **extra_keys}
         return [specs(effect) for effect in track.effects]
+
+    def _moves(self, tracks) -> dict:
+        """What the envelope sends of these tracks move, as the engine takes
+        it, by the effect's identity"""
+        from . import envelope_sends
+        from .project import uid_of
+        effects = [e for t in tracks for e in t.effects if e.moves is not None and not e.is_send]
+        plans = envelope_sends.plans(self.project) if effects else {}
+        return {uid_of(e): envelope_sends.specs(self.project, e,
+                                                plans.get(id(e), envelope_sends.NOTHING))
+                for e in effects}
+
+    def apply_moves(self):
+        """Give the engine what the envelope sends move, where it changed
+        with something else: a parameter linked or unlinked, a loop made or
+        gone with an output or a send"""
+        if self.engine is None or not self._has_tracks():
+            return
+        for track in self.project.all_tracks():
+            if self.engine_index(track) is None:
+                continue
+            if any(self._moves_given.get(uid) != moves
+                   for uid, moves in self._moves([track]).items()):
+                self._give_effects(track)
 
     def _bus_index(self, bus: Optional[Track]) -> Optional[int]:
         """A bus's index among the engine's buses (the project's while
@@ -1258,6 +1348,13 @@ class MixEngineController:
         when muted: the engine's solo, see _update_muting)"""
         order = self._order if order is None else order
         return [bool(t.mute) for t in order]
+
+    def _solo_node(self) -> Optional[int]:
+        """What the engine is to solo: _soloed, or nothing while what is
+        probed is a track it does not have (silence, not the mix)"""
+        if self.probe is not None and self.engine_index(self.probe[0]) is None:
+            return import_mixengine().SOLO_NOTHING
+        return self._soloed()
 
     def _soloed(self) -> Optional[int]:
         """The engine node soloed, if any: SOLO_NOTHING for a track the
@@ -1313,9 +1410,12 @@ class MixEngineController:
     def load_project(self, project: Project):
         """Give the project's tracks to the engine and start the output"""
         mixengine = import_mixengine()
+        if project is not self.project:
+            self._missing_files = set()
         self.project = project
         self._repeat = None
         self._next_seek = None          # (the project before's)
+        self.note_missing([t.file for t in project.file_tracks])
         for track in project.all_tracks():
             for effect in track.effects:
                 warning = align_parameters(effect)
@@ -1404,6 +1504,11 @@ class MixEngineController:
 
     def cannot_play(self) -> str:
         """Why play() did nothing"""
+        if not self._can_sound():
+            if self.tracks_missing():
+                return "Nothing to play: the tracks' files are missing (:log says which)"
+            # (buses alone, or a monitor track off, play nothing)
+            return "Nothing to play yet: a adds a track, Shift+R records one"
         if self.no_output:
             return f"Cannot play: {self.no_output} (exporting works)"
         return "Cannot play: the audio engine is not running (see :log)"
@@ -1441,7 +1546,7 @@ class MixEngineController:
         bare = [dict(spec, bus=None) if spec.get("bus") is not None else spec
                 for spec in self._effect_specs(mix)]
         missing = self.engine.set_effects(master, bare)
-        order = self.project.engine_tracks
+        order = self.playing_tracks()
         buses = self.project.buses
         outputs = self._outputs(order + buses, buses)
         mutes = self._mutes(order + buses)
@@ -1464,6 +1569,7 @@ class MixEngineController:
                       for t, path, info in zip(order, paths, tracks) if not t.is_monitor})
         self._order = order + buses
         self._ntracks = len(order)
+        self._moves_given = self._moves(self._order)
         self._given = outputs
         self._watch_outputs()
         specs = self._effect_specs(mix)
@@ -1477,7 +1583,7 @@ class MixEngineController:
             self._note_missing(bus, missing)
         # (the engine keeps its solo's index, which may now name another;
         # its probe, none)
-        self.engine.set_solo(self._soloed())
+        self.engine.set_solo(self._solo_node())
         self._apply_probe()
         self._apply_lags()
 
@@ -1534,6 +1640,7 @@ class MixEngineController:
             if i is not None:
                 point = (i, min(fx, len(track.effects)))
         try:
+            self.engine.set_solo(self._solo_node())
             self.engine.set_probe(*point) if point else self.engine.set_probe(None)
         except RuntimeError as e:
             get_logger().warning(f"The probe: {e}")
@@ -1707,7 +1814,7 @@ class MixEngineController:
 
     def remove_track(self, track: Track):
         if self.engine is not None:
-            if not self.project.engine_tracks:
+            if not self._can_sound():
                 # Nothing left to play (pause() needs tracks)
                 self.engine.stop()
             self._load_tracks()
@@ -1818,11 +1925,16 @@ class MixEngineController:
         them; RuntimeError if one cannot be: all stay as they were"""
         from . import pieces
         had = pieces.forget_lengths()
+        # (the missing files that are back: only here, as one may be half
+        # copied while something else is edited)
+        missing = self._missing_files
+        self._missing_files = {p for p in missing if file_trouble(Path(p))}
         self.engine.reload_files()
         try:
             self._load_tracks()
         except Exception:
             pieces.restore_lengths(had)
+            self._missing_files = missing
             raise
         self.files_reloaded += 1
 
@@ -1835,15 +1947,20 @@ class MixEngineController:
         if self._window_changed(track):
             self.reload_tracks()
             return
+        self._give_effects(track)
+        self.apply_moves()
+
+    def _give_effects(self, track: Track):
+        """A track's effects given to the engine"""
+        i = self.engine_index(track)
         try:
             missing = self.engine.set_effects(i, self._effect_specs(track))
         except RuntimeError:
-            if not track.is_mix:
-                raise
-            # (the mix track's sends refused against the buses the engine
-            # has: where the buses go changed too, all given at once)
+            # (refused against what the engine has of the others: that
+            # changed too, all given at once and checked once)
             self._load_tracks()
             return
+        self._moves_given.update(self._moves([track]))
         self._note_missing(track, missing)
         # (the probe's point may now be another effect, or past the end)
         self._apply_probe()
@@ -1876,8 +1993,57 @@ class MixEngineController:
                 return
             self.engine.set_param(*where, 0, 1.0, envelope(effect))
             return
+        if self._punched(track, effect):
+            if param is effect.engine_parameters[0]:
+                self.engine.set_param(*where, 0, float(param._base_value),
+                                      self._punch_points(effect))
+            return
         value, points = float(param._base_value), envelope_points(param)
         self.engine.set_param(*where, self._param_index(effect, param), value, points)
+
+    PUNCHED_DB = -200.0     # (what a track punched is played at: nothing, at 24 bits)
+
+    def set_punch(self, track: Optional[Track], start: float = 0.0, end: float = 0.0):
+        """A track silent from start to end while that passage is recorded
+        again (None: heard again).  In the engine only, by its volume,
+        the first of its effects (they ring on into the passage): the
+        project, so its screens and the recovery file, does not change.
+        Its pieces there too: one may have a send of its own, or be
+        soloed."""
+        from . import pieces
+        before = self._punch[0] if self._punch is not None else []
+        tracks = [] if track is None else [track]
+        if pieces.is_pieced(track):
+            for piece in pieces.pieces(self.project, track, self._resolve_file):
+                a, b = pieces.span(piece, self._resolve_file)
+                if a < end + pieces.SAME_CUT and b > start - pieces.SAME_CUT:
+                    tracks.append(piece)
+        self._punch = (tracks, start, end) if tracks else None
+        for t in before + [t for t in tracks if t not in before]:
+            if self.engine is not None and self.engine_index(t) is not None:
+                self._give_effects(t)
+
+    def _punched(self, track: Track, effect: Effect) -> bool:
+        return self._punch is not None and effect is track.volume_effect \
+            and any(t is track for t in self._punch[0])
+
+    def _punch_points(self, effect: Effect) -> list:
+        """The volume's envelope with the passage silenced, as short
+        crossfades will join the take there (bypassed: 0 dB elsewhere)"""
+        from .layers import curve_value
+        from .pieces import DEFAULT_LENGTH_MS
+        from .services import envelope_points
+        _, start, end = self._punch
+        param = effect.engine_parameters[0]
+        base = float(param._base_value) if effect.enabled else 0.0
+        points = (envelope_points(param) if effect.enabled else None) or [(0.0, base)]
+        half = DEFAULT_LENGTH_MS / 2000
+        a, b = max(0.0, start - half), end + half
+        silent = [(start + half, self.PUNCHED_DB), (end - half, self.PUNCHED_DB)]
+        into = [p for p in points if p[0] < a] + [(a, curve_value(points, base, a))] \
+            if start > 0 else [(0.0, self.PUNCHED_DB)]
+        return into + silent + [(b, curve_value(points, base, b))] \
+            + [p for p in points if p[0] > b]
 
     def param_value(self, track: Track, effect: Effect, param: EffectParameter,
                     seconds: float) -> Optional[float]:
@@ -1942,7 +2108,7 @@ class MixEngineController:
             return
         for i, muted in enumerate(self._mutes()):
             self.engine.set_mute(i, muted)
-        self.engine.set_solo(self._soloed())
+        self.engine.set_solo(self._solo_node())
 
     def route(self, track: Track, bus: Optional[Track]):
         """Send a track or bus to a bus (None: the mix track), the engine
@@ -1988,7 +2154,7 @@ class MixEngineController:
         has it (a bus added or removed: the tracks are given anew)"""
         if self.engine is None or not self._has_tracks():
             return
-        if [t for t in self._order] != self.project.engine_tracks + self.project.buses:
+        if [t for t in self._order] != self.playing_tracks() + self.project.buses:
             self._load_tracks()
             return
         outputs = self._outputs(self._order, self._order[self._ntracks:])
@@ -2010,6 +2176,7 @@ class MixEngineController:
             self._load_tracks()
             return
         self._apply_lags()
+        self.apply_moves()
 
     # ------------------------------------------------------------------
     # Transport
@@ -2020,7 +2187,7 @@ class MixEngineController:
     def _ready(self) -> bool:
         """Whether it can play: the output started again if PipeWire was
         not there, or went away, and is back"""
-        if self.engine is None or not self._has_tracks():
+        if self.engine is None or not self._can_sound():
             return False
         if not self.engine.output_running():
             try:
@@ -2040,10 +2207,12 @@ class MixEngineController:
     def play(self) -> bool:
         if not self._ready():
             return False
-        # At the end (reached, or sought to): from the start.  Not after
+        # At the end (reached, or sought to): from the start.  Not where
+        # there is no end (no file, only an oscillator); not after
         # seeking back from the end, which leaves the engine's "ended" set,
         # nor in a passage repeated (paused: it goes on repeating).
-        if not self.repeating and self.engine.state().position >= self.get_length() - self.AT_END:
+        if not self.repeating and (self.get_length() or not self._makes_sound()) \
+                and self.engine.state().position >= self.get_length() - self.AT_END:
             self._next_seek = None
             self.engine.seek(0.0)
         self._clips_base = self.engine.clips()
@@ -2087,7 +2256,7 @@ class MixEngineController:
             return
         if self._repeat:
             self.repeat_stop()
-        target = max(0.0, seconds)
+        self.sought = target = max(0.0, seconds)
         with self._seek_lock:
             if self.engine.seek_pending() and self.is_playing:
                 self._next_seek = target
@@ -2228,9 +2397,9 @@ class MixEngineController:
         return self._repeat if s and s.looping else None
 
     def repeat_play(self, start: float, end: float, backward: bool = False,
-                    play: bool = True) -> Optional[tuple]:
+                    play: bool = True, at: Optional[float] = None) -> Optional[tuple]:
         """Play [start, end) over and over, from its start (backward: from
-        its end), until r, ESC or a seek (play False: paused there, Space
+        its end; at: from there, within it), until r, ESC or a seek (play False: paused there, Space
         plays it; a pause leaves it repeated: pause(keep_repeat=True)).  Forward, the mixer plays it
         (not a rendering): a change to the mix is heard at once, and its
         wrap fades out and in as a seek.  Backward, it plays rendered (as
@@ -2248,7 +2417,12 @@ class MixEngineController:
         end = start + span
         self.engine.set_loop(start, end, rendered=backward, faded=not backward)
         self._next_seek = None
-        self.engine.seek(end if backward else start)
+        first = end if backward else start
+        if at is not None:
+            # (short of its ends: past one, it would play on, not over again)
+            short = min(0.05, span / 2)
+            first = max(start + short, min(at, end)) if backward else max(start, min(at, end - short))
+        self.engine.seek(first)
         self.engine.set_reverse(backward)
         if play:
             self.engine.play()
@@ -2371,6 +2545,7 @@ class MixEngineController:
             self.on_event(TAKE_ENDED)
         self._send_next_seek()
         self._check_plugin_output()
+        self._check_moves()
         self._check_starving()
         self._check_xruns()
         self._check_mixing_threads()
@@ -2430,6 +2605,15 @@ class MixEngineController:
             at = self.engine.nonfinite_at()
         except AttributeError:
             return None
+        found = self._effect_at(at)
+        if found is None:
+            return None
+        track, effect = found
+        return f"{effect.name} ({effect.effect_id}) on {track.name}"
+
+    def _effect_at(self, at):
+        """The track and effect at an engine's (node, effect), None if not
+        known"""
         if at is None or self.project is None:
             return None
         node, fx = at
@@ -2442,8 +2626,23 @@ class MixEngineController:
             return None
         if not 0 <= fx < len(track.effects):
             return None
-        effect = track.effects[fx]
-        return f"{effect.name} ({effect.effect_id}) on {track.name}"
+        return track, track.effects[fx]
+
+    def _check_moves(self):
+        """Log when an effect is no more moved: moving it changed its
+        latency, a jump of the sound each time"""
+        found = self._effect_at(self.engine.move_stopped())
+        if found is not None:
+            track, effect = found
+            get_logger().warning(f"{effect.name} on {track.name}: its latency changes as an "
+                                 "envelope send moves it, so it is not moved any more")
+
+    def envelope_send(self, track: Track, effect: Effect) -> Optional[tuple]:
+        """What an envelope send does: (the highest level heard since last
+        asked, 0 to 1; how much it moves by now, in its Depth's unit), None
+        if the engine moves nothing with it"""
+        where = self._where(track, effect)
+        return self.engine.envelope_send(*where) if where is not None else None
 
     def _check_mixing_threads(self):
         """Log (once) when the threads helping the real-time one mix were
@@ -2476,6 +2675,8 @@ class MixEngineController:
         try:
             options = export_options(settings, self.project.sample_rate)
             start, end = options.get('start') or 0.0, options.get('end') or self.engine.length()
+            if end <= start:
+                raise RuntimeError("Nothing to export: the end does not come after the start")
             logger.info(f"Exporting {end - start:.1f}s ({start:.3f} to {end:.3f}) to "
                         f"{output_path}: {describe_format(settings, self.project.sample_rate)}")
             start = time.monotonic()

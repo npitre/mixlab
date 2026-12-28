@@ -24,6 +24,8 @@ use std::f64::consts::PI;
 /// Taps of the 4x oversampling filter, per phase
 pub(crate) const TAPS: usize = 16;
 pub(crate) const PHASES: usize = 4;
+/// The blocks a meter oversamples by
+const BLOCK: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 struct Biquad {
@@ -110,6 +112,25 @@ pub(crate) fn by_tap(phases: [[f64; TAPS]; PHASES]) -> [[f64; PHASES]; TAPS] {
     t
 }
 
+/// A phase of the filter (`by_tap`, in f32 or f64) over a block, into
+/// `sums`; `ext`: the TAPS - 1 samples before the block, then the block.
+/// 4 taps at a time over the whole block, which the compiler vectorizes
+/// (added in the taps' order: the sums are those of a filter run sample by
+/// sample, to the last bit)
+#[inline]
+pub(crate) fn run_phase<T>(filter: &[[T; PHASES]; TAPS], p: usize, ext: &[T], sums: &mut [T])
+where T: Copy + Default + std::ops::Add<Output = T> + std::ops::Mul<Output = T> {
+    let n = sums.len();
+    sums.fill(T::default());
+    for (k, taps) in filter.chunks_exact(4).enumerate() {
+        let h = [taps[0][p], taps[1][p], taps[2][p], taps[3][p]];
+        let x = |tap: usize| &ext[4 * k + tap..][..n];
+        for ((((s, &a), &b), &c), &d) in sums.iter_mut().zip(x(0)).zip(x(1)).zip(x(2)).zip(x(3)) {
+            *s = *s + h[0] * a + h[1] * b + h[2] * c + h[3] * d;
+        }
+    }
+}
+
 /// What was measured (dB values: None for silence)
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Loudness {
@@ -135,11 +156,11 @@ pub struct Meter {
     /// The oversampling filter, by tap (oldest sample's first): the 4
     /// phases' coefficients
     oversampling: [[f64; PHASES]; TAPS],
-    /// The last TAPS samples of each channel, for oversampling: a ring
-    /// written twice over, so that they are always contiguous
-    /// (history[c][at + 1..at + 1 + TAPS], oldest first)
-    history: [[f64; 2 * TAPS]; 2],
-    at: usize,
+    /// Per channel, for oversampling: the last TAPS - 1 samples, then the
+    /// block being measured
+    ext: [Vec<f64>; 2],
+    /// A phase's sums over the block
+    sums: Vec<f64>,
     /// The samples taken as they are, beyond full scale too (a format
     /// keeping floats: see keeping_overs), not clipped at it
     overs: bool,
@@ -156,8 +177,8 @@ impl Meter {
         let k = k_weighting(rate);
         Meter { channels: 2, filters: [k, k], step: (rate as usize).div_ceil(10), filled: 0, acc: 0.0,
                 steps: Vec::new(), oversampling: by_tap(oversampling_filter()),
-                history: [[0.0; 2 * TAPS]; 2], at: 0, true_peak: 0.0, sample_peak: 0.0,
-                overs: false }
+                ext: [vec![0.0; TAPS - 1 + BLOCK], vec![0.0; TAPS - 1 + BLOCK]],
+                sums: vec![0.0; BLOCK], true_peak: 0.0, sample_peak: 0.0, overs: false }
     }
 
     /// Measuring for a format that keeps what is beyond full scale (32-bit
@@ -177,7 +198,15 @@ impl Meter {
     /// Measure frames, as converted to integers: clipped at full scale
     /// (unless keeping_overs)
     pub fn process(&mut self, l: &[f32], r: &[f32]) {
-        for (&a, &b) in l.iter().zip(r) {
+        for (l, r) in l.chunks(BLOCK).zip(r.chunks(BLOCK)) {
+            self.measure(l, r);
+            self.oversample(l.len());
+        }
+    }
+
+    /// The loudness and the sample peak of a block, put in self.ext
+    fn measure(&mut self, l: &[f32], r: &[f32]) {
+        for (i, (&a, &b)) in l.iter().zip(r).enumerate() {
             let mut sq = 0.0;
             for (c, x) in [a, b].into_iter().take(self.channels).enumerate() {
                 let x = if self.overs { x as f64 } else { x.clamp(-1.0, 1.0) as f64 };
@@ -185,23 +214,7 @@ impl Meter {
                 let y = highpass.run(shelf.run(x));
                 sq += y * y;
                 self.sample_peak = self.sample_peak.max(x.abs());
-                self.history[c][self.at] = x;
-                self.history[c][self.at + TAPS] = x;
-            }
-            // Between the samples: the 4 phases of the oversampled signal
-            self.at = (self.at + 1) % TAPS;
-            for hist in self.history.iter().take(self.channels) {
-                let window = &hist[self.at..self.at + TAPS];
-                // (the 4 phases side by side: vectorized)
-                let mut y = [0.0; PHASES];
-                for (taps, x) in self.oversampling.iter().zip(window) {
-                    for p in 0..PHASES {
-                        y[p] += taps[p] * x;
-                    }
-                }
-                for v in y {
-                    self.true_peak = self.true_peak.max(v.abs());
-                }
+                self.ext[c][TAPS - 1 + i] = x;
             }
             self.acc += sq;
             self.filled += 1;
@@ -210,6 +223,27 @@ impl Meter {
                 self.acc = 0.0;
                 self.filled = 0;
             }
+        }
+    }
+
+    /// Between the n samples of self.ext: the largest of the 4 phases of
+    /// the oversampled signal
+    fn oversample(&mut self, n: usize) {
+        let sums = &mut self.sums[..n];
+        for ext in self.ext.iter_mut().take(self.channels) {
+            for p in 0..PHASES {
+                run_phase(&self.oversampling, p, ext, sums);
+                // (8 maxima side by side, compared by hand: f64::max would
+                // not be vectorized; a NaN does not count)
+                let mut most = [0f64; 8];
+                for group in sums.chunks(8) {
+                    for (m, s) in most.iter_mut().zip(group) {
+                        *m = if s.abs() > *m { s.abs() } else { *m };
+                    }
+                }
+                self.true_peak = most.into_iter().fold(self.true_peak, f64::max);
+            }
+            ext.copy_within(n..n + TAPS - 1, 0);
         }
     }
 
@@ -252,6 +286,35 @@ mod tests {
             m.process(&x, &x);
             let lufs = m.result().integrated.unwrap();
             assert!((lufs - level).abs() < 0.1, "{level} dBFS: {lufs} LUFS");
+        }
+    }
+
+    #[test]
+    fn the_blocks_given_do_not_matter() {
+        // (the filter written plainly, sample by sample, tells the peak)
+        let x: Vec<f32> = (0..5000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 8) as f32 / 1.4e7 - 0.6).collect();
+        let y: Vec<f32> = x.iter().rev().map(|v| v * 0.7).collect();
+        let peak = |x: &[f32]| {
+            let x: Vec<f64> = [0.0; TAPS - 1].into_iter().chain(x.iter().map(|&v| v as f64))
+                .collect();
+            let taps = by_tap(oversampling_filter());
+            x.windows(TAPS).flat_map(|w| (0..PHASES).map(move |p| {
+                taps.iter().zip(w).fold(0.0, |s, (t, x)| s + t[p] * x).abs()
+            })).fold(0.0, f64::max)
+        };
+        for channels in [1, 2] {
+            let mut whole = Meter::new(48000).with_channels(channels);
+            whole.process(&x, &y);
+            assert_eq!(whole.true_peak, if channels == 2 { peak(&x).max(peak(&y)) } else { peak(&x) });
+            for n in [1, 7, 256, 300] {
+                let mut m = Meter::new(48000).with_channels(channels);
+                for (l, r) in x.chunks(n).zip(y.chunks(n)) {
+                    m.process(l, r);
+                }
+                assert_eq!((m.true_peak, m.sample_peak, m.acc, &m.steps),
+                           (whole.true_peak, whole.sample_peak, whole.acc, &whole.steps), "{n}");
+            }
         }
     }
 

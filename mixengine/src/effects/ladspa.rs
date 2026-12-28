@@ -14,7 +14,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
-use super::{Buffers, Effect, EffectDesc, MAX_FRAMES, ParamInfo, ParamKind};
+use super::{Buffers, Effect, EffectDesc, MAX_FRAMES, ParamInfo, ParamKind, Sidechain};
 use crate::bail;
 use crate::error::Result;
 
@@ -144,7 +144,7 @@ struct Ports {
     /// Audio inputs taking the track's channels
     audio_in: Vec<usize>,
     /// Sidechain inputs (by their name: LADSPA has no other way to tell):
-    /// fed silence, as LV2's (the track has no other signal to give)
+    /// fed what is sent there, else silence, as LV2's
     audio_side: Vec<usize>,
     audio_out: Vec<usize>,
     control_in: Vec<usize>,
@@ -251,11 +251,16 @@ pub fn catalog(rate: u32) -> Vec<EffectDesc> {
             category: String::new(),
             audio_in: p.audio_in.len(),
             audio_out: p.audio_out.len(),
+            sidechain: p.audio_side.len().min(2),
             params: p.control_in.iter().map(|&i| param_info(d, i, rate)).collect(),
         })
     }).collect();
     v.sort_by(|a, b| a.kind.cmp(&b.kind));
     v
+}
+
+pub fn sidechain_channels(label: &str) -> Result<usize> {
+    Ok(ports(find(label)?).audio_side.len().min(2))
 }
 
 /// Channels after the plugin, given the channels before it
@@ -269,8 +274,8 @@ struct Instance {
     /// Control outputs (written by the plugin, unused)
     _control_out: Box<[f32]>,
     audio_in: Vec<Box<[f32]>>,
-    /// Sidechain inputs: silence
-    _audio_side: Vec<Box<[f32]>>,
+    /// Sidechain inputs (see Sidechain)
+    audio_side: Vec<Box<[f32]>>,
     audio_out: Vec<Box<[f32]>>,
 }
 
@@ -287,6 +292,7 @@ pub struct LadspaEffect {
     /// The control output reporting the plugin's latency ("latency", by
     /// convention), if any
     latency_out: Option<usize>,
+    sidechain: Sidechain,
 }
 
 // Instances are used by one thread at a time
@@ -312,7 +318,7 @@ impl LadspaEffect {
             name.to_string_lossy().trim().eq_ignore_ascii_case("latency")
         });
         let mut fx = LadspaEffect { desc: d, instances: Vec::new(), controls, defaults, ch_in,
-                                    ch_out, multi, latency_out };
+                                    ch_out, multi, latency_out, sidechain: Sidechain::new() };
         for _ in 0..count {
             let handle = unsafe { (d.instantiate)(d, rate as c_ulong) };
             if handle.is_null() {
@@ -325,7 +331,7 @@ impl LadspaEffect {
                 handle,
                 _control_out: vec![0.0; p.control_out.len()].into_boxed_slice(),
                 audio_in: buffers(&p.audio_in),
-                _audio_side: buffers(&p.audio_side),
+                audio_side: buffers(&p.audio_side),
                 audio_out: buffers(&p.audio_out),
             };
             unsafe {
@@ -339,7 +345,7 @@ impl LadspaEffect {
                     (d.connect_port)(handle, port as c_ulong, inst.audio_in[k].as_mut_ptr());
                 }
                 for (k, &port) in p.audio_side.iter().enumerate() {
-                    (d.connect_port)(handle, port as c_ulong, inst._audio_side[k].as_mut_ptr());
+                    (d.connect_port)(handle, port as c_ulong, inst.audio_side[k].as_mut_ptr());
                 }
                 for (k, &port) in p.audio_out.iter().enumerate() {
                     (d.connect_port)(handle, port as c_ulong, inst.audio_out[k].as_mut_ptr());
@@ -397,6 +403,10 @@ impl Effect for LadspaEffect {
         }
     }
 
+    fn set_sidechain(&mut self, side: usize, sound: Option<&[f32]>) {
+        self.sidechain.set(side, sound);
+    }
+
     fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
         let n = r.len();
         if self.multi {
@@ -406,13 +416,21 @@ impl Effect for LadspaEffect {
                 let c = k.min(self.ch_in - 1);
                 port[..n].copy_from_slice(&bufs[c][r.clone()]);
             }
+            let sides = inst.audio_side.len();
+            for (k, port) in inst.audio_side.iter_mut().enumerate() {
+                self.sidechain.give(k, sides, r.clone(), &mut port[..n]);
+            }
             unsafe { (self.desc.run)(inst.handle, n as c_ulong) };
             for c in 0..self.ch_out {
                 bufs[c][r.clone()].copy_from_slice(&inst.audio_out[c][..n]);
             }
         } else {
+            let count = self.instances.len();
             for (c, inst) in self.instances.iter_mut().enumerate() {
                 inst.audio_in[0][..n].copy_from_slice(&bufs[c][r.clone()]);
+                for port in &mut inst.audio_side {
+                    self.sidechain.give(c, count, r.clone(), &mut port[..n]);
+                }
                 unsafe { (self.desc.run)(inst.handle, n as c_ulong) };
                 bufs[c][r.clone()].copy_from_slice(&inst.audio_out[0][..n]);
             }

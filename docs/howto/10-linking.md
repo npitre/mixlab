@@ -47,9 +47,12 @@ setting.
 
 ## Unlink
 
-Press Shift+L on a linked value, and choose the first line of the list
-to unlink it.  It keeps its current values; the others stay linked
-together.
+Press Shift+L on a linked value.  This time, a screen lists all the
+values linked together.  Press `d` twice to unlink the one selected.  It
+keeps its current values; the others stay linked together.
+
+The same screen changes how a value follows the others (`t`), and links
+one more (`a`).
 
 ## What you learned
 

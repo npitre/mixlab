@@ -12,9 +12,11 @@ from .base import Mode, KeyBinding
 if TYPE_CHECKING:
     from ..interface import MixLabInterface
 
-from .. import automation_ui
-from ..link_ui import linked_text
-from ..effects import catalog_ready, effect_info, format_value, get_catalog, scan_catalog
+from .. import automation_ui, links
+from ..link_ui import linked_line, linked_text
+from .. import envelope_sends, envelope_ui, sidechains
+from ..effects import (catalog_ready, effect_info, format_value, get_catalog, param_info,
+                       scan_catalog)
 from ..screen import Page
 
 
@@ -57,6 +59,7 @@ class EffectListMode(Mode):
         self.on_track = False
         # On its Output line, below them (Enter: where it goes)
         self.on_output = False
+        self._left_on = None        # (the effect, as another screen opens)
 
     def gone(self):
         index = self.interface.index_of_track(self._shown_track)
@@ -134,10 +137,16 @@ class EffectListMode(Mode):
                        "A copy of the piece starts at the position heard", "Pieces"),
             KeyBinding('@rename', lambda k: self._rename_effect(), "Rename the effect (on the track's details: the track)", "Actions"),
             KeyBinding('@send', lambda k: self._send(),
-                       "Send to a bus: a copy from here (after the selected effect), at its own "
-                       "level", "Actions"),
+                       "Send to a bus or to a sidechain input: a copy from here (after the "
+                       "selected effect), at its own level", "Actions"),
             KeyBinding('@send-elsewhere', lambda k: self._send_elsewhere(),
-                       "Change the send destination (another bus, or nowhere)", "Actions"),
+                       "Change the send destination (another bus or sidechain input, or nowhere)", "Actions"),
+            KeyBinding('@envelope-send', lambda k: self._envelope_send(),
+                       "Envelope send: move a parameter of another track with the loudness of "
+                       "this one", "Actions"),
+            KeyBinding('@duck', lambda k: self._duck(),
+                       "Duck another track: lower it, or a bus, while this one is heard",
+                       "Actions"),
             KeyBinding('enter', lambda k: self._open(), "The effect's parameters; on a detail of the track: change it; on its Output: where it goes", "Navigation"),
             KeyBinding('left', lambda k: self._exit_to_track_list(), "Back to the tracks", "Navigation"),
             KeyBinding('escape', lambda k: self._exit_to_track_list(), "Back to the tracks", "Navigation"),
@@ -159,7 +168,7 @@ class EffectListMode(Mode):
             self.on_output = False
             if track.effects:
                 self.selected_effect_idx = len(track.effects) - 1
-                self.interface.status_message = f"Selected: {track.effects[-1].name}"
+                self.interface.status_message = self._selected_text(track.effects[-1])
             else:
                 self._to_details(-1)
         elif self.on_track:
@@ -172,8 +181,11 @@ class EffectListMode(Mode):
         else:
             self.selected_effect_idx -= 1
             effect = track.effects[self.selected_effect_idx]
-            self.interface.status_message = f"Selected: {effect.name}"
+            self.interface.status_message = self._selected_text(effect)
         return True
+
+    def _selected_text(self, effect) -> str:
+        return f"Selected: {envelope_sends.titled(self.interface.project, effect)}"
 
     def _output_line_status(self, track) -> str:
         from .track import output_text
@@ -192,11 +204,11 @@ class EffectListMode(Mode):
         elif self.on_track and track.effects:
             self.on_track = False
             self.selected_effect_idx = 0
-            self.interface.status_message = f"Selected: {track.effects[0].name}"
+            self.interface.status_message = self._selected_text(track.effects[0])
         elif not self.on_track and self.selected_effect_idx < len(track.effects) - 1:
             self.selected_effect_idx += 1
             effect = track.effects[self.selected_effect_idx]
-            self.interface.status_message = f"Selected: {effect.name}"
+            self.interface.status_message = self._selected_text(effect)
         else:
             self.on_track = False
             self.on_output = True
@@ -395,7 +407,7 @@ class EffectListMode(Mode):
             get_items=get_effect_items,
             on_select=on_effect_selected,
             on_cancel=on_cancel,
-            prompt="Filter: ",
+            prompt="Selection filter: ",
             # (typing: the categories stay together, the closest first; the
             # builtins before any)
             group=lambda item: item[0].split(": ", 1)[0],
@@ -421,8 +433,9 @@ class EffectListMode(Mode):
         return max(first, min(selected + 1, last))
 
     def _send(self) -> bool:
-        """Send to a bus: a send after the selected effect, at 0 dB (before
-        the volume: what consoles call pre-fader; after it: post-fader)"""
+        """Send to a bus, or to an effect's sidechain input: a send after the
+        selected effect, at 0 dB (before the volume: what consoles call
+        pre-fader; after it: post-fader)"""
         from ..project import Effect
         track = self._get_current_track()
         if not track:
@@ -431,21 +444,21 @@ class EffectListMode(Mode):
             self.interface.notice(f"{track.name} gets the master mix: it can't send")
             return True
 
-        def chosen(bus):
-            effect = Effect('send', f"Send to {bus.name}")
+        def chosen(dest):
+            effect = Effect('send', "Send")
             effect.add_parameter('level-db', 0.0)
             index = self._insert_index(track)
             after = track.effects[index - 1].name if index > 0 else None
-            moved = self.interface.project.set_send(track, effect, bus)
+            moved = set_destination(self.interface.project, track, effect, dest)
             track.effects.insert(index, effect)
             self.interface.project.dirty = True
             self.selected_effect_idx = index
             self.on_track = self.on_output = False
             apply_send(self.interface, track, moved)
-            self.interface.status_message = (f"Send to {bus.name} added"
+            self.interface.status_message = (f"{effect.name} added"
                                              + (f" after {after}" if after else "")
-                                             + ", at 0 dB" + moved_text(bus, moved))
-        return choose_bus(self.interface, track, f"Send from {track.name} to", chosen)
+                                             + ", at 0 dB" + moved_text(dest, moved))
+        return choose_destination(self.interface, track, f"Send from {track.name} to", chosen)
 
     def _send_elsewhere(self) -> bool:
         """The selected send sends to another bus (or nowhere)"""
@@ -457,6 +470,40 @@ class EffectListMode(Mode):
             self.interface.notice(f"{effect.name} is not a send")
             return True
         return send_elsewhere(self.interface, track, effect)
+
+    def _envelope_send(self) -> bool:
+        """An envelope send after the selected effect, its Depth 0 until
+        set (envelope_sends.py)"""
+        track = self._get_current_track()
+        if not track:
+            return True
+
+        def chosen(what):
+            self._add_envelope_send(track, envelope_ui.new_effect(), what,
+                                    self._insert_index(track))
+        return envelope_ui.choose(self.interface, track, "Envelope send", chosen,
+                                  at=self._insert_index(track))
+
+    def _add_envelope_send(self, track, effect, what, index: int):
+        """Put an envelope send in the chain, and select it"""
+        try:
+            envelope_sends.set_target(self.interface.project, track, effect, what, index)
+        except ValueError as e:
+            self.interface.notice(str(e))
+            return
+        track.effects.insert(index, effect)
+        self.selected_effect_idx = index
+        self.on_track = self.on_output = False
+        self.interface.controller.rebuild_track(track)
+        self.interface.status_message = (
+            f"Added {envelope_sends.titled(self.interface.project, effect)}; "
+            "Enter, then its Depth: how much it moves it")
+
+    def _duck(self) -> bool:
+        """Another track or a bus lowered while this one is heard"""
+        def done():
+            self.on_track = self.on_output = False
+        return envelope_ui.duck(self.interface, self._get_current_track(), done)
 
     def _pieces(self, action: str, **kwargs) -> bool:
         """A pieces action (pieces_ui.py) on this screen's track"""
@@ -637,9 +684,11 @@ class EffectListMode(Mode):
         page.line(f"Effect List ({len(track.effects)})", style='class:bold')
         if not track.effects:
             page.line("  (no effects - press 'a' to add)", style='class:empty')
+        moving = envelope_sends.movers(self.interface.project)
         for i, effect in enumerate(track.effects):
             selected = not self.on_track and not self.on_output and i == self.selected_effect_idx
-            page.line(f"{'> ' if selected else '  '}{i+1:2d}. {effect.name}"
+            page.line(f"{'> ' if selected else '  '}{i+1:2d}. "
+                      + envelope_sends.titled(self.interface.project, effect)
                       + ("" if effect.enabled else " [BYPASSED]"),
                       style='class:selected' if selected else '', at=selected)
             for param in effect.parameters:
@@ -649,8 +698,12 @@ class EffectListMode(Mode):
                 tag = ctx.tag() if ctx else None
                 if param is effect.on_parameter and value >= 1.0 and not tag:
                     continue        # (on, as always: not said)
-                page.line(f"      {param.name}: {format_value(effect.effect_id, param.name, value)}"
-                          + (f"  [{tag}]" if tag else ""), style='class:info')
+                own, now = (format_value(effect.effect_id, param.name, v, effect) for v in (
+                    value, envelope_ui.value_now(self.interface, moving, param, value)))
+                by = envelope_ui.moved_text(self.interface, moving, track, param, own, now)
+                page.line(f"      {param.name}: {now}"
+                          + (f"  [{tag}]" if tag else "")
+                          + (f"  [{by}]" if by else ""), style='class:info')
             if selected:
                 page.keep()
         # (where it goes, ending the signal path)
@@ -660,11 +713,19 @@ class EffectListMode(Mode):
                   style='class:selected' if out else 'class:bold', at=out)
         if out:
             page.keep()
-        return View([head, page.region()])
+        return View([head, page.region(wrap=True)])
+
+    def on_exit(self):
+        track = self._get_current_track()
+        self._left_on = track.effects[self.selected_effect_idx] \
+            if track and self.selected_effect_idx < len(track.effects) else None
 
     def on_enter(self):
         self._follow()      # (m, s, =, Shift+A...: on the track shown)
         track = self._get_current_track()
+        # (back from a screen where another effect of it was selected)
+        if track and self._left_on in track.effects:
+            self.selected_effect_idx = track.effects.index(self._left_on)
 
         if track:
             # Clamp selected effect index to valid range
@@ -686,12 +747,14 @@ class EffectListMode(Mode):
 from ..fades import FADE_IDS  # noqa: E402
 
 DB_STEP = 0.5     # (a step of a gain shown in dB)
+DEGREES_STEP = 5.0  # (of a phase: a quarter of a wave is a whole number)
 
 
 def stepped(info, value: float, steps: float) -> float:
     """value moved by steps (fractions allowed): a choice at a time and 1
     for integers (at least one), DB_STEP for gains shown in dB, by ratio
-    for logarithmic parameters (100 steps across the range), 1% of the
+    for logarithmic parameters (100 steps across the range), DEGREES_STEP
+    for a phase, 1% of the
     range otherwise; stops at the range edges when starting inside the
     range"""
     lo, hi = (info.min, info.max) if info else (None, None)
@@ -721,7 +784,8 @@ def stepped(info, value: float, steps: float) -> float:
         new = float(f"{new:.4g}")
     else:
         if lo is not None and hi is not None and hi > lo:
-            step = min(max((hi - lo) / 100.0, 0.01), 100.0)
+            step = info.step or (DEGREES_STEP if info.unit == "degrees"
+                                 else min(max((hi - lo) / 100.0, 0.01), 100.0))
         else:
             magnitude = abs(value)
             step = 0.01 if magnitude < 1 else 0.1 if magnitude < 10 else 1.0 if magnitude < 100 else 10.0
@@ -756,11 +820,17 @@ class EffectParameterMode(Mode):
     """The parameters of an effect
 
     Key bindings:
-    - Up/Down: select a parameter (above them, the effect's name; a send's
-      bus between: its "To" line)
+    - Up/Down: select a parameter (above them, the effect's name; between, a
+      send's destination, its "To" line, or what an envelope send moves, its "Moves"
+      line, then a line for each parameter linked to that one)
+      Under a parameter, a line for its automation, one for each envelope
+      send that moves it, and one for what it is linked with
     - Enter: adjust it, or type its value (ParamAdjustMode); switch a
-      toggle; list the choices; on the name: rename the effect; on To: the
-      bus it sends to
+      toggle; list the choices; on the name: rename the effect; on To: where
+      it sends; on Moves: what it moves; on a linked parameter: whether it
+      moves too; on an automation: its marker's screen, or its scene's; on
+      an envelope send: its own parameters; on what it is linked with: the
+      screen of the linked parameters
     - z: reset to the plugin's default
     - t: toggle the automation type (step/envelope) at the controlling marker
     - Left/ESC: back to the effects
@@ -780,9 +850,15 @@ class EffectParameterMode(Mode):
         self._shown_effect = (self._shown_track.effects[effect_index]
                         if self._shown_track and effect_index < len(self._shown_track.effects) else None)
         # On the name line (above the parameters) rather than a parameter;
-        # a send's, on its To line (between)
+        # a send's, on its To line (between), an envelope send's, on its
+        # Moves line or on that of a parameter linked to what it moves
         self.on_name = False
         self.on_to = False
+        self.on_linked = None
+        # On a line under the parameter selected: AUTOMATED, LINKED, or the
+        # envelope send that moves it
+        self.on_source = None
+        self._left_on = None        # (the parameter, as another screen opens)
         self._effect_info = None
         self._load_effect_info()
 
@@ -822,7 +898,8 @@ class EffectParameterMode(Mode):
     def automation_target(self):
         """What Shift+A / Shift+X act on: the selected parameter"""
         track, effect = self._get_current_track(), self._get_effect()
-        if not effect or not effect.parameters or self.on_name or self.on_to:
+        if not effect or not effect.parameters or self.on_name or self.on_to \
+                or self.on_linked is not None:
             return None
         return track, effect, effect.parameters[self.selected_param_idx]
 
@@ -837,7 +914,11 @@ class EffectParameterMode(Mode):
             self.interface.notice("That is the effect's name: Enter renames it")
             return None
         if self.on_to:
-            self.interface.notice("That is where it sends: Enter chooses the bus")
+            self.interface.notice("That is where it sends: Enter chooses another" if effect.is_send
+                                  else "That is what it moves: Enter chooses another")
+            return None
+        if self.on_linked is not None:
+            self.interface.notice("That is linked to what it moves: Enter moves it too, or not")
             return None
         param = effect.parameters[self.selected_param_idx]
         return track, effect, param, self.interface.param_service.context(track, effect, param)
@@ -848,7 +929,7 @@ class EffectParameterMode(Mode):
         self._effect_info = effect_info(effect.effect_id) if effect else None
 
     def _get_param_info(self, param_name: str):
-        return self._effect_info.param(param_name) if self._effect_info else None
+        return param_info(self._get_effect(), param_name) if self._effect_info else None
 
     def _format(self, param_name: str, value: float) -> str:
         info = self._get_param_info(param_name)
@@ -861,7 +942,8 @@ class EffectParameterMode(Mode):
             KeyBinding('up', lambda k: self._navigate(-1), "Previous parameter (above them: the name)", "Navigation"),
             KeyBinding('down', lambda k: self._navigate(+1), "Next parameter", "Navigation"),
             KeyBinding('enter', lambda k: self._edit_value(),
-                       "Adjust or type the value; switch a toggle; list the choices; on the name: rename",
+                       "Adjust or type the value; switch a toggle; list the choices; on the name: "
+                       "rename; on what automates it, moves it or is linked with it: go there",
                        "Actions"),
             KeyBinding('@rename', lambda k: self._rename(), "Rename the effect", "Actions"),
             KeyBinding('z', lambda k: self._reset_to_default(), "Reset to the default value", "Actions"),
@@ -879,34 +961,161 @@ class EffectParameterMode(Mode):
         self.interface.status_message = text
 
     def _to_text(self, effect) -> str:
-        """A send's bus, as its To line says it"""
-        bus = self.interface.project.send_target(effect)
-        return bus.name if bus is not None else "nowhere"
+        """A send's To line, an envelope send's Moves line"""
+        if effect.effect_id == envelope_sends.KIND:
+            return f"Moves: {envelope_sends.moves_text(self.interface.project, effect) or 'nothing'}"
+        project = self.interface.project
+        side = sidechains.target(project, effect) is not None
+        return (f"To: {sidechains.destination(project, effect) or 'nowhere'}"
+                + (" (its sidechain input)" if side else ""))
+
+    def _linked(self, effect) -> list:
+        """The parameters linked to what it moves (Moved), a line each"""
+        if effect.effect_id != envelope_sends.KIND:
+            return []
+        return envelope_ui.linked_rows(self.interface.project, effect)
+
+    AUTOMATED, LINKED = "automated", "linked"
+
+    def _source_of(self, track, effect, param, ctx=None):
+        """What gives the parameter its value here, a stretch, a scene or an
+        automation (services.Target); else the next one that will, else the
+        last one that did: (it, "", "later" or "before" for these three);
+        None if it is not automated at all.  (So the line stays while the project plays.)"""
+        from ..services import Target
+        service = self.interface.param_service
+        ctx = ctx or service.context(track, effect, param)
+        now = service._current_time()
+        for target in [ctx.target] + service.targets(track, effect, param, now):
+            if target.kind != "base" and target.sets():
+                return target, ""
+        found = [(a.marker.time, Target(service, track, effect, param, "point", a))
+                 for a in param.automations if a.enabled]
+        found += [(s.start.time, Target(service, track, effect, param, "stretch", s))
+                  for s in self.interface.project.stretches if s.value_for(param) is not None]
+        later = [f for f in found if f[0] > now]
+        if later:
+            return min(later, key=lambda f: f[0])[1], "later"
+        return (max(found, key=lambda f: f[0])[1], "before") if found else None
+
+    def _sources(self, track, effect, param, moving, ctx=None) -> list:
+        """The lines under a parameter: (AUTOMATED, an envelope send or
+        LINKED, the text)"""
+        out = []
+        ctx = ctx or self.interface.param_service.context(track, effect, param)
+        source = self._source_of(track, effect, param, ctx)
+        if source is not None:
+            target, when = source
+            text = (self.interface.param_service.describe_automation(target.owner)
+                    if target.kind == "point" else target.label())
+            text = f"automated {when}: {text}" if when else text
+            # (chosen with Shift+E: the value shown is that one's)
+            if ctx.target.key != target.key and (not when or ctx.target.kind != "base"):
+                text += (" (edits go to the base value)" if ctx.target.kind == "base"
+                         else f" (edits go to {ctx.target.label()})")
+            out.append((self.AUTOMATED, text))
+        elif ctx.target.kind != "base":
+            # (a stretch or a scene chosen, that gives it no value yet)
+            out.append((self.AUTOMATED, f"edits go to {ctx.target.label()}"))
+        for mover in {id(m.effect): m for m in moving.get(id(param), ())}.values():
+            where = "" if mover.track is track else f"{mover.track.name}, "
+            out.append((mover.effect, f"moved by {where}{mover.effect.name}"))
+        linked = linked_line(self.interface.project, param)
+        if linked:
+            out.append((self.LINKED, linked))
+        return out
+
+    def _open_source(self) -> bool:
+        """Enter on a line under a parameter: the screen of what automates
+        or moves it, on its line"""
+        from .marker import MarkerScreen
+        from .scene import SceneScreen
+        ui, manager = self.interface, self.interface.mode_manager
+        track, effect, param = self.automation_target()
+        if self.on_source is self.LINKED:
+            from .linked import LinkedMode
+            manager.push_mode(LinkedMode(ui, param))
+            return True
+        if self.on_source is not self.AUTOMATED:
+            sender = self.on_source
+            owner = next(t for t in ui.project.all_tracks() if any(e is sender for e in t.effects))
+            manager.push_mode(EffectParameterMode(ui, ui.index_of_track(owner),
+                                                  owner.effects.index(sender)))
+            return True
+        source = self._source_of(track, effect, param)
+        target = source[0] if source is not None else self.interface.param_service.context(
+            track, effect, param).target
+        if target.kind == "scene":
+            screen = SceneScreen(ui, target.owner)
+            rows = screen._rows()
+        else:
+            screen = MarkerScreen(ui, target.owner.marker if target.kind == "point"
+                                  else target.owner.start)
+            rows = screen._row_list()
+        for i, row in enumerate(rows):
+            if row[0] == "auto" and row[1] is target.owner \
+                    or row[0] == "value" and row[-1].parameter is param \
+                    and (target.kind == "scene" or row[1] is target.owner):
+                screen.selected_idx = i
+        manager.push_mode(screen)
+        return True
+
+    def _rows(self, effect) -> list:
+        """The lines to select: "name", "to", the linked parameters, then
+        the effect's own, by index, each followed by what automates or moves
+        it: (index, AUTOMATED, the envelope send or LINKED)"""
+        to = ["to"] if effect.is_send or effect.effect_id == envelope_sends.KIND else []
+        track, moving = self._get_current_track(), envelope_sends.movers(self.interface.project)
+        own = []
+        for i, param in enumerate(effect.parameters):
+            own += [i] + [(i, key) for key, _ in self._sources(track, effect, param, moving)]
+        return ["name"] + to + [m.param for m in self._linked(effect)] + own
+
+    def _row(self):
+        """The line selected, as _rows has it"""
+        if self.on_name or self.on_to or self.on_linked is not None:
+            return "name" if self.on_name else "to" if self.on_to else self.on_linked
+        i, effect = self.selected_param_idx, self._get_effect()
+        if self.on_source is not None:
+            moving = envelope_sends.movers(self.interface.project)
+            if effect is not None and i < len(effect.parameters) and any(
+                    key is self.on_source for key, _ in self._sources(
+                        self._get_current_track(), effect, effect.parameters[i], moving)):
+                return i, self.on_source
+            self.on_source = None       # (gone since: the parameter)
+        return i
 
     def _navigate(self, delta: int) -> bool:
         effect = self._get_effect()
         if not effect:
             return True
-        # (the name line is row -2, a send's To line -1, above the
-        # parameters; an effect not a send has no -1)
-        rows = ([-2] + ([-1] if effect.is_send else [])
-                + list(range(len(effect.parameters))))
-        row = -2 if self.on_name else -1 if self.on_to else self.selected_param_idx
-        at = rows.index(row) if row in rows else 0
+        rows, row = self._rows(effect), self._row()
+        at = next((i for i, r in enumerate(rows) if r is row or r == row), 0)
         if not 0 <= at + delta < len(rows):
             self.interface.notice("Already at top" if delta < 0 else "Already at bottom")
             return True
         new = rows[at + delta]
-        self.on_name, self.on_to = new == -2, new == -1
+        self.on_name, self.on_to = new == "name", new == "to"
+        self.on_linked = None if isinstance(new, (str, int, tuple)) else new
+        self.on_source = new[1] if isinstance(new, tuple) else None
         if self.on_name:
             self.interface.status_message = f"Name: {effect.name} (Enter renames)"
             return True
         if self.on_to:
-            self.interface.status_message = (f"To: {self._to_text(effect)} (Enter chooses "
-                                             "the bus)")
+            self.interface.status_message = f"{self._to_text(effect)} (Enter chooses another)"
             return True
-        self.selected_param_idx = new
+        if self.on_linked is not None:
+            what = next(m for m in self._linked(effect) if m.param is new)
+            self.interface.status_message = envelope_ui.linked_line(self.interface.project,
+                                                                    effect, what)
+            return True
+        self.selected_param_idx = new[0] if self.on_source is not None else new
         selected = self._selected()
+        if self.on_source is not None:
+            text = next(t for key, t in self._sources(*selected[:3], envelope_sends.movers(
+                self.interface.project)) if key is self.on_source)
+            self.interface.status_message = f"{selected[2].name}: {text} (Enter goes there)"
+            return True
         self._announce(selected[2], selected[3])
         return True
 
@@ -924,7 +1133,20 @@ class EffectParameterMode(Mode):
             effect = self._get_effect()
             if effect is None:
                 return True
+            if not effect.is_send:
+                return envelope_ui.choose_again(self.interface, self._get_current_track(), effect)
             return send_elsewhere(self.interface, self._get_current_track(), effect)
+        if self.on_linked is not None:
+            effect = self._get_effect()
+            what = next((m for m in self._linked(effect) if m.param is self.on_linked), None) \
+                if effect is not None else None
+            if what is None:            # (unlinked since)
+                self.on_linked = None
+                return True
+            return envelope_ui.switch_linked(self.interface, self._get_current_track(), effect,
+                                             what)
+        if isinstance(self._row(), tuple):
+            return self._open_source()
         selected = self._selected()
         if not selected:
             return True
@@ -1004,28 +1226,44 @@ class EffectParameterMode(Mode):
         page.line(f"{'> ' if self.on_name else '  '}Name: {effect.name}"
                   + (f" ({kind})" if kind else "") + ("  Enter renames" if self.on_name else ""),
                   style='class:selected' if self.on_name else '', at=self.on_name)
-        if effect.is_send:
-            page.line(f"{'> ' if self.on_to else '  '}To: {self._to_text(effect)} […]"
-                      + ("  Enter chooses the bus" if self.on_to else ""),
+        if effect.is_send or effect.effect_id == envelope_sends.KIND:
+            page.line(f"{'> ' if self.on_to else '  '}{self._to_text(effect)} […]"
+                      + ("  Enter chooses another" if self.on_to else ""),
                       style='class:selected' if self.on_to else '', at=self.on_to)
+        project = self.interface.project
+        for what in self._linked(effect):
+            on = self.on_linked is what.param
+            page.line(f"{'> ' if on else '  '}{envelope_ui.linked_line(project, effect, what)}"
+                      + ("  Enter switches" if on else ""),
+                      style='class:selected' if on else '', at=on)
+        side = sidechains.heard_line(project, effect)
         if not effect.parameters:
             page.line('  (no parameters)', style='class:empty')
+            if side:
+                page.line(f"  {side}", style='class:info')
             return page.view()
 
+        moving = envelope_sends.movers(project)
+        wave = envelope_sends.follows_wave(effect)
+        what = envelope_sends.target(project, effect) \
+            if effect.effect_id == envelope_sends.KIND else None
+        row = self._row()
         for i, param in enumerate(effect.parameters):
-            selected = not self.on_name and not self.on_to and i == self.selected_param_idx
+            selected = row == i
             ctx = self.interface.param_service.context(track, effect, param)
-            line = f"{'> ' if selected else '  '}{param.name}: {self._format(param.name, ctx.value)}"
-            tag = ctx.tag()
+            own, now = (self._format(param.name, v) for v in (
+                ctx.value, envelope_ui.value_now(self.interface, moving, param, ctx.value)))
+            line = f"{'> ' if selected else '  '}{param.name}: {now}"
             info = self._get_param_info(param.name)
-            linked = linked_text(self.interface.project, param)
-            if linked:
-                line += f"  ({linked})"
-            if tag:
-                line += f"  [{tag}]"
-            elif param.automations:
-                line += "  [automated later]"
-            elif info and abs(param._base_value - info.default) < 1e-6:
+            if own != now:
+                line += f"  (from {own})"
+            if param.name == envelope_sends.AHEAD and ctx.value > 0 and what is not None \
+                    and what.track is track and effect.effect_id == envelope_sends.KIND:
+                line += "  (not used: it moves an effect of its own track)"
+            if wave and param.name in envelope_sends.LOUDNESS_ONLY:
+                line += "  (not used: it follows the wave)"
+            sources = self._sources(track, effect, param, moving, ctx)
+            if not any(key is self.AUTOMATED for key, _ in sources) and info and abs(param._base_value - info.default) < 1e-6:
                 line += " (default)"
             if selected and info:
                 if info.kind == "toggle":
@@ -1036,10 +1274,32 @@ class EffectParameterMode(Mode):
                     line += "  " + "; ".join(t for t in (info.range_text(),
                                                          "Enter adjusts or types it") if t)
             page.line(line, style='class:selected' if selected else '', at=selected)
+            for key, text in sources:
+                at = row == (i, key)
+                page.line(f"{'> ' if at else '  '}  {text}" + ("  Enter goes there" if at else ""),
+                          style='class:selected' if at else '', at=at)
+        if effect.effect_id == envelope_sends.KIND:
+            now = envelope_ui.heard(self.interface, track, effect)
+            if now:
+                page.line(f"  {now}", style='class:info')
+        if side:
+            page.line(f"  {side}", style='class:info')
         # (the selected line's hint goes on below rather than cut)
         return page.view(wrap=True)
 
+    def on_exit(self):
+        effect = self._get_effect()
+        self._left_on = effect.parameters[self.selected_param_idx] \
+            if effect and self.selected_param_idx < len(effect.parameters) else None
+
     def on_enter(self):
+        # (back from a screen where another parameter of it was selected)
+        shown = self._get_effect()
+        if shown and self._left_on in shown.parameters:
+            self.selected_param_idx = shown.parameters.index(self._left_on)
+        # (m, s, =...: on the track shown, the envelope send's opened from here)
+        if self._get_current_track() is not None:
+            self.interface.current_track_idx = self.track_index
         effect = self._get_effect()
         if effect and effect.parameters:
             self.selected_param_idx = min(self.selected_param_idx, len(effect.parameters) - 1)
@@ -1050,9 +1310,11 @@ class EffectParameterMode(Mode):
             self.interface.status_message = f"{effect.name} - No parameters available"
 
 
-def choose_bus(interface, track, title: str, chosen, current=None, nowhere: bool = False):
-    """A bus the track can send to (not one feeding it; the master
-    mix: one nothing else goes or sends to), from a list"""
+def choose_destination(interface, track, title: str, chosen, current=None,
+                       nowhere: bool = False):
+    """Where the track can send, from a list: a bus (not one feeding it; the
+    master mix: one nothing else goes or sends to), or the sidechain input of
+    an effect (sidechains.py).  chosen(a bus, a Moved, or None)."""
     from ..widgets.selector import GenericSelector
     project = interface.project
     manager = interface.mode_manager
@@ -1062,7 +1324,8 @@ def choose_bus(interface, track, title: str, chosen, current=None, nowhere: bool
             buses.append(current)
     else:
         buses = project.outputs_for(track)
-    if not buses and not nowhere:
+    sides = sidechains.inputs_for(project, track)
+    if not buses and not sides and not nowhere:
         if track.is_mix and project.buses:
             interface.notice("No bus the master mix can send to: it needs a bus of "
                                   "its own, that nothing else goes or sends to")
@@ -1070,8 +1333,12 @@ def choose_bus(interface, track, title: str, chosen, current=None, nowhere: bool
             interface.notice("No bus to send to: make one first (: then New bus, in "
                                   "the tracks view)")
         return True
-    choices = ([("Nowhere", None)] if nowhere else []) + [(b.name, b) for b in buses]
-    items = [(name + (" (current)" if dest is current else ""), str(i))
+    choices = ([("Nowhere", None)] if nowhere else []) + [(b.name, b) for b in buses] \
+        + [(f"{sidechains.name(m)} (its sidechain input)", m) for m in sides]
+
+    def same(dest):
+        return dest is current or (isinstance(dest, sidechains.Moved) and dest == current)
+    items = [(name + (" (current)" if same(dest) else ""), str(i))
              for i, (name, dest) in enumerate(choices)]
 
     def select(value):
@@ -1086,8 +1353,27 @@ def choose_bus(interface, track, title: str, chosen, current=None, nowhere: bool
         interface=interface, title=title,
         get_items=lambda text: [(d, v) for d, v in items
                                 if all(w in d.lower() for w in text.lower().split())],
-        on_select=select, on_cancel=cancel, prompt="Filter: "))
+        on_select=select, on_cancel=cancel, prompt="Selection filter: "))
     return True
+
+
+def set_destination(project, track, effect, dest) -> bool:
+    """Make a send go to a bus, a sidechain input (Moved) or nowhere (None),
+    its name saying where unless it was given another.  Whether a bus was
+    moved, as Project.set_send."""
+    old = sidechains.destination(project, effect)
+    if isinstance(dest, sidechains.Moved):
+        sidechains.set_target(project, track, effect, dest)
+        moved = False
+    else:
+        moved = project.set_send(track, effect, dest)
+    # (gone: the name still says where it went)
+    own = effect.name == f"{envelope_sends.SENDS_TO}{old}" if old is not None \
+        else effect.name.startswith(envelope_sends.SENDS_TO)
+    if own or effect.name == "Send":
+        new = sidechains.destination(project, effect)
+        effect.name = f"Send to {new}" if new is not None else "Send"
+    return moved
 
 
 def apply_send(interface, track, moved: bool):
@@ -1105,25 +1391,23 @@ def moved_text(bus, moved: bool) -> str:
 
 
 def send_elsewhere(interface, track, effect) -> bool:
-    """A send of the track sends to another bus (or nowhere), chosen from
-    a list"""
+    """A send of the track sends to another bus or sidechain input (or
+    nowhere), chosen from a list"""
     project = interface.project
 
-    def chosen(bus):
-        old = project.send_target(effect)
+    def chosen(dest):
         try:
-            moved = project.set_send(track, effect, bus)
+            moved = set_destination(project, track, effect, dest)
         except ValueError as e:
             interface.notice(str(e))
             return
-        if old is not None and effect.name == f"Send to {old.name}" or effect.name == "Send":
-            effect.name = f"Send to {bus.name}" if bus is not None else "Send"
         apply_send(interface, track, moved)
-        interface.status_message = (f"{effect.name}: to {bus.name}"
-                                    + moved_text(bus, moved) if bus is not None
-                                    else f"{effect.name}: sends nowhere")
-    return choose_bus(interface, track, f"{effect.name}: send to", chosen,
-                      current=project.send_target(effect), nowhere=True)
+        to = sidechains.destination(project, effect)
+        interface.status_message = (f"{effect.name}: to {to}" + moved_text(dest, moved)
+                                    if to is not None else f"{effect.name}: sends nowhere")
+    return choose_destination(interface, track, f"{effect.name}: send to", chosen,
+                              current=project.send_target(effect)
+                              or sidechains.target(project, effect), nowhere=True)
 
 
 def rename_effect(interface, effect):
@@ -1192,7 +1476,7 @@ def prompt_value(interface, track, effect, param, info, done, automation=None):
 
         interface.mode_manager.push_mode(GenericSelector(
             interface=interface, title=f"{param.name}: choose", get_items=items,
-            on_select=chosen, on_cancel=cancel, prompt="Filter: "))
+            on_select=chosen, on_cancel=cancel, prompt="Selection filter: "))
         return
 
     lo, hi = (info.min, info.max) if info else (None, None)
@@ -1338,9 +1622,11 @@ class ParamAdjustMode(Mode):
         self.automation = automation
         super().__init__(interface)
         self.name = "Adjust"
-        info = effect_info(effect.effect_id)
-        self.info = info.param(param.name) if info else None
-        self.snapshot = ParameterSnapshot(param, interface.project)
+        self.info = param_info(effect, param.name)
+        # (and those linked with it: a range may stop one short of the others)
+        group = links.group_of(interface.project, param)
+        self.snapshots = [ParameterSnapshot(p, interface.project) for p in
+                          [param] + ([m.param for m in group.others(param)] if group else [])]
         if automation is None:
             automation_ui.note_change(interface, track, effect, param)
         self.start = self.value
@@ -1360,8 +1646,11 @@ class ParamAdjustMode(Mode):
         return None
 
     def get_key_bindings(self) -> List[KeyBinding]:
+        info = param_info(self.effect, self.param.name)
+        # (a time, a fade's: 1:05.5)
+        chars = self.TYPED | ({":"} if info is not None and info.unit == "time" else set())
         typed = [KeyBinding(ch, lambda k: self._type(k), "Type the value", "Value typed")
-                 for ch in sorted(self.TYPED)]
+                 for ch in sorted(chars)]
         return [
             KeyBinding('up', lambda k: self._step(+1), "Increase a step (next choice, on)", "Adjust"),
             KeyBinding('down', lambda k: self._step(-1), "Decrease a step (previous choice, off)", "Adjust"),
@@ -1503,11 +1792,18 @@ class ParamAdjustMode(Mode):
 
     def _leave(self, keep: bool) -> bool:
         self.interface.mode_manager.pop_mode()
-        if keep or not self.snapshot.changed():
+        if keep or not any(s.changed() for s in self.snapshots):
             self._announce()
             return True
-        self.snapshot.restore()
-        self.interface.param_service.refresh(self.track, self.effect, self.param)
+        project, service = self.interface.project, self.interface.param_service
+        for snapshot in self.snapshots:
+            snapshot.restore()
+        group = links.group_of(project, self.param)
+        if group is not None:
+            links.mark_in_step(project, group)
+            for m in group.others(self.param):
+                service.refresh(m.track, m.effect, m.param)
+        service.refresh(self.track, self.effect, self.param)
         self.interface.status_message = f"{self.param.name} put back: {self._format(self.value)}"
         return True
 

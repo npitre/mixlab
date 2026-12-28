@@ -1,4 +1,4 @@
-# Lesson 20: When things go wrong
+# Lesson 22: When things go wrong
 
 Mistakes happen, and so do crashes.  MixLab is made so that you lose
 as little as possible.  This lesson shows the ways back.
@@ -45,7 +45,8 @@ log, and the header says how many new warnings or errors there are:
 do: a plugin that misbehaves, a disk too slow for the tracks, a device
 that is not plugged in.
 
-The end of [USAGE.md](../../USAGE.md) lists the usual troubles and their
+The manual lists the [usual
+troubles](../manual/11-undo-and-trouble.md#usual-troubles) and their
 remedies.
 
 ## What you learned
@@ -55,4 +56,4 @@ remedies.
 - Every save keeps the previous file; a crash keeps your changes.
 - `:log` says what went wrong.
 
-Next: [Lesson 21: Mixing with an assistant](21-assistant.md).
+Next: [Lesson 23: Mixing with an assistant](23-assistant.md).

@@ -62,10 +62,10 @@ Press Space to play.  Press Space again to pause.
 
 Six keys move in time: the block of six keys above the arrows.
 
-| | | |
-|---|---|---|
-| Insert: back 1 second | Home: back 8 seconds | PageUp: back 1 minute |
-| Delete: forward 1 second | End: forward 8 seconds | PageDown: forward 1 minute |
+|              | 1 second | 8 seconds | 1 minute |
+|--------------|:--------:|:---------:|:--------:|
+| **Backward** |  Insert  |   Home    |  PageUp  |
+| **Forward**  |  Delete  |    End    | PageDown |
 
 The top row goes back, the bottom row goes forward, and the steps grow
 from left to right.  They work while playing or paused.
@@ -76,7 +76,7 @@ to come back.
 ## Go straight to a place
 
 - Press `g`, type a time such as `1:30`, or a marker's number, then
-  Enter.
+  Enter.  You can also choose a marker with Up and Down.
 - Press Tab to go to the next marker, and Shift+Tab to go to the
   previous one.  Markers are named places in the song.  This song has
   one where the vocals come in, "Vocals 1", and one at the "Outro".

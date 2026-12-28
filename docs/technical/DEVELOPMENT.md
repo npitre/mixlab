@@ -1,7 +1,7 @@
 # Developing MixLab
 
 For whoever works on MixLab's code. What MixLab is and how to install it:
-[README.md](../../README.md); how it is used: [USAGE.md](../../USAGE.md).
+[README.md](../../README.md); how it is used: [the manual](../manual/README.md).
 
 ## Background
 
@@ -218,7 +218,9 @@ plugins: run it before an update goes out.
   `mixlab2nama` has the files of the delayed tracks read ahead instead.
   It writes by how much in the Nama project's `mixlab.json`, with the
   names MixLab had.  `nama2mixlab` reads that file, so that a project
-  comes back as it was.
+  comes back as it was, but for what envelope sends moved: that is written
+  as automation (a slow sine alone stays an oscillator), measured by exporting a copy of the project
+  (`mixlab/movements.py`).
 - `tools/fetch-demos.sh`, run by `make demos`: downloads the demo
   projects' audio (`demos/demos.list`: each archive's address and
   SHA-256), checks it and unpacks it beside the project files.  The
@@ -277,6 +279,8 @@ mixlab/
   check_plugins.py        The plugin checker (mixlab-check-plugins)
   nama_import.py          Projects from Nama (nama2mixlab)
   nama_export.py          Projects to Nama (mixlab2nama)
+  movements.py            What envelope sends do, as automation (for
+                          nama_export.py)
   interface.py            The screen (header, view, status line, where
                           the cursor goes) and application-level actions
   screen.py               A screen's view: its lines, cursor, wrapping
@@ -294,12 +298,15 @@ mixlab/
                           "python3"
   fades.py                Fade-in and fade-out, effects of MixLab's
                           own (an amplitude envelope to the engine)
+  punch.py                A passage recorded again, in place
   pieces.py, pieces_ui.py A track made of pieces: cut, trimmed,
                           spliced, comped (see PIECES_DESIGN.md)
   modes/                  The screens: tracks, markers, scenes, effects,
                           parameters, marker and scene screens, help,
                           log, export, devices, the : list; a track's
-                          pieces (piece_list.py), a bus's sources
+                          pieces (piece_list.py), a passage's takes
+                          (takes.py), the parameters linked together
+                          (linked.py), a bus's sources
                           (source_list.py); tuning by ear (tuning.py: a
                           marker's position, a track's offset; join.py:
                           where two pieces meet, or a cut or copy of the
@@ -318,7 +325,8 @@ mixengine/                The audio engine (Rust), built by
 demos/                    The demo projects (their audio: make demos)
 tests/                    MixLab's tests (pytest)
 tools/                    See "Tools"
-docs/                     User guides beyond USAGE.md
+docs/                     The user's documents
+docs/manual/              The manual: every feature, key and command
 docs/howto/               The lessons, step by step
 docs/technical/           The technical documents below
 ```
@@ -328,7 +336,7 @@ docs/technical/           The technical documents below
 These are in `docs/technical`, apart from the user guides.
 
 - [INTERFACE_DETAILS.md](INTERFACE_DETAILS.md): the exact rules of the
-  interface (cursor, steps, what is heard when), beyond USAGE.md.
+  interface (cursor, steps, what is heard when), beyond the manual.
 - [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the audio engine: how the sound
   flows, its threads, playing and exporting.
 - [STREAMING_DESIGN.md](STREAMING_DESIGN.md): the source files, resampling,
@@ -342,8 +350,10 @@ These are in `docs/technical`, apart from the user guides.
   engine receives.
 - [ROUTING_DESIGN.md](ROUTING_DESIGN.md): buses, outputs and sends,
   and keeping every path on the same frame.
+- [ENVELOPE_SEND_DESIGN.md](ENVELOPE_SEND_DESIGN.md):
+  envelope sends, a sound that moves a parameter (ducking).
 - [RECORDING_DESIGN.md](RECORDING_DESIGN.md): recording overdubs, takes,
-  monitoring, the cue mix, and the plan for punch in and out.
+  punch in and out, monitoring and the cue mix.
 - [PIECES_DESIGN.md](PIECES_DESIGN.md): trimming, splicing and comping
   a track: pieces of files, as tracks going to a folded bus, cut in and
   out by fades.

@@ -1,6 +1,6 @@
 # MixLab in detail
 
-The exact rules behind what [USAGE.md](../../USAGE.md) describes: where the
+The exact rules behind what [the manual](../manual/README.md) describes: where the
 cursor goes, what is heard when, how values step.  Not needed to use
 MixLab; useful to know precisely what it does, and for whoever changes
 it.

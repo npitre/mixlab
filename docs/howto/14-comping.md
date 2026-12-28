@@ -41,20 +41,30 @@ track: you see it in the tracks view.
 
 1. Select Reading again and press Enter.
 2. Go to the first marker, for instance with `g` and its number.
-3. Type `:comp` and Enter.  MixLab asks from which take to play the
-   passage between this marker and the next, and lists the other
-   tracks:
+3. Type `:comp` and Enter.  The passage between this marker and the
+   next plays over and over, with a second before and after, and MixLab
+   lists what it can play there:
 
    ```
-   Reading take 1: takes/Reading-take-1-1.flac, at 0:21.300
-   Another file...
+   > As it is (silent) (now)
+     Take 1, 25 min 10 s ago
+     Track Reading take 1, 2 min 5 s ago
+     This track's Take-1-1.flac, placed at -0:02.700
+     Another file...
    ```
 
-4. Choose "Reading take 1".  The status line says "Reading: 0:23.000
-   to 0:26.500 from takes/Reading-take-1-1.flac".
+   The first line, marked "(now)", is the silence you hear.  Take 1 and
+   the lines that begin with "This track's" are your old recording: it has
+   a line for each time you closed a gap in lesson 13.  You do not need
+   them here.
+4. Press Up or Down until "Track Reading take 1" is selected.  You now
+   hear the new sentence between the old ones.  Go back and forth as
+   much as you like to compare.  Space stops the sound and starts it
+   again.
+5. Press Enter to keep the new sentence.  ESC would have put the
+   silence back.
 
-Play across it: the new sentence plays between the old ones.  Its
-joins fade with equal power, which keeps the loudness even between two
+The joins fade with equal power, which keeps the loudness even between two
 different recordings.
 
 ## Tidy up
@@ -69,6 +79,27 @@ it.
 In the list of Reading's pieces, select the new piece, then the piece
 after it, and use `:hear-join` and `:tune-join` on each, as in lesson
 13, until the sentence comes in and goes out naturally.
+
+## The short way: Shift+P
+
+You now know what putting a new reading in place is made of.  MixLab can
+do all of it with one key.  Try it on another sentence:
+
+1. Put a marker where the sentence starts and one where it ends.
+2. In the tracks view, select Reading.  Go to the first marker and press
+   Shift+P.
+3. You hear the four seconds before the sentence, then silence: read it.
+   When you hear your old voice again, press Space.
+
+The new reading is in place, and you are back where it starts.  Press
+Space to listen, and Space again to stop.  Not good enough?  Press
+Shift+P to try again: MixLab remembers which sentence it was.  If you stumble while recording, press Shift+P at
+once: MixLab forgets that try and starts over.
+
+To come back to an earlier try, go to the first marker, select the
+track, and type `:comp`: your tries are in the list, each with the time you
+recorded it.  Move with Up and Down to hear them, and press Enter on the
+best one.
 
 ## Another way: insert it
 
@@ -108,7 +139,8 @@ with another program can be comped in the same way.
 
 - Shift+D twice leaves a place for a new reading.
 - Shift+R records it, playing the reading before it as a lead-in.
-- `:comp` plays a passage from another take.
+- `:comp` lets you hear a passage from each take, and keep the best.
+- Shift+P does it all in one go, try after try.
 - `:insert-take` plays a take whole where you are, and makes room for it.
 
 Next: [Lesson 15: Recording along a song](15-overdubs.md).

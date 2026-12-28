@@ -25,8 +25,11 @@ pub struct OutCache {
     /// slots × [left OPAGE, right OPAGE]
     data: Vec<f32>,
     slots: Vec<Slot>,
-    /// Page number -> slot (NONE if not cached)
+    /// Page number -> slot (NONE if not cached); without an end, the page
+    /// number modulo its length, more than the slots: two pages in the same
+    /// place are never both recent, and a slot says which page it has
     index: Vec<u32>,
+    endless: bool,
     generation: u64,
     tick: u64,
 }
@@ -42,15 +45,18 @@ struct Slot {
 }
 
 impl OutCache {
-    /// A cache of about `bytes` for a project of `frames` frames
+    /// A cache of about `bytes` for a project of `frames` frames (0: one
+    /// without an end, see Mixer::sounds)
     pub fn new(bytes: usize, frames: u64) -> Self {
         let slots = (bytes / (OPAGE * 2 * 4)).max(2);
-        let pages = (frames / OPAGE as u64 + 1) as usize;
+        let endless = frames == 0;
+        let pages = if endless { 2 * slots } else { (frames / OPAGE as u64 + 1) as usize };
         OutCache {
             // Zeroed allocation: the system maps the pages lazily
             data: vec![0.0; slots * OPAGE * 2],
             slots: vec![Slot { page: u64::MAX, generation: 0, lo: 0, hi: 0, used: 0 }; slots],
             index: vec![NONE; pages],
+            endless,
             generation: 1,
             tick: 0,
         }
@@ -61,8 +67,13 @@ impl OutCache {
         self.generation += 1;
     }
 
+    /// Where a page is in the index (past its end: nowhere)
+    fn at(&self, page: u64) -> usize {
+        if self.endless { (page % self.index.len() as u64) as usize } else { page as usize }
+    }
+
     fn slot_of(&self, page: u64) -> Option<usize> {
-        let s = *self.index.get(page as usize)?;
+        let s = *self.index.get(self.at(page))?;
         if s == NONE {
             return None;
         }
@@ -77,13 +88,13 @@ impl OutCache {
             .unwrap_or_else(|| {
                 (0..self.slots.len()).min_by_key(|&i| self.slots[i].used).unwrap()
             });
-        let old = self.slots[s].page;
-        if let Some(i) = self.index.get_mut(old as usize) {
+        let (old, new) = (self.at(self.slots[s].page), self.at(page));
+        if let Some(i) = self.index.get_mut(old) {
             if *i == s as u32 {
                 *i = NONE;
             }
         }
-        self.index[page as usize] = s as u32;
+        self.index[new] = s as u32;
         self.slots[s] = Slot { page, generation, lo: 0, hi: 0, used: 0 };
         s
     }
@@ -95,7 +106,7 @@ impl OutCache {
         while done < l.len() {
             let f = pos + done as u64;
             let page = f / OPAGE as u64;
-            if page as usize >= self.index.len() {
+            if self.at(page) >= self.index.len() {
                 return;
             }
             let off = (f % OPAGE as u64) as usize;
@@ -250,6 +261,23 @@ mod tests {
         for i in 0..l.len() {
             let f = (1007 + i as u64) as f32;
             assert_eq!((l[i], r[i]), (f, -f), "frame {i}");
+        }
+    }
+
+    #[test]
+    fn without_an_end_it_has_the_latest_frames_however_far() {
+        // 8 slots: far beyond them, and after a jump, what was last written
+        let mut c = OutCache::new(8 * OPAGE * 8, 0);
+        for start in [0u64, 1 << 33, 5 * OPAGE as u64] {
+            let len = 100 * OPAGE;
+            for k in 0..len / 256 {
+                write(&mut c, start + (k * 256) as u64, 256);
+            }
+            let end = start + len as u64;
+            assert_eq!(c.available_before(end, usize::MAX), 8 * OPAGE);
+            let (mut l, mut r) = (vec![0.0; 8 * OPAGE], vec![0.0; 8 * OPAGE]);
+            c.read_backward(end, &mut l, &mut r);
+            assert!((0..l.len()).all(|i| l[i] == (end - 1 - i as u64) as f32 && r[i] == -l[i]));
         }
     }
 

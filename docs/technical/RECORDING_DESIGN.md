@@ -5,8 +5,9 @@ voice added, a voice-over), and lets the person recorded hear
 themselves.  The engine's part is in `mixengine/src/record.rs`.
 MixLab's is in `mixlab/interface.py` (`record_toggle`,
 `finish_take`, `monitor_toggle`) and `mixlab/engine.py`
-(`start_recording`, `set_monitor`, `measure_input_offset`).  Punch in and
-out, and two inputs at once, are not built: see Later.
+(`start_recording`, `set_monitor`, `measure_input_offset`).  Recording a
+passage again is in `mixlab/punch.py`.  Two inputs at once are not built:
+see Later.
 
 ## What the user does
 
@@ -21,6 +22,7 @@ out, and two inputs at once, are not built: see Later.
   project.  The track it was made from is left as it is, and no file is
   ever overwritten.  Ctrl+Z removes the take's track; its file stays on
   the disk.
+- **Record a passage again**: Shift+P (see Punch in and out).
 - **Choose between takes** by muting the others or deleting them, or play
   a passage from one with `:comp` (see
   [PIECES_DESIGN.md](PIECES_DESIGN.md)).
@@ -55,6 +57,70 @@ they are refused there (`Mode.moves_playback`).  A take is not started
 while a value is being adjusted, text typed or a point tuned by ear, as
 the keys that finish it would then be refused.  The remote control is
 refused too, but for reading and for `panic`.
+
+### Punch in and out
+
+A passage of a track recorded again, in place, pass after pass
+(`mixlab/punch.py`):
+
+1. A marker where the passage starts and one where it ends, as for
+   `:comp`.
+2. The track selected, at the first marker, Shift+P.  The passage is the
+   one `:comp` would take: from the marker reached to the next.  The
+   playback goes back 4 seconds (or to the project's start) and records
+   from there.
+3. The old sound is heard up to the first marker, silence to the second,
+   then the old sound again.
+4. Recording goes on until Space or Shift+R: nothing stops by itself.
+5. The take is then in place: a piece from the first marker to the
+   second, joined at both ends by the crossfades of `:comp`.  No track is
+   added.  The position goes back to the first marker: Space plays the
+   result, and Shift+P does another pass over the same passage, however far
+   the listening went, past other markers too (`_again_there`).  A
+   seek to another marker or past its end, or another track selected,
+   leaves it: the passage is then the one reached, as in step 2.
+
+Then:
+
+- **Recorded past the end marker, and worth keeping**: the piece's
+  fade-out and the old sound's fade-in, at the second marker, are a join
+  like any.  `:tune-join`, on the piece after it, moves both later; the
+  take's file holds all that was recorded.  The same goes for the start.
+- **Shift+P during a pass** drops the pass and starts it over at once,
+  over the same passage.
+- **Ctrl+Z** puts back what the passage played before the pass, and takes
+  the pass off the track's list of takes: one step.
+- **Every pass stays**, dropped or not, a file in `takes/`.  Those neither
+  dropped nor undone are in the track's list of takes too.  `:comp` lists
+  them first, each with the time it was recorded, and the track's old
+  sound last, so that it can be put back too.
+
+Stopped before the second marker, the take is joined to the old sound
+where it stops.  Stopped before the first, nothing is put in place.
+
+How it is made:
+
+- During the pass, the track is silent over the passage in the engine
+  only (`set_punch`): the envelope of its volume goes down to -200 dB
+  there, over the length of the crossfades to come.  The project does not
+  change, so its screens show the volume it has, a pass dropped leaves
+  nothing to put back, and a crash recovers the take as a track of its
+  own, as any.  The volume is the first of the track's effects, so a
+  reverb rings on into the passage.  The volumes of its pieces there go
+  down too: one may have a send of its own.
+- The solo of a piece of the track is turned off as the pass starts (the
+  pass may take that piece out), and so is a probe on a piece or before the
+  track's volume, where the old sound would be heard.  The status line
+  says so.  Any other solo or probe stays.
+- After it, `pieces.comp` puts the take in place, at its measured offset
+  (a file track becomes pieces).
+- The take plays through the track's own effects, being a piece of it.
+  To be heard with effects while recorded, a monitor track is used, as
+  for any take.
+
+Refused, saying why: on the master mix, a plain bus or a monitor track,
+without a marker after the one reached, and at a marker inside a long
+fade, as `:comp` is.
 
 ## A take and its track
 
@@ -377,7 +443,10 @@ goes, as any track: its sends, a bus, a device of its own.
   block, and 128 frames.  The live tracks share those frames.
 - **Never ahead:** a live track gets those frames in place of its own, read as
   they come.  Its chain's latency is not made up for: it is heard that much
-  later.
+  later.  What it sends or moves never delays it further: an envelope send's
+  Ahead, or the latency of a bus it sends to, makes what it moves or sends
+  late instead.  The same goes for the buses it goes through
+  (`Routing::with_live`).
 - **Only as it is played:** forward at speed 1, and stopped
   (`Mixer::block_live`: the live tracks mixed alone, the others silent, through
   the buses and the mix track's effects to the outputs, the position still).
@@ -440,64 +509,6 @@ chosen and the latencies measured are this machine's: they are in
 
 ## Later
 
-### Punch in and out with markers, a scene and takes
-
-Redoing a passage of a track (a line sung wrong) takes several steps
-today: seek before it, record a take, then play the passage from that
-take with `:comp`, between two markers.  This plan makes it one key,
-pass after pass, with what MixLab has: markers, the Amplitude effect,
-stretches and scenes, and takes as tracks.  Nothing is joined into a
-file: the old track is silenced over the passage and a take heard there
-instead, the stretch's ramps the crossfades, all of it adjustable
-afterwards.
-
-What the user does:
-
-1. Select the track to redo and turn on the punch setup mode (a key or
-   `:punch`).  The status line says what it waits for: "Punch on
-   Vocals: place the pre-roll marker".
-2. Play, seek, pause as usual, and place three new markers with the
-   new marker key, listening: the pre-roll (where each pass starts), the
-   punch-in, the punch-out ("Punch 1 pre-roll", "Punch 1 in", "Punch 1
-   out").  A marker before the previous one is refused, said, the mode
-   staying on.
-3. At the third, everything is set up: an Amplitude effect on the
-   track if it has none, first in its chain (its reverb's tail rings on
-   past the punch-in); a scene, "Punch 1", used between the in and out
-   markers, the track's Amplitude at 0% (its ramps: the crossfades); a
-   monitor track from the track, as Shift+M makes one.
-4. One key then goes to the pre-roll marker and records a pass, the
-   monitor track on or off (off: the input taken for recording only,
-   not heard).  The performer hears the old track until the punch-in,
-   then not, then again after the punch-out.  Space stops, as usual:
-   nothing stops by itself.
-5. Each pass is a take, a track of its own, its Amplitude at 0% but in
-   the scene, at 100%: the scene switches to the latest take, the old
-   track and it crossfading at the markers.  The earlier takes stay,
-   silent.
-6. The key again during a pass: the pass stops (kept as a take), back
-   to the pre-roll marker, a new pass recorded at once.
-7. Ctrl+Z during a pass stops it and drops it; after, drops the last
-   take, the scene back to the take before (or to the old track alone).
-   A dropped take's file stays on disk, as always.
-8. Afterwards the three markers are markers like any: moving them moves
-   the pre-roll, the punch points and the crossfades.
-
-Escape, selecting another track, Shift+R, Shift+M, Ctrl+Space or
-opening another project cancels the setup mode, the markers placed so
-far removed; playing, seeking and changing screens do not.  The mode is
-refused on the Master, a bus or a monitor track.
-
-To decide: the key.  Shift+P on a track could start the setup when it
-has no punch and record a pass when it has one, the punch nearest the
-position (the one it is in or just before), `:punch` always starting a
-new setup (a second passage on the same track); or Shift+P always for
-the latest punch.  Comping (choosing a take per passage) does not need
-this scene: it is built with pieces (`:comp`, `:comp-scene`; see
-PIECES_DESIGN.md).
-
-### Smaller things
-
 - **Several inputs at once**: one monitor track on for each, Shift+R
   recording each into a take of its own.  The keys stay the same.
 
@@ -522,6 +533,8 @@ test (`Engine::push_input`).
 - `tests/test_record.py`, `tests/test_monitor.py`: MixLab's side, the
   tracks made, the "rec" row, undo, saving and loading, Ctrl+Space, and
   the latency found in a recording.
+- `tests/test_punch.py`: a passage recorded again, what is silent
+  meanwhile, passes dropped or stopped early.
 - `tests/test_recovery.py`: a take cut short by a crash.
 
 Not tested automatically: real devices and their clocks (measured by hand),

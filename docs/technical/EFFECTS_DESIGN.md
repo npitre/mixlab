@@ -28,9 +28,12 @@ They are written in Rust (`effects/builtin.rs`):
 | mono | "Stereo to mono" (below) |
 | time-delay | "Delay" (below) |
 | truepeak-limiter | "Track limiter" (below) |
+| oscillator | Adds a sound of its own ([ENVELOPE_SEND_DESIGN.md](ENVELOPE_SEND_DESIGN.md#the-oscillator)) |
 | send | A copy sent to a bus ([ROUTING_DESIGN.md](ROUTING_DESIGN.md)) |
+| envelope-send | A parameter elsewhere moved with the loudness of the sound ([ENVELOPE_SEND_DESIGN.md](ENVELOPE_SEND_DESIGN.md)) |
 | limiter | Only holds the mix track's limiter settings ([ENGINE_DESIGN.md](ENGINE_DESIGN.md), The master limiter) |
 | delay | A pure delay reporting its latency, for tests only: not in the catalog |
+| listen | What it gets plus its sidechain input, for tests only: not in the catalog |
 
 - Gain, amplitude, pan, mono and a send's level are evaluated per sample.
 - There is no peak meter effect: the mixer measures the peak of each track
@@ -113,7 +116,9 @@ plugins load and run.
 headers (no headers needed to build).
 
 - **Audio ports:** the main ones take the track's channels (as above, by
-  their channel counts), others get silence.
+  their channel counts).  The first other input is a sidechain
+  ([ENVELOPE_SEND_DESIGN.md](ENVELOPE_SEND_DESIGN.md#sidechains)); any
+  more get silence.
 - **Parameters:** the plugin's, but for the hidden, read-only and bypass
   ones.  Values are given as parameter events at the start of each run, so
   automation lands as it does with LV2's control ports, and only the
@@ -258,6 +263,10 @@ it, as for a track outside its window, until its input sounds again.
   a pause); and 10 s as soon as a plugin is in the chain (an echo's next
   repeat after a pause, a long reverb's tail: what a plugin holds is
   unknown).
+- **What builtin effects hold** must be gone exactly, not only be inaudible
+  (`Effect::settled`): a filter's memory at 0, the track limiter's gain back
+  at 1.  Kept through the rest, it would come out as the sound returns, or
+  turn it down.
 - **Sound made of silence:** a chain with an effect that makes some (a
   generator) never rests.  One brought in later (its On or its level
   automated or set by hand, or an Amplitude after it) wakes the chain: with
@@ -281,9 +290,31 @@ chain with a plugin is therefore given, when it wakes, the silence it
 missed but for a whole number of cycles (`Chain::catch_up`): at most 2047
 frames at 48 kHz, twice that at 96 kHz, 4 times at 192.
 
+**Each effect also rests by itself**, whatever silences what it gets: an
+Amplitude at 0, a fade on a bus, a gate that is closed.  The file may sound all
+along, and the effects before go on running.
+
+- An effect at rest is not run.  It passes the silence on, so that those after
+  it rest too, each after its own margin (above): at once for gain, amplitude,
+  pan, mono, clip and send, which hold nothing.
+- It wakes as soon as what it gets sounds, in the same block, or when one of
+  its own values changes.  A plugin first gets the silence it missed, as
+  above.
+- An oscillator and an envelope send never rest.
+- **Silence is known, not looked for** (`Chain::gave_silence`): a chain says
+  whether the block it gave is all zeros.  It is then neither measured nor
+  added to a mix.  A delay line (`routing::Ring`) knows since when it has had
+  only silence, and gives nothing without being read.  A bus nothing was added
+  to knows that it gets silence; else its sum is looked at, block by block.
+
+What comes before the Amplitude is not spared: its file is read, and its
+effects run.  The project's own fades do better (a track's window, see
+[PIECES_DESIGN.md](PIECES_DESIGN.md)), as they are known in advance.
+
 Tested in `effects/mod.rs`: a chain rests once a burst through a filter and
 a delay has died away (not before its delay's latency and the margin more),
-a plugin's chain after 10 s.
+a plugin's chain after 10 s; effects after an Amplitude at 0 rest, and give the
+same as effects that never do.
 
 ## The catalog
 

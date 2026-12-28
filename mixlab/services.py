@@ -85,6 +85,22 @@ def envelope_points(param):
     return points
 
 
+def cannot_automate(effect, param) -> Optional[str]:
+    """Why a parameter cannot be automated, nor given a value by a stretch
+    or a scene; None if it can"""
+    from .envelope_sends import AHEAD, KIND
+    from .fades import is_fade
+    if effect.effect_id == 'limiter':
+        return "The limiter's settings can't be automated"
+    if effect.effect_id == KIND and param.name == AHEAD:
+        # (it changes how far ahead the track is read: a jump each time)
+        return "How far ahead an envelope send moves can't be automated"
+    if is_fade(effect.effect_id):
+        # (the engine plays the curve they make, from their own values)
+        return "A fade's settings can't be automated (an Amplitude's can)"
+    return None
+
+
 class Target:
     """What an edit of a parameter changes (docs/technical/AUTOMATION_DESIGN.md,
     "Where an edit goes"):
@@ -309,10 +325,6 @@ class ParameterService:
         """Where an edit of a parameter can go at a time, in the order
         Shift+E goes through them: each enclosing stretch (top first) and
         its scene, the controlling point automation, the base value"""
-        from .fades import is_fade
-        if is_fade(effect.effect_id):
-            # (never automated: see automation_ui._automatable)
-            return [Target(self, track, effect, param, "base", time=time)]
         options = []
         for stretch in self.covering(time):
             options.append(Target(self, track, effect, param, "stretch", stretch, time=time))
@@ -322,6 +334,10 @@ class ParameterService:
         auto = controlling_automation(param, time)
         if auto is not None:
             options.append(Target(self, track, effect, param, "point", auto, time=time))
+        if cannot_automate(effect, param):
+            # (values that earlier versions let in are played: seen, changed
+            # and removed, but no new ones)
+            options = [o for o in options if o.kind == "point" or o.sets()]
         options.append(Target(self, track, effect, param, "base", time=time))
         return options
 

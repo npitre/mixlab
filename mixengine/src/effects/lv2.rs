@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{JoinHandle, Thread};
 
-use super::{Buffers, Effect, EffectDesc, MAX_FRAMES, ParamInfo, ParamKind};
+use super::{Buffers, Effect, EffectDesc, MAX_FRAMES, ParamInfo, ParamKind, Sidechain};
 use crate::bail;
 use crate::error::Result;
 use crate::ffi::lilv::*;
@@ -358,7 +358,7 @@ enum Kind {
     AudioIn,
     AudioOut,
     /// A sidechain input (a compressor's key): not one of the track's
-    /// channels; fed silence
+    /// channels; fed what is sent there, else silence
     AudioSide,
     ControlIn,
     ControlOut,
@@ -581,6 +581,12 @@ pub fn describe(uri: &str, rate: u32) -> Result<Vec<ParamInfo>> {
     Ok(ports_of(&info, Kind::ControlIn).into_iter().map(|i| info.params[i].clone()).collect())
 }
 
+pub fn sidechain_channels(uri: &str, rate: u32) -> Result<usize> {
+    let w = world().lock().unwrap();
+    let info = super::quiet(|| info(&w, uri, rate))?;
+    Ok(ports_of(&info, Kind::AudioSide).len().min(2))
+}
+
 /// The plugins with audio inputs and outputs whose ports and required
 /// features this host supports
 pub fn catalog(rate: u32) -> Vec<EffectDesc> {
@@ -620,6 +626,7 @@ pub fn catalog(rate: u32) -> Vec<EffectDesc> {
                 category: category.unwrap_or_default(),
                 audio_in: ins,
                 audio_out: outs,
+                sidechain: ports_of(&info, Kind::AudioSide).len().min(2),
                 params: ports_of(&info, Kind::ControlIn).into_iter()
                     .map(|i| info.params[i].clone()).collect(),
             })
@@ -668,8 +675,8 @@ struct Instance {
     _feature_ptrs: Vec<*const LV2_Feature>,
     audio_in: Vec<Box<[f32]>>,
     audio_out: Vec<Box<[f32]>>,
-    /// Sidechain inputs (silence)
-    _audio_side: Vec<Box<[f32]>>,
+    /// Sidechain inputs (see Sidechain)
+    audio_side: Vec<Box<[f32]>>,
     _control_out: Box<[f32]>,
     /// Atom buffers (u64 for alignment): (port is input, buffer)
     atoms: Vec<(bool, Box<[u64]>)>,
@@ -686,6 +693,7 @@ pub struct Lv2Effect {
     chunk_type: u32,
     /// The control output reporting the latency (index among them)
     latency_out: Option<usize>,
+    sidechain: Sidechain,
 }
 
 // Instances are used by one thread at a time
@@ -712,7 +720,7 @@ impl Lv2Effect {
         // fails, dropping the effect deactivates and frees them
         let latency_out = info.latency_port.and_then(|p| couts.iter().position(|&c| c == p));
         let mut e = Lv2Effect { instances: Vec::new(), controls, defaults, ch_in, ch_out, multi,
-                                seq_type, chunk_type, latency_out };
+                                seq_type, chunk_type, latency_out, sidechain: Sidechain::new() };
         for _ in 0..count {
             let (requests, pending) = queue::channel::<Message>(MESSAGES);
             let mut schedule = Box::new(Schedule { requests, thread: OnceLock::new() });
@@ -757,7 +765,7 @@ impl Lv2Effect {
                 _feature_ptrs: feature_ptrs,
                 audio_in: ains.iter().map(|_| vec![0.0; MAX_FRAMES].into_boxed_slice()).collect(),
                 audio_out: aouts.iter().map(|_| vec![0.0; MAX_FRAMES].into_boxed_slice()).collect(),
-                _audio_side: sides.iter().map(|_| vec![0.0; MAX_FRAMES].into_boxed_slice()).collect(),
+                audio_side: sides.iter().map(|_| vec![0.0; MAX_FRAMES].into_boxed_slice()).collect(),
                 _control_out: vec![0.0; couts.len()].into_boxed_slice(),
                 atoms: Vec::new(),
             };
@@ -778,7 +786,7 @@ impl Lv2Effect {
                     connect(h, p as u32, i.audio_out[k].as_mut_ptr() as *mut c_void);
                 }
                 for (k, &p) in sides.iter().enumerate() {
-                    connect(h, p as u32, i._audio_side[k].as_mut_ptr() as *mut c_void);
+                    connect(h, p as u32, i.audio_side[k].as_mut_ptr() as *mut c_void);
                 }
                 for (p, kind) in info.kinds.iter().enumerate() {
                     if matches!(kind, Kind::AtomIn | Kind::AtomOut) {
@@ -881,6 +889,10 @@ impl Effect for Lv2Effect {
         }
     }
 
+    fn set_sidechain(&mut self, side: usize, sound: Option<&[f32]>) {
+        self.sidechain.set(side, sound);
+    }
+
     fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
         let n = r.len();
         self.reset_atoms();
@@ -889,13 +901,21 @@ impl Effect for Lv2Effect {
             for (k, port) in inst.audio_in.iter_mut().enumerate() {
                 port[..n].copy_from_slice(&bufs[k.min(self.ch_in - 1)][r.clone()]);
             }
+            let sides = inst.audio_side.len();
+            for (k, port) in inst.audio_side.iter_mut().enumerate() {
+                self.sidechain.give(k, sides, r.clone(), &mut port[..n]);
+            }
             Self::run(inst, n);
             for c in 0..self.ch_out {
                 bufs[c][r.clone()].copy_from_slice(&inst.audio_out[c][..n]);
             }
         } else {
+            let count = self.instances.len();
             for (c, inst) in self.instances.iter_mut().enumerate() {
                 inst.audio_in[0][..n].copy_from_slice(&bufs[c][r.clone()]);
+                for port in &mut inst.audio_side {
+                    self.sidechain.give(c, count, r.clone(), &mut port[..n]);
+                }
                 Self::run(inst, n);
                 bufs[c][r.clone()].copy_from_slice(&inst.audio_out[0][..n]);
             }

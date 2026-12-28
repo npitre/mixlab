@@ -22,7 +22,7 @@ use crate::effects::{self, Chain, EffectSpec, Garbage};
 use crate::envelope::Envelope;
 use crate::parallel::Pool;
 use crate::mixer::{BLOCK, Command, Cycle, LoopKind, Mixer, Primed, Status, MASTER, SOLO_NOTHING};
-use crate::routing::{Routing, SendRoute};
+use crate::routing::{Reading, Routing, SendRoute};
 use crate::queue::{self, Consumer, Producer};
 use crate::resample::ResampledSource;
 use crate::source::{self, OffsetSource, Source};
@@ -223,22 +223,31 @@ pub struct BusInfo {
     pub channels: usize,
 }
 
-/// The routing of tracks going to `tracks` (each with its effects) and
+/// The routing of tracks going to `tracks` (each with its effects, and
+/// whether it is live) and
 /// buses `buses`, their sends included, and the mix track's (`master`,
 /// its effects; checked: see Routing::new and export::outs_of)
-fn routing(tracks: &[(&Output, &[EffectSpec])], buses: &[BusSpec], master: &[EffectSpec])
-           -> Result<Routing> {
+fn routing(tracks: &[(&Output, &[EffectSpec], bool)], buses: &[BusSpec], master: &[EffectSpec],
+           rate: u32) -> Result<Routing> {
     let mut sends = crate::routing::sends_of(tracks.iter().map(|t| t.1)
                                          .chain(buses.iter().map(|b| &b.effects[..])));
     sends.extend(crate::routing::sends_of(std::iter::once(master))
                  .into_iter().map(|t| SendRoute { node: MASTER, ..t }));
+    let nodes: Vec<_> = tracks.iter().map(|t| t.1).chain(buses.iter().map(|b| &b.effects[..]))
+        .enumerate().chain([(MASTER, master)]).collect();
+    let moves = crate::routing::moves_of(&nodes, rate);
     let outs = export::outs_of(tracks.iter().map(|t| t.0).chain(buses.iter().map(|b| &b.output)))?;
     let (bus_out, track_out) = {
         let mut dests = outs.dests;
         let bus_out = dests.split_off(tracks.len());
         (bus_out, dests)
     };
-    Routing::new(track_out, bus_out, sends).map_err(crate::error::Error)
+    let routing = Routing::new(track_out, bus_out, sends, moves).map_err(crate::error::Error)?;
+    Ok(routing.with_live(tracks.iter().map(|t| t.2)))
+}
+
+fn sending(effects: &[EffectSpec]) -> bool {
+    effects.iter().any(|e| e.kind == "send")
 }
 
 /// The devices the tracks and buses go to, in node order (see
@@ -329,6 +338,11 @@ struct Session {
     solo: Option<usize>,
     /// The point probed (see Engine::set_probe)
     probe: Option<(usize, usize)>,
+    rate: u32,
+    /// What the envelope sends (node, effect) do, as the mixer has them
+    readings: std::collections::HashMap<(usize, usize), Arc<Reading>>,
+    /// Whether the mixer's routing has sends or envelope sends
+    branching: bool,
     /// The mix as sent: changes with every change to it
     generation: u64,
     /// How the loop plays (see Engine::set_loop)
@@ -380,12 +394,42 @@ fn latency_ahead(tracks: &[TrackInfo], buses: &[BusInfo], master: usize, cap: us
 }
 
 impl Session {
+    /// The routing as the specs have it now, sent to the mixer with the
+    /// chains made for it (node, chain)
+    fn rewire(&mut self, chains: Vec<(usize, Chain)>) -> Result<()> {
+        let mut routing = self.routing()?.with_rings(self.cap);
+        self.follow(&routing);
+        routing.chains = chains.into_iter().map(|(t, c)| Some((t, Box::new(c))))
+            .collect::<Vec<_>>().into();
+        self.cmd(Command::Routing(Box::new(routing)));
+        Ok(())
+    }
+
+    /// Note the envelope sends of the routing the mixer is given
+    fn follow(&mut self, routing: &Routing) {
+        self.readings = routing.followers.iter().filter(|f| f.side.is_none())
+            .map(|f| ((f.node, f.fx), f.reading.clone())).collect();
+        self.branching = routing.branches();
+    }
+
+    /// The chains made anew, in place: with the routing where it says
+    /// something of effects (sends, envelope sends), else on their own
+    fn put_chains(&mut self, chains: Vec<(usize, Chain)>) -> Result<()> {
+        if self.branching || self.routing()?.branches() || sending(&self.master) {
+            return self.rewire(chains);
+        }
+        for (node, c) in chains {
+            self.cmd(Command::Chain(node, Box::new(c)));
+        }
+        Ok(())
+    }
+
     /// The routing as the specs have it now
     fn routing(&self) -> Result<Routing> {
-        let tracks: Vec<_> = self.tracks.iter().map(|t| (&t.spec.output, &t.spec.effects[..]))
-            .collect();
+        let tracks: Vec<_> = self.tracks.iter()
+            .map(|t| (&t.spec.output, &t.spec.effects[..], t.spec.live)).collect();
         let buses: Vec<BusSpec> = self.buses.iter().map(|b| b.spec.clone()).collect();
-        routing(&tracks, &buses, &self.master)
+        routing(&tracks, &buses, &self.master, self.rate)
     }
 
     /// The buses' channels in, as the tracks and buses are now (see
@@ -397,15 +441,36 @@ impl Session {
         Ok(crate::routing::bus_channels(&routing, &ts, &bs))
     }
 
+    /// Note which effects are moved (routing::mark_moved): the tracks and
+    /// buses whose chains are to be made anew for it
+    fn mark_moved(&mut self) -> Vec<usize> {
+        let mut nodes: Vec<_> = self.tracks.iter_mut().map(|t| &mut t.spec.effects)
+            .chain(self.buses.iter_mut().map(|b| &mut b.spec.effects)).collect();
+        let count = nodes.len();
+        nodes.push(&mut self.master);
+        // (the mix track's is made for 2 channels whatever it has)
+        crate::routing::mark_moved(&mut nodes).into_iter().filter(|&n| n < count).collect()
+    }
+
+    /// A track's chain, from its effects as they are now
+    fn track_chain(&mut self, track: usize, rate: u32) -> Chain {
+        let t = &mut self.tracks[track];
+        let mut c = Chain::new(&t.spec.effects, t.channels, rate);
+        c.window = t.spec.window;
+        t.missing = c.missing.clone();
+        t.latency = c.latency_bound();
+        c
+    }
+
     /// The buses given these channels: a chain made for each one whose
-    /// channels changed, by node, for the mixer (but for node `but`, whose
-    /// chain the caller makes)
-    fn rechannel(&mut self, channels: &[usize], but: Option<usize>, rate: u32)
+    /// channels changed, or that is among the nodes `anew`, by node, for the
+    /// mixer (but for node `but`, whose chain the caller makes)
+    fn rechannel(&mut self, channels: &[usize], anew: &[usize], but: Option<usize>, rate: u32)
                  -> Vec<(usize, Chain)> {
         let tracks = self.tracks.len();
         let mut chains = Vec::new();
         for (b, (bus, &ch)) in self.buses.iter_mut().zip(channels).enumerate() {
-            let changed = bus.channels != ch;
+            let changed = bus.channels != ch || anew.contains(&(tracks + b));
             bus.channels = ch;
             if changed && but != Some(tracks + b) {
                 let c = Chain::new(&bus.spec.effects, ch, rate);
@@ -692,10 +757,14 @@ impl Engine {
     /// as a whole (a track may go to a bus given here)
     pub fn set_tracks_and_buses(&mut self, specs: &[TrackSpec], buses: Vec<BusSpec>)
                                 -> Result<Vec<TrackInfo>> {
-        let outputs: Vec<_> = specs.iter().map(|s| (&s.output, &s.effects[..])).collect();
-        let routing = routing(&outputs, &buses, &self.master)?;
+        let outputs: Vec<_> = specs.iter().map(|s| (&s.output, &s.effects[..], s.live)).collect();
+        let routing = routing(&outputs, &buses, &self.master, self.rate)?;
         let devices = devices_of(specs, &buses);
         self.buses = buses;
+        let mut specs = specs.to_vec();
+        crate::routing::mark_moved(&mut specs.iter_mut().map(|t| &mut t.effects)
+            .chain(self.buses.iter_mut().map(|b| &mut b.effects)).chain([&mut self.master])
+            .collect::<Vec<_>>());
         // (those of the tracks there are kept if one cannot be opened)
         let known = if std::mem::take(&mut self.reload) { Files::new() } else { self.files.clone() };
         let mut files = Files::new();
@@ -703,7 +772,7 @@ impl Engine {
         let mut sources = Vec::new();
         let mut tracks = Vec::new();
         let mut chains = Vec::new();
-        for spec in specs {
+        for spec in &specs {
             let raw: Box<dyn Source> = if spec.live {
                 Box::new(source::LiveSource(self.rate))
             } else {
@@ -775,6 +844,13 @@ impl Engine {
         let (gtx, grx) = queue::channel(1024);
         let mut mixer = Box::new(Mixer::new(cache, rx, gtx, status.clone(), playhead, self.rate,
                                             Some(chains)));
+        // The mix track's effects (the limiter's settings: below)
+        let master = Chain::new(&self.master, 2, self.rate);
+        self.master_latency = master.latency_bound();
+        mixer.set_master(master);
+        let followed: Vec<_> = routing.followers.iter().filter(|f| f.side.is_none())
+            .map(|f| ((f.node, f.fx), f.reading.clone())).collect();
+        let branching = routing.branches() || sending(&self.master);
         mixer.set_graph(bus_chains, routing);
         mixer.set_live(self.live.clone(), tracks.iter().map(|t| t.spec.live).collect());
         mixer.set_out_cache(self.out_cache_bytes);
@@ -787,6 +863,8 @@ impl Engine {
         let mut session = Session { cap: effects::delay_max(self.rate),
                                     tracks: tracks.clone(), buses: buses.clone(),
                                     master: self.master.clone(), solo, probe: None,
+                                    rate: self.rate, readings: followed.into_iter().collect(),
+                                    branching,
                                     generation: new_generation(),
                                     kind, primed: None, decoders, workers, commands: tx,
                                     // (its first seek, to where the previous
@@ -805,10 +883,7 @@ impl Engine {
         if self.speed != 1.0 {
             session.cmd(Command::Stretcher(Box::new(Stretcher::new(self.rate, self.speed))));
         }
-        // The mix track's effects, and the limiter's settings
-        let master = Chain::new(&self.master, 2, self.rate);
-        self.master_latency = master.latency_bound();
-        session.cmd(Command::Chain(MASTER, Box::new(master)));
+        // The limiter's settings
         session.cmd(Command::Limiter(effects::limiter_config(&self.master)));
         for (t, track) in tracks.iter().enumerate() {
             if track.spec.mute {
@@ -891,8 +966,8 @@ impl Engine {
             Some(s) => s.tracks.iter().map(|t| t.spec.clone()).collect(),
             None => Vec::new(),
         };
-        let outputs: Vec<_> = specs.iter().map(|s| (&s.output, &s.effects[..])).collect();
-        routing(&outputs, &buses, &self.master)?;
+        let outputs: Vec<_> = specs.iter().map(|s| (&s.output, &s.effects[..], s.live)).collect();
+        routing(&outputs, &buses, &self.master, self.rate)?;
         if self.session.is_some() {
             self.set_tracks_and_buses(&specs, buses)?;
         } else {
@@ -929,10 +1004,10 @@ impl Engine {
             Some(b) if b < buses.len() => buses[b].output = output.clone(),
             _ => bail!("no track or bus {node}"),
         }
-        let routing = {
-            let outputs: Vec<_> = specs.iter().map(|t| (&t.output, &t.effects[..])).collect();
-            routing(&outputs, &buses, &self.master)?
-        };
+        {
+            let outputs: Vec<_> = specs.iter().map(|t| (&t.output, &t.effects[..], t.live)).collect();
+            routing(&outputs, &buses, &self.master, self.rate)?;
+        }
         if devices_of(&specs, &buses).iter().ne(self.feeds.iter().map(|f| &f.0)) {
             self.set_tracks_and_buses(&specs, buses)?;
             return Ok(());
@@ -945,14 +1020,10 @@ impl Engine {
         // (a bus now mono, or stereo, from what it sums: its chain made
         // anew)
         let channels = s.bus_channels()?;
-        let chains = s.rechannel(&channels, None, rate);
+        let chains = s.rechannel(&channels, &[], None, rate);
         s.follow_latency(master_latency);
         s.mix_changes();
-        for (node, c) in chains {
-            s.cmd(Command::Chain(node, Box::new(c)));
-        }
-        s.cmd(Command::Routing(Box::new(routing.with_rings(s.cap))));
-        Ok(())
+        s.rewire(chains)
     }
 
     fn session(&mut self) -> Result<&mut Session> {
@@ -1203,8 +1274,7 @@ impl Engine {
                        -> Result<Vec<(usize, String)>> {
         let rate = self.rate;
         if track == MASTER {
-            let sending = |fx: &[EffectSpec]| fx.iter().any(|e| e.kind == "send");
-            let resend = sending(&self.master) || sending(&effects);
+            let was_sending = sending(&self.master);
             if let Some(s) = self.session.as_mut() {
                 // (a send to a bus that cannot be fed by the mix track:
                 // refused, nothing changed)
@@ -1222,77 +1292,53 @@ impl Engine {
             let limiter = effects::limiter_config(&self.master);
             let master_latency = self.master_latency;
             if let Some(s) = self.session.as_mut() {
+                s.mark_moved();
+                self.master.clone_from(&s.master);
                 s.follow_latency(master_latency);
                 s.mix_changes();
-                s.cmd(Command::Chain(MASTER, Box::new(chain)));
+                s.branching |= was_sending;
+                s.put_chains(vec![(MASTER, chain)])?;
                 s.cmd(Command::Limiter(limiter));
-                if resend {
-                    let routing = s.routing()?;
-                    s.cmd(Command::Routing(Box::new(routing.with_rings(s.cap))));
-                }
             }
             return Ok(missing);
         }
-        let s = self.session()?;
-        let tracks = s.tracks.len();
-        let sends = |fx: &[EffectSpec]| fx.iter().any(|e| e.kind == "send");
-        let chain;
-        let missing;
-        let sending;
-        if track >= tracks {
-            let Some(b) = s.buses.get_mut(track - tracks) else { bail!("no track {track}") };
-            chain = Chain::new(&effects, 2, rate);
-            missing = chain.missing.clone();
-            sending = sends(&b.spec.effects) || sends(&effects);
-            let old = std::mem::replace(&mut b.spec.effects, effects);
-            // (a send to a bus feeding this one: refused, nothing changed)
-            if let Err(e) = s.routing() {
-                s.buses[track - tracks].spec.effects = old;
-                return Err(e);
-            }
-            let b = &mut s.buses[track - tracks];
-            b.missing = missing.clone();
-            b.latency = chain.latency_bound();
-        } else {
-            let Some(t) = s.tracks.get_mut(track) else { bail!("no track {track}") };
-            let mut c = Chain::new(&effects, t.channels, rate);
-            c.window = t.spec.window;
-            chain = c;
-            missing = chain.missing.clone();
-            sending = sends(&t.spec.effects) || sends(&effects);
-            let old = std::mem::replace(&mut t.spec.effects, effects);
-            if let Err(e) = s.routing() {
-                s.tracks[track].spec.effects = old;
-                return Err(e);
-            }
-            let t = &mut s.tracks[track];
-            t.missing = missing.clone();
-            t.latency = chain.latency_bound();
-        }
+        let old = std::mem::replace(self.effects_of(track)?.0, effects);
         let master_latency = self.master_latency;
+        let s = self.session()?;
+        // (a send to a bus feeding this one: refused, nothing changed)
+        if let Err(e) = s.routing() {
+            *self.effects_of(track)?.0 = old;
+            return Err(e);
+        }
+        let tracks = s.tracks.len();
+        // What it moves, or no longer does: a pan there may need a chain for
+        // other channels
+        let anew = s.mark_moved();
+        let master_moved: Vec<bool> = s.master.iter().map(|e| e.moved).collect();
+        for (e, moved) in self.master.iter_mut().zip(master_moved) {
+            e.moved = moved;
+        }
         let s = self.session()?;
         // The buses' channels with this change (a track mono or stereo
         // now, a bus's own effects): a bus whose channels changed gets a
         // chain for them, this one first
         let channels = s.bus_channels()?;
-        let mut chain = chain;
-        if track >= tracks && channels[track - tracks] != chain.channels_in {
-            chain = Chain::new(&s.buses[track - tracks].spec.effects, channels[track - tracks],
-                               rate);
-        }
-        let others = s.rechannel(&channels, Some(track), rate);
+        let (chain, missing) = if track >= tracks {
+            let b = &mut s.buses[track - tracks];
+            let c = Chain::new(&b.spec.effects, channels[track - tracks], rate);
+            b.missing = c.missing.clone();
+            b.latency = c.latency_bound();
+            (c, b.missing.clone())
+        } else {
+            (s.track_chain(track, rate), s.tracks[track].missing.clone())
+        };
+        let mut others: Vec<_> = anew.iter().filter(|&&t| t < tracks && t != track)
+            .map(|&t| (t, s.track_chain(t, rate))).collect();
+        others.extend(s.rechannel(&channels, &anew, Some(track), rate));
         s.follow_latency(master_latency);
         s.mix_changes();
-        s.cmd(Command::Chain(track, Box::new(chain)));
-        for (node, c) in others {
-            s.cmd(Command::Chain(node, Box::new(c)));
-        }
-        if sending {
-            // (where its sends go changed with them; a routing for the
-            // mixer needs its delay lines, or every send falls silent)
-            let routing = s.routing()?;
-            s.cmd(Command::Routing(Box::new(routing.with_rings(s.cap))));
-        }
+        // (this one first; where its sends go changed with them)
+        s.put_chains([(track, chain)].into_iter().chain(others).collect())?;
         Ok(missing)
     }
 
@@ -1335,12 +1381,27 @@ impl Engine {
             self.send_limiter();
             return Ok(());
         }
+        if e.kind == "envelope-send" && param == effects::envelope_send::AHEAD {
+            // (the routing's: when things are computed)
+            if let Some(s) = self.session.as_mut() {
+                s.mix_changes();
+                s.rewire(Vec::new())?;
+            }
+            return Ok(());
+        }
+        // (following the wave or not: whether it adds up with others, the
+        // routing's too)
+        let rewire = e.kind == "envelope-send" && param == effects::envelope_send::FOLLOWS
+            && e.moves.iter().any(|m| m.together != 0);
         if self.channels_after(track, fx)? != before {
             return self.rebuild(track);
         }
         if let Some(s) = self.session.as_mut() {
             s.mix_changes();
             s.cmd(Command::Param(track, fx, param, value));
+            if rewire {
+                s.rewire(Vec::new())?;
+            }
         }
         Ok(())
     }
@@ -1380,6 +1441,33 @@ impl Engine {
             s.cmd(Command::Envelope(track, fx, param, envelope.map(Box::new)));
         }
         Ok(())
+    }
+
+    /// What an envelope send does now: the highest level it heard since last
+    /// read (a peak), how much it moves by; None if it moves nothing there is
+    pub fn envelope_send(&self, track: usize, fx: usize) -> Option<(f32, f32)> {
+        let s = self.session.as_ref()?;
+        let r = s.readings.get(&(track, fx)).or_else(|| {
+            // (it may move something in its own chain only)
+            let effects = if track == MASTER {
+                &self.master
+            } else if let Some(t) = s.tracks.get(track) {
+                &t.spec.effects
+            } else {
+                &s.buses.get(track - s.tracks.len())?.spec.effects
+            };
+            let e = effects.get(fx)?;
+            e.moves.iter().any(|m| effects::moved_within(effects, fx, m).is_some())
+                .then_some(&e.reading)
+        })?;
+        Some((Status::take(&r.level), f32::from_bits(r.movement.load(Ordering::Relaxed))))
+    }
+
+    /// The effect (track, index) whose movement by envelope sends was
+    /// stopped since last read, if any: moving it changed its latency
+    pub fn move_stopped(&self) -> Option<(usize, usize)> {
+        let at = &self.session.as_ref()?.status.move_stopped;
+        crate::mixer::unpack_nonfinite_at(at.swap(u64::MAX, Ordering::Relaxed))
     }
 
     /// Channels after a track's effect fx (a pan's value or automation
@@ -2020,8 +2108,12 @@ impl Engine {
     /// Its sends send nowhere: the track is measured alone.
     pub fn track_job(&self, track: usize, mut effects: Vec<EffectSpec>, range: (u64, u64))
                      -> Result<ExportJob> {
-        for e in &mut effects {
-            e.bus = None;
+        for k in 0..effects.len() {
+            // (what moves an effect of its own chain is part of its effects)
+            let mut moves = std::mem::take(&mut effects[k].moves);
+            moves.retain(|m| effects::moved_within(&effects, k, m).is_some());
+            let e = &mut effects[k];
+            (e.bus, e.moves, e.reading) = (None, moves, Default::default());
         }
         let Some(s) = &self.session else { bail!("no tracks") };
         let Some(t) = s.tracks.get(track) else { bail!("no track {track}") };
@@ -2037,17 +2129,17 @@ impl Engine {
     pub fn export_job(&self, range: Option<(u64, u64)>) -> Result<ExportJob> {
         let Some(s) = &self.session else { bail!("no tracks") };
         let tracks = s.tracks.iter()
-            .map(|t| JobTrack { path: t.spec.path.clone(), effects: t.spec.effects.clone(),
+            .map(|t| JobTrack { path: t.spec.path.clone(), effects: effects::unread(&t.spec.effects),
                                 mute: t.spec.mute, offset: t.spec.offset,
                                 window: t.spec.window, output: t.spec.output.clone(),
                                 live: t.spec.live })
             .collect();
         let buses = s.buses.iter()
-            .map(|b| ExportBus { effects: b.spec.effects.clone(), mute: b.spec.mute,
+            .map(|b| ExportBus { effects: effects::unread(&b.spec.effects), mute: b.spec.mute,
                                  output: b.spec.output.clone() })
             .collect();
         let (start, end) = range.unwrap_or((0, s.decoders.cache.layout.frames));
-        Ok(ExportJob { tracks, buses, solo: s.solo, master: self.master.clone(), rate: self.rate,
+        Ok(ExportJob { tracks, buses, solo: s.solo, master: effects::unread(&self.master), rate: self.rate,
                        start, end })
     }
 

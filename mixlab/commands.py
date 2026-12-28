@@ -47,6 +47,8 @@ class CommandRegistry:
             # Project commands
             Command("save", "Save the current project", self._cmd_save, "Project"),
             Command("save-as", "Save the project under a new file name", self._cmd_save_as, "Project"),
+            Command("project-name", "Change the project's name, which the header shows (its file "
+                    "keeps its own)", self._cmd_project_name, "Project"),
             Command("load", "Load a project file", self._cmd_load, "Project"),
             Command("reload-files", "Open the tracks' audio files again, after another program "
                     "changed them", self._cmd_reload_files, "Project"),
@@ -54,7 +56,9 @@ class CommandRegistry:
                     "and what exports use unless given their own (track files at other rates "
                     "are resampled)",
                     self._cmd_sample_rate, "Project"),
-            Command("default-ramp", "Set the default step automation ramp", self._cmd_default_ramp, "Automation"),
+            Command("default-ramps", "The project's default ramps: their length, and on which side "
+                    "of a marker automations and stretches have theirs",
+                    self._cmd_default_ramps, "Automation"),
             Command("scene-from-marker",
                     "Make a scene of the current marker's automations; they become its use until a marker",
                     lambda interface: automation_ui.scene_from_marker(interface), "Automation"),
@@ -153,7 +157,7 @@ class CommandRegistry:
 
         selector = GenericSelector(
             interface=interface, title=f"History ({len(history.steps)} change{'s' if len(history.steps) != 1 else ''})", get_items=items,
-            on_select=chosen, on_cancel=cancel, prompt="Filter: ")
+            on_select=chosen, on_cancel=cancel, prompt="Selection filter: ")
         interface.mode_manager.push_mode(selector)
         # (the selection on the state now)
         now = next((k for k, (_, v) in enumerate(rows) if v == str(history.position)), 0)
@@ -199,7 +203,7 @@ class CommandRegistry:
 
         interface.mode_manager.push_mode(GenericSelector(
             interface=interface, title="Record from", get_items=items, on_select=chosen,
-            on_cancel=cancel, prompt="Filter: "))
+            on_cancel=cancel, prompt="Selection filter: "))
 
     def _cmd_measure_latency(self, interface):
         interface.measure_latency()
@@ -262,6 +266,21 @@ class CommandRegistry:
         interface.prompt_text("Save project as", submit, initial=current, prompt="File: ",
                               validate=lambda t: None if t else "File name required")
 
+    def _cmd_project_name(self, interface: 'MixLabInterface'):
+        """The project's name"""
+        project = interface.project
+        if not project:
+            interface.notice("No project loaded")
+            return
+
+        def submit(text):
+            project.name = text.strip()
+            project.dirty = True
+            interface.status_message = f"Project named {project.name}"
+
+        interface.prompt_text("Name of the project", submit, initial=project.name, prompt="Name: ",
+                              validate=lambda t: None if t.strip() else "A name, please")
+
     def _cmd_load(self, interface: 'MixLabInterface'):
         """Load a project file"""
         from .file_utils import select_file_interactive
@@ -313,12 +332,14 @@ class CommandRegistry:
         if interface.controller.play():
             interface.status_message = "Playing" + interface.listening_note()
         else:
-            interface.notice("Cannot play (no tracks loaded?)" if not interface.controller.no_output
-                             else interface.controller.cannot_play())
+            interface.notice(interface.controller.cannot_play())
 
     def _cmd_pause(self, interface: 'MixLabInterface'):
-        interface.controller.pause()
-        interface.status_message = "Paused"
+        # (as Space: a passage repeated stays so)
+        interface.controller.pause(keep_repeat=True)
+        passage = interface.controller.repeating
+        interface.status_message = (
+            interface.mode_manager.global_hotkeys._repeat_text(passage) if passage else "Paused")
 
     def _cmd_stop(self, interface: 'MixLabInterface'):
         interface.controller.stop()
@@ -343,23 +364,13 @@ class CommandRegistry:
         """The project's rate (see choose_sample_rate)"""
         choose_sample_rate(interface)
 
-    def _cmd_default_ramp(self, interface: 'MixLabInterface'):
-        """Set the project's default step automation ramp"""
-        project = interface.project
-        if not project:
+    def _cmd_default_ramps(self, interface: 'MixLabInterface'):
+        """The project's default ramps (modes/ramps.py)"""
+        from .modes.ramps import DefaultRampsScreen
+        if not interface.project:
             interface.notice("No project loaded")
             return
-
-        def submit(text):
-            project.default_automation_step_ramp = float(text)
-            # (a change of its own, even with nothing automated)
-            project.dirty = True
-            interface.param_service.refresh_automations(project.everything_automated())
-            interface.status_message = f"Default step ramp set to {float(text):g}s"
-
-        interface.prompt_text("Default step automation ramp (seconds)", submit,
-                              initial=f"{project.default_automation_step_ramp:g}", prompt="Ramp: ",
-                              validate=_validate_non_negative, value=True)
+        interface.mode_manager.push_mode(DefaultRampsScreen(interface))
 
     def _cmd_help(self, interface: 'MixLabInterface'):
         interface.mode_manager._show_help()
@@ -406,7 +417,7 @@ class CommandRegistry:
         except RuntimeError as e:
             interface.notice(f"{e}: the files stay as they were")
             return
-        interface.status_message = "Audio files opened again"
+        interface.status_message = "Audio files opened again" + interface.missing_note()
 
     def _cmd_dump(self, interface: 'MixLabInterface'):
         """Describe what the engine plays (tracks, effects, cache) in the log"""
@@ -521,4 +532,4 @@ def choose_sample_rate(interface):
 
     interface.mode_manager.push_mode(GenericSelector(
         interface=interface, title="Sample rate", get_items=items, on_select=chosen,
-        on_cancel=cancel, prompt="Filter or type a rate: "))
+        on_cancel=cancel, prompt="Selection filter, or type a rate: "))

@@ -7,10 +7,10 @@ on the ones before it, but you can jump to the one you need.
 Most lessons use a demo song, "Go Go Go" by Nicki Bluhm & The
 Gramblers, recorded live with each instrument on its own track (lesson
 1 shows how to get it).  Lessons 12 to 14 use a recording of your own
-voice, made in lesson 12.
+voice, made in lesson 12, and lesson 21 uses another demo song.
 
-[USAGE.md](../../USAGE.md) lists every key and screen; these lessons
-show how they work together.
+The [manual](../manual/README.md) documents every feature and every key;
+these lessons show how they work together.
 
 ## Listening and mixing
 
@@ -54,10 +54,14 @@ show how they work together.
     recording beside the original, and the best of each.
 19. [Fixing a few seconds](19-fixing.md): a dip, a corrected note,
     between two markers placed by ear.
+20. [Making room for a sound](20-ducking.md): the bass lowered at each
+    stroke of the kick, the music under a voice.
+21. [Playing with oscillators](21-oscillators.md): tones, a vibrato, a
+    tremolo and a turning organ.
 
 ## Safety and help
 
-20. [When things go wrong](20-trouble.md): stop everything, undo,
+22. [When things go wrong](22-trouble.md): stop everything, undo,
     recover.
-21. [Mixing with an assistant](21-assistant.md): let an AI assistant
+23. [Mixing with an assistant](23-assistant.md): let an AI assistant
     work in your session.

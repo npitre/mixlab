@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use mixengine::effects::EffectSpec;
+use mixengine::effects::{EffectSpec, MoveSpec};
 use mixengine::engine::{BusSpec, Engine, TrackSpec};
 
 const CYCLE: usize = 1024;
@@ -213,5 +213,44 @@ fn stopping_with_a_live_track_leaves_only_the_input_heard() {
         let loud = stopped[10 * CYCLE..].iter().filter(|&&x| x != 0.0).count();
         assert_eq!(loud, 0, "send {send}, probe {probe}, solo {solo:?}: stopped, still heard: {:?}",
                    &stopped[10 * CYCLE..10 * CYCLE + 8]);
+    }
+}
+
+#[test]
+fn a_live_track_is_heard_as_soon_whatever_it_moves_or_sends() {
+    // An envelope send ahead of the sound, a send to a bus with a latency,
+    // on the track or on the bus it goes through: it is not heard later,
+    // stopped or playing.  A track from a file going there still is on time.
+    let dir = tmp_dir("live-moves");
+    let path = dir.join("music.wav");
+    write_wav24(&path, 1, 48000, 200_000, |_, _| 0);
+    let effect = |kind: &str, params: &[f32]| EffectSpec::new(kind, params);
+    let mut ahead = effect("envelope-send", &[0.0, -6.0, -40.0, -30.0, 20.0, 300.0, 500.0, 500.0]);
+    ahead.moves = vec![MoveSpec { effect: 1, param: 0, factor: 1.0, log: false, min: -60.0,
+                                  max: 24.0, together: 0 }];
+    let send = EffectSpec { bus: Some(1), ..effect("send", &[-200.0]) };
+    let heard = |on_track: Vec<EffectSpec>, on_bus: Vec<EffectSpec>, playing: bool| {
+        let mut e = Engine::new(48000, 64 << 20, 1.0, 2);
+        let mut live = TrackSpec::live();
+        live.effects = on_track;
+        live.output = Some(0).into();
+        let mut music = TrackSpec::new(&path);
+        music.effects = vec![EffectSpec { id: 1, ..effect("gain", &[0.0]) }];
+        let bus = |effects| BusSpec { effects, ..Default::default() };
+        e.set_tracks_and_buses(&[live, music], vec![bus(on_bus),
+                                                    bus(vec![effect("delay", &[3000.0])])]).unwrap();
+        e.start_input(None).unwrap();
+        if playing {
+            e.play().unwrap();
+        }
+        let out = run(&mut e, 0, 60, true);
+        lined_up(&out)
+    };
+    for playing in [false, true] {
+        let plain = heard(vec![], vec![], playing);
+        for fx in [ahead.clone(), send.clone()] {
+            assert_eq!(heard(vec![fx.clone()], vec![], playing), plain, "track, {}", fx.kind);
+            assert_eq!(heard(vec![], vec![fx.clone()], playing), plain, "bus, {}", fx.kind);
+        }
     }
 }

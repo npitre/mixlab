@@ -4,6 +4,8 @@
 """Linking parameters from the keyboard: Shift+L, and a whole track (the
 `:` list of the tracks view).  The groups themselves: links.py."""
 
+import math
+
 from . import links
 
 
@@ -14,6 +16,21 @@ def param_label(track, effect, param) -> str:
     return f"{track.name}: {effect.name}{inst} {param.name}"
 
 
+def formula_text(me, other) -> str:
+    """How a member's value follows from another's: "same", "offset -3"..."""
+    a = other.a / me.a
+    b = other.b - a * me.b
+    return links.describe_formula(round(a, 9), round(b, 9))
+
+
+def linked_line(project, param) -> str:
+    """linked_text, short when there are many: "linked with 5 others\""""
+    group = links.group_of(project, param)
+    if group is None or len(group.members) == 2:
+        return linked_text(project, param) or ""
+    return f"linked with {len(group.members) - 1} others"
+
+
 def linked_text(project, param):
     """"linked with Vocal Keys clean: Pan right-%" (and others), or None"""
     group = links.group_of(project, param)
@@ -22,10 +39,7 @@ def linked_text(project, param):
     me = group.member(param)
     parts = []
     for m in group.others(param):
-        # (the other's value from this one's: y = a x + b)
-        a = m.a / me.a
-        b = m.b - a * me.b
-        formula = links.describe_formula(round(a, 9), round(b, 9))
+        formula = formula_text(me, m)
         parts.append(param_label(m.track, m.effect, m.param)
                      + ("" if formula == "same" else f" ({formula})"))
     return "linked with " + ", ".join(parts)
@@ -33,7 +47,7 @@ def linked_text(project, param):
 
 def _value_text(effect, param, value) -> str:
     from .effects import format_value
-    return format_value(effect.effect_id, param.name, value)
+    return format_value(effect.effect_id, param.name, value, effect)
 
 
 def _differs(project, here, there, a, b) -> bool:
@@ -81,7 +95,7 @@ def _choose(ui, title, rows, on_chosen, on_cancel_text):
 
     ui.mode_manager.push_mode(GenericSelector(interface=ui, title=title, get_items=items,
                                               on_select=chosen, on_cancel=cancel,
-                                              prompt="Filter: "))
+                                              prompt="Selection filter: "))
 
 
 def _ask_whose(ui, here_name, there_name, here_loses, there_loses, then):
@@ -93,13 +107,31 @@ def _ask_whose(ui, here_name, there_name, here_loses, there_loses, then):
 
 
 def link_current(ui) -> bool:
-    """Shift+L: link the current parameter with another (or unlink it)"""
+    """Shift+L: link the current parameter with another; linked already,
+    the screen of what it is linked with (modes/linked.py)"""
     from .automation_ui import current_param
-    selected = current_param(ui)
-    if not selected:
+    from .modes.linked import LinkedMode
+    from .modes.effect import ParamAdjustMode
+    here = current_param(ui)
+    if not here:
         return True
+    mode = ui.mode_manager.current_mode
+    if isinstance(mode, ParamAdjustMode):
+        # (the value adjusted is kept: put back by ESC after this, it would
+        # leave what was linked or unlinked meanwhile behind)
+        if not mode._take_typed():
+            return True
+        mode._leave(keep=True)
+    if links.group_of(ui.project, here[2]) is not None \
+            and not isinstance(ui.mode_manager.current_mode, LinkedMode):
+        ui.mode_manager.push_mode(LinkedMode(ui, here[2]))
+        return True
+    return choose_link(ui, here)
+
+
+def choose_link(ui, here) -> bool:
+    """What to link a parameter (track, effect, param) with, from a list"""
     project = ui.project
-    here = selected
     track, effect, param = here
     name = param_label(*here)
     group = links.group_of(project, param)
@@ -107,7 +139,8 @@ def link_current(ui) -> bool:
     for t in project.all_tracks():
         for e in t.effects:
             for p in e.parameters:
-                if p is param or (group is not None and group.member(p)):
+                if p is param or (group is not None and group.member(p)) \
+                        or links.automatable(e, p) != links.automatable(effect, param):
                     continue
                 other = links.group_of(project, p)
                 label = f"{param_label(t, e, p)} = {_value_text(e, p, p._base_value)}"
@@ -115,18 +148,9 @@ def link_current(ui) -> bool:
                     label += " (linked to others)"
                 row = (label, (t, e, p))
                 (same if (e.effect_id, p.name) == (effect.effect_id, param.name) else rest).append(row)
-    rows = []
-    if group is not None:
-        rows.append((f"Unlink this one ({linked_text(project, param)}; it keeps its values)",
-                     "unlink"))
-    rows += same + rest
+    rows = same + rest
 
-    def chosen(value):
-        if value == "unlink":
-            links.unlink(project, param)
-            ui.status_message = f"{name} unlinked: it keeps its values"
-            return
-        there = value
+    def chosen(there):
         if group is not None and links.group_of(project, there[2]) is not None:
             ui.notice(f"{name} is {linked_text(project, param)}; {param_label(*there)} is "
                       f"{linked_text(project, there[2])}. Unlink one first")
@@ -137,9 +161,27 @@ def link_current(ui) -> bool:
     return True
 
 
-def ask_formula(ui, here, there):
-    """How the other's value follows from this one's, then link"""
+def relate(ui, here, there):
+    """How there follows here, both in a group, chosen again"""
+    def then(ui, here, there, a, b):
+        group = links.group_of(ui.project, here[2])
+        if group is None or group.member(there[2]) is None:
+            ui.notice("They are linked no more")
+            return
+        links.relate(ui.project, here[2], there[2], a, b)
+        _refresh(ui, links.group_of(ui.project, here[2]))
+        ui.controller.apply_moves()
+        how = formula_text(group.member(here[2]), group.member(there[2]))
+        ui.status_message = (f"{param_label(*there)}: {'same value' if how == 'same' else how} "
+                             f"(from {param_label(*here)})")
+    ask_formula(ui, here, there, then, "Unchanged")
+
+
+def ask_formula(ui, here, there, then=None, cancelled="Not linked"):
+    """How the other's value follows from this one's, then link (or
+    then(ui, here, there, a, b))"""
     from .links import param_range
+    then = then or finish
     rows = [("Same value", (1.0, 0.0))]
     lo, hi = param_range(*there[1:])
     hlo, hhi = param_range(*here[1:])
@@ -151,31 +193,31 @@ def ask_formula(ui, here, there):
 
     def number_or_none(text):
         try:
-            return float(text.replace(",", "."))
+            number = float(text.strip().rstrip(",").replace(",", "."))
         except ValueError:
             return None
+        return number if math.isfinite(number) else None
 
     def chosen(value):
         if value == "offset":
             ui.prompt_text(f"Offset of {param_label(*there)} from {param_label(*here)}",
-                           lambda t: finish(ui, here, there, 1.0, number_or_none(t)),
+                           lambda t: then(ui, here, there, 1.0, number_or_none(t)),
                            prompt="Offset: ",
                            validate=lambda t: None if number_or_none(t) is not None else "A number")
         elif value == "custom":
             def parse(text):
-                parts = text.replace(",", " ").split()
-                try:
-                    a, b = (float(parts[0]), float(parts[1]) if len(parts) > 1 else 0.0)
-                except (ValueError, IndexError):
+                # ("1.5 3", "1,5 3", "1.5, 3")
+                numbers = [number_or_none(part) for part in text.split()]
+                if not 1 <= len(numbers) <= 2 or None in numbers or numbers[0] == 0:
                     return None
-                return (a, b) if a != 0 else None
+                return numbers[0], numbers[1] if len(numbers) > 1 else 0.0
             ui.prompt_text(f"{param_label(*there)} = a × {param_label(*here)} + b: a and b",
-                           lambda t: finish(ui, here, there, *parse(t)), prompt="a b: ",
+                           lambda t: then(ui, here, there, *parse(t)), prompt="a b: ",
                            validate=lambda t: None if parse(t) else "Two numbers, a not 0 (1 3: plus 3)")
         else:
-            finish(ui, here, there, *value)
+            then(ui, here, there, *value)
 
-    _choose(ui, f"{param_label(*there)} from {param_label(*here)}", rows, chosen, "Not linked")
+    _choose(ui, f"{param_label(*there)} from {param_label(*here)}", rows, chosen, cancelled)
 
 
 def finish(ui, here, there, a, b):
@@ -190,6 +232,7 @@ def finish(ui, here, there, a, b):
             ui.notice(str(e))
             return
         _refresh(ui, group)
+        ui.controller.apply_moves()
         ui.status_message = f"{hn} {linked_text(project, here[2])}"
 
     if _differs(project, here, there, a, b):
@@ -227,6 +270,7 @@ def link_track(ui, track) -> bool:
         def do(keep_here):
             for here, there in todo:
                 _refresh(ui, links.link(project, here, there, 1.0, 0.0, keep_here))
+            ui.controller.apply_moves()
             text = f"{track.name} linked with {other.name}: {len(todo)} parameters"
             if skipped:
                 text += f"; not linked (linked to others already): {', '.join(skipped)}"

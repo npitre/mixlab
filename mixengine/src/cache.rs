@@ -869,7 +869,7 @@ pub fn run_job(cache: &Cache, job: &mut Job) -> Result<()> {
         d[got..].fill(0.0);
     }
     // (pure silence: the shared zero page instead, see Sched::finish)
-    job.silent = dest.iter().all(|d| d.iter().all(|&v| v == 0.0));
+    job.silent = dest.iter().all(|d| crate::dsp::silent(d));
     result
 }
 

@@ -59,7 +59,7 @@ class GlobalHotkeyHandler:
             KeyBinding('tab', lambda k: self._next_marker(), "Next marker", "Time"),
             KeyBinding('s-tab', lambda k: self._prev_marker(), "Previous marker", "Time"),
         ] + markers + [
-            KeyBinding('g', lambda k: self._goto(), "Go to a marker number or a time", "Time"),
+            KeyBinding('g', lambda k: self._goto(), "Go to a marker or a time, typed or chosen in the list", "Time"),
             KeyBinding('r', lambda k: self._toggle_repeat(),
                        "Repeat the passage just heard, over and over (again: play on); "
                        "the time keys move it", "Repeat"),
@@ -81,6 +81,10 @@ class GlobalHotkeyHandler:
             KeyBinding('R', lambda k: self.interface.record_toggle(),
                        "Record a take from here: a new track with the current track's effects, "
                        "volume, pan and output; again or Space: stop", "Playback"),
+            KeyBinding('P', lambda k: self._punch(),
+                       "Punch in: record the passage from the marker reached to the next again, "
+                       "in place, from 4 s before; Space or Shift+R stops; again meanwhile: "
+                       "start over", "Playback"),
             KeyBinding('c-@', lambda k: self.interface.panic(),
                        "Stop everything at once: playback, recording, monitoring (a howl); the "
                        "probe, a repeat, playing backward and a changed speed end too",
@@ -104,7 +108,8 @@ class GlobalHotkeyHandler:
             KeyBinding('A', lambda k: self._automate(), "Automate: the parameter adjusted or selected (else the volume or pan last changed) takes this value from the current marker", "Automation"),
             KeyBinding('L', lambda k: self._link_current(),
                        "Link the parameter adjusted or selected (else the volume or pan last changed) "
-                       "with others: they move together (again: unlink it)", "Automation"),
+                       "with others: they move together (linked: the list of them, to change or "
+                       "unlink)", "Automation"),
             KeyBinding('X', lambda k: automation_ui.remove_value(self.interface) or True, "Remove the value where edits go (Shift+E): the automation at its marker, a stretch's or a scene's", "Automation"),
             KeyBinding('U', lambda k: automation_ui.stretch(self.interface), "Stretch: the parameter adjusted or selected takes this value from the current marker until a marker", "Automation"),
             KeyBinding('S', lambda k: automation_ui.apply_scene(self.interface), "Apply a scene from the current marker until a marker (or a new one)", "Automation"),
@@ -128,7 +133,11 @@ class GlobalHotkeyHandler:
         controller = self.interface.controller
         if controller.repeating:
             start, end = controller.repeating
-            return self._repeat(start + delta, end + delta)
+            self._repeat(start + delta, end + delta)
+            if controller.repeating:
+                # (gone there, as a seek does: see punch._again_there)
+                controller.sought = controller.repeating[0]
+            return True
         length = controller.get_length()
         position = max(0.0, controller.current_position + delta)
         if length:
@@ -266,8 +275,25 @@ class GlobalHotkeyHandler:
         return True
 
     def _goto(self) -> bool:
-        from .modes.marker import GotoMarkerMode
-        self.interface.mode_manager.push_mode(GotoMarkerMode(self.interface))
+        """g: to a marker or a time, typed or chosen in the list"""
+        from .interface import format_time
+        from .widgets.place import PlaceSelector
+        ui = self.interface
+        if not ui.project:
+            ui.notice("No project loaded")
+            return True
+
+        def go(place):
+            if place in ui.project.markers:
+                ui._jump_to_marker(place)
+                return
+            ui.controller.seek(place.time)
+            ui.status_message = f"Seeked to {format_time(place.time)}"
+
+        def cancelled():
+            ui.status_message = "Go to cancelled"
+        ui.mode_manager.push_mode(PlaceSelector(ui, "Go to", go, cancelled,
+                                                current=ui.current_marker()))
         return True
 
     def _switch_view(self, delta: int) -> bool:
@@ -304,6 +330,11 @@ class GlobalHotkeyHandler:
             return binding.handler(key) is not False
         return False
 
+    def _punch(self) -> bool:
+        from .punch import toggle
+        toggle(self.interface)
+        return True
+
     def _toggle_playback(self) -> bool:
         """Toggle play/pause"""
         if not self.interface.controller:
@@ -329,11 +360,7 @@ class GlobalHotkeyHandler:
                                              if controller.repeating else "Playing...")
                                             + self.interface.listening_note())
             else:
-                project = self.interface.project
-                self.interface.notice(
-                    "Nothing to play yet: a adds a track, Shift+R records one"
-                    if project is None or not project.tracks
-                    else controller.cannot_play())
+                self.interface.notice(controller.cannot_play())
         return True
 
     def _mute_current_track(self) -> bool:

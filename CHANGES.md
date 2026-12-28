@@ -2,6 +2,27 @@
 
 Newest first.
 
+## 1.4
+
+- **Punch-in:** Shift+P records a passage of a track again, in place,
+  between two markers, as many times as it takes.
+- Rework comping screen to make it more convivial.
+- **Ducking:** `:duck` lowers a track or a bus while another one is heard:
+  the music under a voice, the bass at each stroke of the kick.  More
+  generally, `:envelope-send` moves any parameter with the loudness of a
+  sound.  [Lesson 20](docs/howto/20-ducking.md) shows how.
+- **Sidechains:** `:send` can go to the sidechain input of a plugin: a
+  compressor on the music that listens to the voice, for instance.
+- **Oscillator:** a new builtin effect that makes a sound of its own.  A
+  slow one can move a volume (tremolo) or a pan, through an envelope send:
+  see [lesson 21](docs/howto/21-oscillators.md).
+- A project whose audio files are missing opens, the tracks that play them
+  silent: another file can be chosen for them.
+- **A manual:** [docs/manual](docs/manual/README.md) documents every
+  feature, key and command.
+- Less processor time where an Amplitude at 0 silences a track: the effects
+  after it rest.
+
 ## 1.3
 
 - Exporting is faster, by a third for a concert of 2 h 36, and five times

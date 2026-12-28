@@ -8,89 +8,7 @@ from .top import TopView
 from typing import List
 from .. import automation_ui
 from .tuning import LoopTuning
-from ..screen import LineEdit, Page, Region, View, styled
-
-
-class GotoMarkerMode(Mode):
-    """Go to a marker by number ("12"), or to a time ("1:05:30", "2:10")
-
-    Key bindings:
-    - digits, ":" and ".": type the marker number or the time
-    - Backspace: erase
-    - Enter: go
-    - ESC (or any other key): cancel
-    """
-
-    def __init__(self, interface):
-        super().__init__(interface)
-        self.name = "Go To"
-
-        self.marker_input = LineEdit()
-
-    def get_key_bindings(self) -> List[KeyBinding]:
-        """Return key bindings for goto marker mode"""
-        return [
-            KeyBinding('<numbers>', lambda k: self._type(k), "Type the marker number or the time", "Input"),
-            KeyBinding(':', lambda k: self._type(k), "Separate hours, minutes and seconds", "Input"),
-            KeyBinding('.', lambda k: self._type(k), "Decimal point (seconds)", "Input"),
-            KeyBinding('backspace', lambda k: self._erase(), "Erase", "Input"),
-            KeyBinding('escape', lambda k: self._cancel(), "Cancel", "Navigation"),
-            KeyBinding('enter', lambda k: self._execute() if self.marker_input.text else self._cancel(), "Go", "Input"),
-            KeyBinding('<any>', lambda k: self._cancel(), "(any other key cancels)", "Internal"),
-        ]
-
-    def _type(self, key: str) -> bool:
-        self.marker_input.set(self.marker_input.text + key)
-        return True
-
-    def _erase(self) -> bool:
-        self.marker_input.set(self.marker_input.text[:-1])
-        return True
-
-    def _execute(self):
-        """Go to the typed marker or time"""
-        text = self.marker_input.text.strip()
-        # Pop back first: the jump sets the status message
-        self.interface.mode_manager.pop_mode()
-        if not self.interface.project:
-            self.interface.notice("No project loaded")
-            return
-        if ':' in text:
-            from ..commands import parse_time
-            from ..interface import format_time
-            seconds = parse_time(text)
-            if seconds is None:
-                self.interface.notice(f"Invalid time: {text}")
-                return
-            self.interface.controller.seek(seconds)
-            self.interface.status_message = f"Seeked to {format_time(seconds)}"
-            return
-        try:
-            marker_num = int(text)
-        except ValueError:
-            self.interface.notice(f"Invalid marker number: {text}")
-            return
-        marker = self.interface.project.get_marker(marker_num)
-        if marker:
-            self.interface._jump_to_marker(marker)
-        else:
-            self.interface.notice(f"Marker {marker_num} not found")
-
-    def _cancel(self):
-        """Cancel goto mode (said once the screen below is back: it says
-        its own as it comes back)"""
-        self.interface.mode_manager.pop_mode()
-        self.interface.status_message = "Go to cancelled"
-
-    def view(self):
-        line, at = self.marker_input.line("go to ")
-        return View([Region([styled('', "Go to a marker number (12) or a time (1:05:30, "
-                                        "2:10), then Enter:"), [], line], (2, at))])
-
-    def on_enter(self):
-        self.interface.status_message = "Go to: marker number or time, Enter to go, ESC to cancel"
-
-        self.marker_input.set("")
+from ..screen import Page
 
 
 class QuickKeyMode(Mode):
@@ -413,9 +331,9 @@ class MarkerScreen(Mode):
       the line under it) type its duration
     - h: move the marker here (the current position), with its automations
     - f: fine-tune by ear
-    - on an automation: t type (step before its marker, step after,
-      envelope), c copy to other tracks, d d remove
-    - on a stretch's ramp: i inner, o outer
+    - on an automation: t type (step on the default side, before its
+      marker, after it, envelope), c copy to other tracks, d d remove
+    - on a stretch's ramp: i inner, o outer (again: the default side)
     - on a stretch or its value: d d remove
     - Left/ESC: back to the markers
     """
@@ -444,9 +362,12 @@ class MarkerScreen(Mode):
             KeyBinding('b', lambda k: quick_key(self.interface, self.marker),
                        "Quick key: a digit that jumps to the marker", "Actions"),
             KeyBinding('t', lambda k: self._toggle_type(),
-                       "The automation's type: step before its marker, step after, envelope", "Automation"),
-            KeyBinding('i', lambda k: self._ramp_side("inner"), "The stretch's ramp inside it", "Automation"),
-            KeyBinding('o', lambda k: self._ramp_side("outer"), "The stretch's ramp outside it", "Automation"),
+                       "The automation's type: step on the default side, before its marker, after it, "
+                       "envelope", "Automation"),
+            KeyBinding('i', lambda k: self._ramp_side("inner"),
+                       "The stretch's ramp inside it (again: the default side)", "Automation"),
+            KeyBinding('o', lambda k: self._ramp_side("outer"),
+                       "The stretch's ramp outside it (again: the default side)", "Automation"),
             KeyBinding('c', lambda k: self._copy(), "Copy the automation to other tracks", "Automation"),
             KeyBinding('d', lambda k: self._delete(), "Remove the automation, the stretch or its value (press twice)", "Automation"),
             KeyBinding('left', lambda k: self._exit(), "Back to the markers", "Navigation"),
@@ -528,10 +449,17 @@ class MarkerScreen(Mode):
             return "envelope"
         project = self.interface.project
         side = auto.side or project.point_side
-        if auto.ramp_duration is None:
-            return (f"step {project.default_automation_step_ramp:g}s {side}"
-                    + ("" if short else " (default)"))
-        return f"step {auto.ramp_duration:g}s {side}"
+        length = auto.ramp_duration
+        if length is None:
+            length = project.default_automation_step_ramp
+        note = ""
+        if auto.ramp_duration is None and auto.side is None:
+            note = " (default)"
+        elif auto.ramp_duration is None:
+            note = " (duration: default)"
+        elif auto.side is None:
+            note = " (side: default)"
+        return f"step {length:g}s {side}" + ("" if short else note)
 
     def _step_text(self, auto) -> str:
         """"Ramp 0.5s" (a step automation's: the time its step takes;
@@ -546,9 +474,8 @@ class MarkerScreen(Mode):
                 f"{self._format(auto, auto.value)}, {self._type_label(auto)}")
 
     def _format(self, auto, value) -> str:
-        from ..effects import effect_info
-        info = effect_info(auto.effect.effect_id)
-        param = info.param(auto.parameter.name) if info else None
+        from ..effects import param_info
+        param = param_info(auto.effect, auto.parameter.name)
         return param.format(value) if param else f"{value:g}"
 
     def _stretch_name(self, stretch) -> str:
@@ -686,9 +613,8 @@ class MarkerScreen(Mode):
         return True
 
     def _info(self, auto):
-        from ..effects import effect_info
-        info = effect_info(auto.effect.effect_id)
-        return info.param(auto.parameter.name) if info else None
+        from ..effects import param_info
+        return param_info(auto.effect, auto.parameter.name)
 
     def _adjust(self) -> bool:
         """An automation's or a stretch's value: the adjust screen"""
@@ -706,13 +632,15 @@ class MarkerScreen(Mode):
         return True
 
     def _toggle_type(self) -> bool:
-        """Step before its marker -> step after -> envelope -> step before"""
+        """Step on the default side -> before its marker -> after it ->
+        envelope -> the default side"""
         auto = self._selected()
         if auto:
-            side = auto.side or self.interface.project.point_side
             if auto.type != "step":
-                auto.type, auto.side = "step", "before"
-            elif side == "before":
+                auto.type, auto.side = "step", None
+            elif auto.side is None:
+                auto.side = "before"
+            elif auto.side == "before":
                 auto.side = "after"
             else:
                 auto.type = "envelope"
@@ -758,7 +686,9 @@ class MarkerScreen(Mode):
             self.interface.status_message = "Select a stretch's entry or exit ramp first"
             return True
         stretch, which = row[1], row[0]
-        setattr(stretch, which, Ramp(side, getattr(stretch, which).duration))
+        own = getattr(stretch, which)
+        # (the side it has already: the scene's or the default again)
+        setattr(stretch, which, Ramp(None if own.side == side else side, own.duration))
         self._stretch_changed(stretch, self._ramp_text(stretch, which))
         return True
 
@@ -873,7 +803,7 @@ class MarkerScreen(Mode):
             interface=self.interface,
             title=f"Copy {auto.parameter.name}={auto.value:g}, {self._type_label(auto)}, at marker "
                   f"{self.marker.number} to",
-            get_items=get_items, on_select=on_select, on_cancel=on_cancel, prompt="Filter: "))
+            get_items=get_items, on_select=on_select, on_cancel=on_cancel, prompt="Selection filter: "))
         return True
 
     def _exit(self) -> bool:
@@ -937,7 +867,7 @@ class MarkerScreen(Mode):
         page.line("Enter edit, h move here, f fine-tune, b quick key, Left back")
         page.line("automation: Enter adjust, t type, c copy, d d remove; stretch: Enter its end, "
                   "d d remove")
-        page.line("ramp: Enter its duration, i/o inner/outer; value: Enter adjust, d d remove; "
+        page.line("ramp: Enter its duration, i/o inner/outer (again: default); value: Enter adjust, d d remove; "
                   "Shift+U a stretch, Shift+S a scene (from the marker played, not necessarily this one)")
         # (a long row goes on below: none is cut)
         return page.view(wrap=True)

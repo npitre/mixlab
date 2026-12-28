@@ -9,16 +9,21 @@ tests/test_project_format.py checks against what save writes.  A change
 to what the file holds goes there too.
 """
 
+import datetime
+import functools
 import itertools
+import math
 import os
 import shutil
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 import yaml
 
 from .effects import canonical_id
 from .layers import POINT_SIDES, LayerValue, Ramp, Scene, Stretch
 
+
+UNTITLED = "Untitled"       # a project's name until it has one
 
 # Custom list class that hints to YAML to use flow style (inline: [1, 2, 3])
 def backups(path: Path) -> List[Tuple[int, Path]]:
@@ -103,9 +108,9 @@ class EffectParameter:
 
 # An effect's on/off (see Effect.on_parameter): its last parameter
 ON = "On"
-# Effects without one: a fade, a send and the master limiter have their
-# own ways (a send its level), a track's own volume and pan are always on
-NOT_SWITCHED = ("limiter", "send", "fade-in", "fade-out")
+# Effects without one: a fade, the sends and the master limiter have their
+# own ways (a send its level, an envelope send its Depth), a track's own volume and pan are always on
+NOT_SWITCHED = ("limiter", "send", "envelope-send", "fade-in", "fade-out")
 
 
 class Effect:
@@ -121,8 +126,19 @@ class Effect:
         self.enabled = True
         self.is_builtin = is_builtin  # True for volume/pan effects (non-deletable)
         # A send (effect_id "send"): the track_id of the bus it sends
-        # a copy of what it gets to (see Project.set_send)
+        # a copy of what it gets to (see Project.set_send); to an effect's
+        # sidechain input instead: `moves`, that effect and None
+        # (sidechains.py)
         self.target_id: Optional[int] = None
+        # An envelope send (effect_id "envelope-send"): the effect and the
+        # parameter it moves, and those linked to that one that it does not
+        # (envelope_sends.py); as the file names them, until found
+        self.moves: Optional[Tuple['Effect', 'EffectParameter']] = None
+        self.not_moved: List[Tuple['Effect', 'EffectParameter']] = []
+        self.target_data: Optional[tuple] = None
+        # ... and the unit its Depth was set in, as (unit,); None: not known
+        # to be any (a new one, given its target next)
+        self.depth_unit: Optional[tuple] = None
         # A fade: its time and length (seconds) as last given to the
         # engine (fades.envelope), to know where a piece's cut was when its
         # length changes (pieces.keep_cut)
@@ -200,6 +216,11 @@ class Effect:
         bus = data.get('bus')
         if effect.is_send and isinstance(bus, int) and not isinstance(bus, bool):
             effect.target_id = bus
+        if effect.is_send and data.get('sidechain') is not None:
+            effect.target_data = (data['sidechain'], [])
+        if effect.effect_id == 'envelope-send' and data.get('target') is not None:
+            left = data.get('not_moved')
+            effect.target_data = (data['target'], left if isinstance(left, list) else [])
         for param_data in data.get('parameters', []):
             param = EffectParameter.from_dict(param_data)
             effect.parameters.append(param)
@@ -265,8 +286,7 @@ class Marker:
         self._automation_data: List[dict] = []  # Raw YAML automation data (converted to Automation objects during load)
         self._stretch_data: List[dict] = []  # Raw YAML stretches starting here (see Project.load)
 
-    def to_dict(self, project_default_ramp: float = 0.2, point_side: str = "after",
-                skip=frozenset()):
+    def to_dict(self, skip=frozenset()):
         """Serialize to dict for YAML with hierarchical type/ramp defaults
 
         Implements hierarchical defaults to minimize repetition:
@@ -277,10 +297,10 @@ class Marker:
         Instance numbering: if multiple tracks share a name OR multiple effects
         share an ID, ALL instances get numbered (starting from 0).
 
+        A step's ramp and side are written if they are its own, even when
+        the same as the project's defaults: it does not follow those.
+
         Args:
-            project_default_ramp: Project's default automation ramp duration
-            point_side: Project's default side of step ramps ("side" is
-                written where an automation's differs)
             skip: parameters whose automations are not written (linked
                 parameters but one of each group: links.py)
         """
@@ -306,8 +326,8 @@ class Marker:
                 if id(auto) in written:
                     continue  # Already processed
 
-                auto_ramp = auto.ramp_duration if auto.ramp_duration is not None else project_default_ramp
-                auto_side = auto.side or point_side
+                # (None: the project's defaults)
+                auto_ramp, auto_side = auto.ramp_duration, auto.side
                 auto_inst = auto.track.instance_of(auto.effect)
 
                 # Find all identical automations on other tracks
@@ -324,15 +344,13 @@ class Marker:
                         continue  # Same track
 
                     # Check if identical
-                    other_ramp = (other_auto.ramp_duration if other_auto.ramp_duration is not None
-                                  else project_default_ramp)
                     if (other_auto.effect.effect_id == auto.effect.effect_id and
                         other_auto.track.instance_of(other_auto.effect) == auto_inst and
                         other_auto.parameter.name == auto.parameter.name and
                         other_auto.value == auto.value and
                         other_auto.type == auto.type and
-                        (other_auto.side or point_side) == auto_side and
-                        other_ramp == auto_ramp):
+                        other_auto.side == auto_side and
+                        other_auto.ramp_duration == auto_ramp):
                         # Identical automation!
                         matching_track_ids.append(other_auto.track.track_id)
                         written.add(id(other_auto))
@@ -377,9 +395,9 @@ class Marker:
                 # Set track-level defaults if applicable
                 if track_default_type:
                     track_dict['type'] = track_default_type
-                if track_default_ramp is not None and track_default_ramp != project_default_ramp:
+                if track_default_ramp is not None:
                     track_dict['ramp_period'] = track_default_ramp
-                if track_side is not None and track_side != point_side:
+                if track_side is not None:
                     track_dict['side'] = track_side
 
                 # Serialize effects
@@ -402,7 +420,7 @@ class Marker:
                     # Set effect-level defaults if different from track defaults
                     if effect_default_type and effect_default_type != track_default_type:
                         effect_dict['type'] = effect_default_type
-                    if effect_default_ramp is not None and effect_default_ramp != track_default_ramp and effect_default_ramp != project_default_ramp:
+                    if effect_default_ramp is not None and effect_default_ramp != track_default_ramp:
                         effect_dict['ramp_period'] = effect_default_ramp
 
                     # Serialize parameters with overrides
@@ -415,10 +433,10 @@ class Marker:
                         # Check if param needs overrides
                         needs_type_override = type_ != effective_type if effective_type else type_ != "step"
                         needs_ramp_override = (type_ == "step" and ramp is not None and
-                                             ramp != (effective_ramp if effective_ramp is not None else project_default_ramp))
+                                             ramp != effective_ramp)
 
                         needs_side_override = (type_ == "step" and track_side is None
-                                               and side != point_side)
+                                               and side is not None)
 
                         if needs_type_override or needs_ramp_override or needs_side_override:
                             # Param-level override: use dict format
@@ -462,6 +480,13 @@ class Marker:
 # A track's or bus's output_device for the system default (see
 # Track.output_device; the mix track's is None)
 SYSTEM_DEFAULT = ""
+
+
+def new_take(file: str, offset: float) -> dict:
+    """A take just recorded, for its track's list (Track.takes): its file,
+    its time in the project, and when it was"""
+    now = datetime.datetime.now().astimezone()
+    return {'file': file, 'offset': offset, 'recorded': now.isoformat(timespec='seconds')}
 
 
 def stem_name_ok(name: str) -> bool:
@@ -529,7 +554,8 @@ class Track:
         # Or a stem: written to a file of its own when exporting (this
         # name beside the export's file), not in the mix
         self.output_stem: Optional[str] = None
-        # Or nowhere (a bus the mix track sends to, its device to choose)
+        # Or nowhere (a bus the mix track sends to, its device to choose;
+        # one whose envelope only is of use: envelope_sends.py)
         self.output_nowhere = False
         self.mute = False
         self.solo = False
@@ -792,7 +818,8 @@ class Track:
         return data
 
     def _takes_data(self) -> list:
-        return [{'file': t['file'], 'offset': round(t['offset'], 6)} for t in self.takes]
+        return [{'file': t['file'], 'offset': round(t['offset'], 6),
+                 **({'recorded': t['recorded']} if t.get('recorded') else {})} for t in self.takes]
 
     @classmethod
     def from_dict(cls, data, restoring: bool = False):
@@ -848,7 +875,11 @@ class Track:
         for take in data.get('takes') or []:
             if isinstance(take, dict) and isinstance(take.get('file'), str) \
                     and isinstance(take.get('offset', 0.0), (int, float)):
-                track.takes.append({'file': take['file'], 'offset': float(take.get('offset', 0.0))})
+                kept = {'file': take['file'], 'offset': float(take.get('offset', 0.0))}
+                # (written without quotes, YAML reads it as a date)
+                if isinstance(take.get('recorded'), (str, datetime.datetime)):
+                    kept['recorded'] = str(take['recorded'])
+                track.takes.append(kept)
         # (solo is a listening state: never loaded, even from older files)
 
         # Load effects
@@ -869,13 +900,20 @@ EXPORT_FORMATS = ("flac", "wav", "mp3", "opus")
 EXPORT_EXTENSIONS = {"flac": ".flac", "wav": ".wav", "mp3": ".mp3", "opus": ".opus"}
 
 
+class Moment:
+    """A time, where a marker could be: an end of what is exported"""
+
+    def __init__(self, time: float):
+        self.time = time
+
+
 class ExportSettings:
     """How the mix is exported: the export screen's settings, kept in the
     project (its file's export section)"""
 
     def __init__(self):
-        self.start: Optional[Marker] = None    # None: the project's start
-        self.end: Optional[Marker] = None      # None: its end
+        self.start: Union[Marker, Moment, None] = None     # None: the project's start
+        self.end: Union[Marker, Moment, None] = None       # None: its end
         self.format = "flac"
         self.bits = 24                         # FLAC and WAV (WAV: 32, float, too)
         self.dither = True                     # (at 16 bits)
@@ -890,10 +928,11 @@ class ExportSettings:
     def to_dict(self) -> dict:
         data = {'format': self.format, 'bits': self.bits, 'dither': self.dither,
                 'flac_level': self.flac_level, 'mp3': self.mp3, 'opus': self.opus}
-        if self.start is not None:
-            data['start'] = self.start.number
-        if self.end is not None:
-            data['end'] = self.end.number
+        for key, place in (('start', self.start), ('end', self.end)):
+            if isinstance(place, Moment):
+                data[f'{key}_time'] = round(place.time, 6)
+            elif place is not None:
+                data[key] = place.number
         if self.file:
             data['file'] = self.file
         if self.rate is not None:
@@ -922,8 +961,12 @@ class ExportSettings:
         opus = data.get('opus')
         if isinstance(opus, int) and not isinstance(opus, bool) and 32 <= opus <= 510:
             settings.opus = opus
-        settings.start = by_number.get(data.get('start'))
-        settings.end = by_number.get(data.get('end'))
+        for key in ('start', 'end'):
+            place, time = by_number.get(data.get(key)), data.get(f'{key}_time')
+            if place is None and isinstance(time, (int, float)) and not isinstance(time, bool) \
+                    and math.isfinite(time) and time >= 0:
+                place = Moment(float(time))
+            setattr(settings, key, place)
         if data.get('file'):
             settings.file = str(data['file'])
         rate = data.get('sample_rate')
@@ -942,7 +985,7 @@ class ExportSettings:
 class Project:
     """MixLab project containing tracks and settings"""
 
-    def __init__(self, name: str = "Untitled"):
+    def __init__(self, name: str = UNTITLED):
         self.name = name
         self.sample_rate = 44100
         self.format = "s24_le"
@@ -1015,6 +1058,8 @@ class Project:
         if bus is not None and bus.pieced and track.takes:
             # (a piece: when its takes were recorded, its track's to keep)
             bus.takes = bus.takes + track.takes
+        if bus is not None and bus.pieced:
+            removed += self._drop_twins(track, bus)
         if track in self.tracks:
             self.tracks.remove(track)
             # (what went to a bus deleted goes where the bus went; the
@@ -1092,9 +1137,34 @@ class Project:
         dest = self.get_track_by_id(effect.target_id)
         return dest if dest is not None and dest.is_bus else None
 
-    def feeds(self, track: Track, bus: Track) -> bool:
+    def _drop_twins(self, piece: Track, bus: Track) -> List['Automation']:
+        """A piece goes: what moved it, or fed a sidechain input of it, goes
+        too where the same track has the same for another piece (it was
+        copied for each: pieces._copy_settings); else it stays, moving
+        nothing"""
+        others = [t for t in self.tracks if t is not piece and self.output_of(t) is bus]
+        removed = []
+        for track in self.all_tracks():
+            mine = [e for e in track.effects if e.moves is not None
+                    and any(e.moves[0] is x for x in piece.effects)]
+            for effect in mine:
+                if track is not piece and any(
+                        e.effect_id == effect.effect_id and e.moves is not None
+                        and any(e.moves[0] is x for t in others for x in t.effects)
+                        for e in track.effects):
+                    removed += track.remove_effect(effect)
+        return removed
+
+    def track_of(self, effect: Effect) -> Optional[Track]:
+        """The track an effect is in, None if none"""
+        return next((t for t in self.all_tracks() if any(e is effect for e in t.effects)), None)
+
+    def feeds(self, track: Track, bus: Track, also: Optional[dict] = None) -> bool:
         """Whether a track or bus's sound reaches bus (through its output
-        or its sends, directly or through other buses), or is that bus"""
+        or its sends, directly or through other buses), or moves something
+        there or on the way (envelope_sends.py) or goes to a sidechain input
+        there (sidechains.py), or is that bus.  also:
+        tracks others move too, by the others' id()"""
         seen = set()
         todo = [track]
         while todo:
@@ -1105,7 +1175,10 @@ class Project:
                 continue
             seen.add(id(at))
             todo += [d for d in [self.output_of(at)] + [self.send_target(e) for e in at.effects]
+                     + [self.track_of(e.moves[0]) for e in at.effects if e.moves is not None]
                      if d is not None]
+            if also:
+                todo += also.get(id(at), [])
         return False
 
     def outputs_for(self, track: Track) -> List[Track]:
@@ -1123,13 +1196,14 @@ class Project:
 
     def mix_targets(self) -> List[Track]:
         """The buses the mix track may send to: those nothing else goes
-        or sends to, sending nothing themselves"""
+        or sends to, sending and moving nothing themselves"""
         others = [t for t in self.tracks if not t.is_mix]
         fed = {id(d) for t in others
                for d in [self.output_of(t)] + [self.send_target(e) for e in t.effects]
                if d is not None}
         return [b for b in self.buses if id(b) not in fed
-                and not any(self.send_target(e) is not None for e in b.effects)]
+                and not any(self.send_target(e) is not None or e.moves is not None
+                            and self.track_of(e.moves[0]) is not None for e in b.effects)]
 
     def set_output(self, track: Track, bus: Optional[Track]):
         """Send a track or bus to a bus (None: the mix track).  ValueError
@@ -1265,8 +1339,8 @@ class Project:
         elif bus is not None and self.mix_fed(bus):
             raise ValueError(f"{bus.name} gets the master mix: nothing else can go to it")
         new = bus.track_id if bus is not None else None
-        if new != effect.target_id:
-            effect.target_id = new
+        if new != effect.target_id or effect.moves is not None:
+            effect.target_id, effect.moves = new, None
             self.dirty = True
         moved = track.is_mix and bus is not None and bus.output_device is None \
             and not bus.output_nowhere
@@ -1697,7 +1771,7 @@ class Project:
         skip = followers(self)
         markers = []
         for marker in self.markers:
-            entry = marker.to_dict(self.default_automation_step_ramp, self.point_side, skip)
+            entry = marker.to_dict(skip)
             stretches = [self._stretch_to_dict(st, skip) for st in self.stretches_from(marker)]
             if stretches:
                 entry['stretches'] = stretches
@@ -1712,6 +1786,8 @@ class Project:
                       + [dict(track.to_dict(), file=f) if f is not None else track.to_dict()
                          for track, f in zip(self.tracks, files)],
         }
+        from .envelope_sends import to_data as targets_to_data
+        targets_to_data(self, data['tracks'])
         if self.scenes:
             data['scenes'] = [self._scene_to_dict(sc, skip) for sc in self.scenes]
         data['markers'] = markers
@@ -1755,7 +1831,9 @@ class Project:
             )
 
         project_data = data.get('project', {})
-        project = cls(name=project_data.get('name', 'Untitled'))
+        # (a name written by hand may be a number to YAML, or nothing)
+        name = project_data.get('name')
+        project = cls(name=UNTITLED if name is None else str(name))
         project.sample_rate = project_data.get('sample_rate', 44100)
         rate = project.sample_rate
         if isinstance(rate, bool) or not isinstance(rate, int) or not 8000 <= rate <= 384000:
@@ -1800,6 +1878,8 @@ class Project:
         project._check_outputs()
         if reuse is not None:
             _reuse_tracks(project, reuse)
+        from mixlab.envelope_sends import from_data as targets_from_data
+        targets_from_data(project)
 
         # Load markers (replace default marker 0 if provided)
         markers_data = data.get('markers', [])
@@ -1884,25 +1964,33 @@ class Project:
 
     def validate_track_files(self) -> List[str]:
         """An error message for each track file that cannot be loaded (none: all can)"""
-        errors = []
-        project_dir = self.filepath.parent if self.filepath else Path.cwd()
+        troubles = [(t, file_trouble(self.resolve_file(t.file))) for t in self.file_tracks]
+        return [f"Track '{t.name}': {trouble}: {t.file}" for t, trouble in troubles if trouble]
 
-        for track in self.file_tracks:
-            file_path = Path(track.file)
+    def resolve_file(self, file: str) -> Path:
+        """Where a track's file is: relative to the project's directory"""
+        path = Path(file)
+        if path.is_absolute():
+            return path
+        return (self.filepath.parent if self.filepath else Path.cwd()) / path
 
-            # Resolve relative paths relative to project directory
-            if not file_path.is_absolute():
-                file_path = project_dir / track.file
 
-            # Check if file exists
-            if not file_path.exists():
-                errors.append(f"Track '{track.name}': File not found: {track.file}")
-            elif not file_path.is_file():
-                errors.append(f"Track '{track.name}': Not a file: {track.file}")
-            elif not os.access(file_path, os.R_OK):
-                errors.append(f"Track '{track.name}': File not readable: {track.file}")
+def file_trouble(path: Path) -> str:
+    """Why a file cannot be opened ("": it can, if it is one of sound)"""
+    try:
+        if not path.exists():
+            return "File not found"
+        if not path.is_file():
+            return "Not a file"
+        return "" if os.access(path, os.R_OK) else "File not readable"
+    except OSError as e:        # (a network's disk gone, a directory closed)
+        return f"File not readable ({e.strerror or e})"
 
-        return errors
+
+@functools.lru_cache(maxsize=8192)
+def file_key(path: str) -> str:
+    """One text for a file, however its path is written ("sub/../b.wav")"""
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
 # ----------------------------------------------------------------------

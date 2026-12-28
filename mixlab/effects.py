@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 BUILTIN_IDS = ("amplitude", "gain", "pan", "mono", "lowpass", "highpass", "clip", "truepeak-limiter",
-               "time-delay")
+               "time-delay", "oscillator")
 
 # ecasound ids of the effects the engine implements itself
 _LEGACY_BUILTINS = {"-eadb": "gain", "-epp": "pan", "-efl": "lowpass", "-efh": "highpass",
@@ -106,6 +106,9 @@ class ParamInfo:
     texts: bool = False
     effect_id: str = ""
     index: int = -1
+    # A step of the adjusting keys (None: from the range, see
+    # modes/effect.stepped)
+    step: Optional[float] = None
     _texts: Dict[float, Optional[str]] = field(default_factory=dict, repr=False, compare=False)
 
     def plugin_text(self, value: float) -> Optional[str]:
@@ -262,6 +265,8 @@ class EffectInfo:
     failing: bool = False
     # Not offered either: the mix track's limiter (one, always there)
     internal: bool = False
+    # The channels of its sidechain input (0: none; see sidechains.py)
+    sidechain: int = 0
 
     @property
     def source(self) -> str:
@@ -355,7 +360,8 @@ def load_catalog(sample_rate: int = 48000) -> Catalog:
     for e in mixengine.Engine.effect_catalog(sample_rate):
         effects.append(EffectInfo(e["kind"], e["name"], _maker(e["maker"]),
                                   _category(e["kind"], e["name"], e["category"]),
-                                  _params(e["params"], e["kind"]), e["kind"] in failing))
+                                  _params(e["params"], e["kind"]), e["kind"] in failing,
+                                  sidechain=e["sidechain"]))
     # The mix track's limiter: described (its parameters' ranges and
     # units), not offered
     effects.append(EffectInfo("limiter", "Limiter", "MixLab", "Builtin",
@@ -364,6 +370,11 @@ def load_catalog(sample_rate: int = 48000) -> Catalog:
     # A send to a bus: added by "Send to a bus", not from the list
     effects.append(EffectInfo("send", "Send", "MixLab", "Builtin",
                               _params(mixengine.Engine.describe_effect("send", sample_rate), "send"),
+                              internal=True))
+    # An envelope send: added by its own command, which asks what it moves
+    effects.append(EffectInfo("envelope-send", "Envelope send", "MixLab", "Builtin",
+                              _params(mixengine.Engine.describe_effect("envelope-send", sample_rate),
+                                      "envelope-send"),
                               internal=True))
     # MixLab's own (the engine plays them as other effects: see fades.py)
     from .fades import infos
@@ -433,7 +444,8 @@ def _describe(effect_id: str) -> Optional[EffectInfo]:
         return None
     try:
         params = _params(mixengine.Engine.describe_effect(effect_id, 48000), effect_id)
-        info = EffectInfo(effect_id, "", "", "", params, internal=effect_id == "limiter")
+        info = EffectInfo(effect_id, "", "", "", params, internal=effect_id == "limiter",
+                          sidechain=mixengine.Engine.sidechain_channels(effect_id, 48000))
     except Exception:
         info = None             # not installed: the engine passes it through
     with _described_lock:
@@ -486,8 +498,24 @@ def align_parameters(effect) -> Optional[str]:
     return None
 
 
-def format_value(effect_id: str, param_name: str, value: float) -> str:
-    """A parameter value as shown and spoken (unit, choice label, on/off)"""
+def param_info(effect, name: str) -> Optional[ParamInfo]:
+    """What is known of a parameter of an effect of the project (an
+    envelope send's Depth: in the unit of what it moves)"""
+    info = effect_info(effect.effect_id)
+    return _of_effect(effect, info.param(name) if info else None)
+
+
+def _of_effect(effect, param: Optional[ParamInfo]) -> Optional[ParamInfo]:
+    from . import envelope_sends
+    if param is not None and effect.effect_id == envelope_sends.KIND \
+            and param.name == envelope_sends.DEPTH:
+        return envelope_sends.depth_info(effect, param)
+    return param
+
+
+def format_value(effect_id: str, param_name: str, value: float, effect=None) -> str:
+    """A parameter value as shown and spoken (unit, choice label, on/off);
+    effect: the one it is of, if there (see param_info)"""
     # Never wait for a plugin here (the screen is being drawn): plain
     # numbers for an effect not described yet
     from .fades import FADE_IDS
@@ -495,4 +523,6 @@ def format_value(effect_id: str, param_name: str, value: float) -> str:
             else _describe(effect_id) if effect_id in FADE_IDS
             else _described.get(canonical_id(effect_id)))
     param = info.param(param_name) if info else None
+    if effect is not None:
+        param = _of_effect(effect, param)
     return param.format(value) if param else f"{value:.2f}"

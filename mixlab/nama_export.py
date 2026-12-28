@@ -15,7 +15,8 @@ What has no equivalent in Nama is left out, and listed at the end.
 
 # How it works: MixLab's Project gives the tracks, and each value's
 # envelope as the engine plays it: scenes, stretches, steps and links are
-# all in it.  The envelopes become ecasound controllers (klg).  Nama's state
+# all in it, and so is what envelope sends do (movements.py).  The envelopes
+# become ecasound controllers (klg, or kos for a sine).  Nama's state
 # is written as Nama saves it (State.json, see nama_import.py).
 #
 # Nama does not make up for the delays of its mix, where MixLab does: a
@@ -29,11 +30,13 @@ import json
 import math
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .effects import effect_info
 from .fades import FADE_IN, FADE_IDS, envelope
+from .movements import MOST_POINTS, Sine, write_in
 from .nama_import import LINEAR, SIDE_FILE, NamaError, Points, ladspa_plugin
 from .project import Project, Track
 from .services import envelope_points
@@ -41,6 +44,11 @@ from .services import envelope_points
 # Two points at the same time are put this far apart (seconds): ecasound
 # draws a line between any two
 JUMP = 0.001
+
+# ecasound reads a controller in a time that grows as the cube of its points:
+# half a second for 100, 15 s for 1000.  A volume's are shared among several,
+# which add up; others have no more than MOST_POINTS
+POINTS_EACH = 100
 
 # Names Nama has uses for
 RESERVED = {"main", "mixdown", "eq", "low", "mid", "high", "boost", "midi", "nama", "rtm", "rmd",
@@ -74,10 +82,12 @@ class Op:
     move, by position"""
 
     def __init__(self, kind: str, values: List[float], name: str = "", enabled: bool = True,
-                 moves: Optional[Dict[int, Points]] = None, delay: int = 0):
+                 moves: Optional[Dict[int, Points]] = None, delay: int = 0,
+                 sine: Optional[Sine] = None):
         self.kind, self.values, self.name, self.enabled = kind, list(values), name, enabled
         self.moves = {k: p for k, p in (moves or {}).items() if p}
         self.delay = delay          # (frames)
+        self.sine = sine            # (its first value's, instead of points)
 
 
 class Chain:
@@ -112,6 +122,8 @@ class Exporter:
         self.late = 0.0                 # (that of the track being written, in seconds)
         self.delays: Dict[str, float] = {}
         self.effect_names: Dict[str, str] = {}
+        self.sines: Dict[int, Sine] = {}        # (by the parameter's id)
+        self.active: set = set()                # (envelope sends, by their id)
 
     def note(self, text: str):
         if text not in self.notes:
@@ -140,7 +152,11 @@ class Exporter:
 
         def simple(code: str, scale: float = 1.0) -> Op:
             moved = [(t, v * scale) for t, v in points[first.name] or []]
-            return Op(code, [value[first.name] * scale], effect.name, enabled, {0: moved})
+            sine = self.sines.get(id(first))
+            if sine is not None:
+                sine = sine._replace(low=sine.low * scale, high=sine.high * scale)
+            return Op(code, [value[first.name] * scale], effect.name, enabled, {0: moved},
+                      sine=sine)
         codes = {"gain": ("eadb", 1.0), "pan": ("epp", 1.0), "amplitude": ("ea", 100.0),
                  "lowpass": ("efl", 1.0), "highpass": ("efh", 1.0), "clip": ("eal", 1.0)}
         if kind in codes:
@@ -264,6 +280,11 @@ class Exporter:
             if effect.is_send:
                 self._send(chain, effect, effects[k + 1:], sends)
                 continue
+            if effect.effect_id == "envelope-send":
+                if id(effect) in self.active:
+                    self.note(f"{chain.title}: what {effect.name} moves is automated instead: it "
+                              f"no longer follows the sound")
+                continue
             op = self._op(chain, effect)
             if op is not None:
                 kept.append((op, effect))
@@ -298,10 +319,14 @@ class Exporter:
 
     def _send(self, chain: Chain, effect, after: list, sends: list):
         bus = effect.target_id
+        if effect.moves is not None:
+            self.leave(f"{chain.title}: {effect.name} (Nama has no sidechain inputs)")
+            return
         level = effect.parameters[0]
         taken_off, exact = 0.0, not level.envelope
         for e in after:
-            if e.effect_id in FADE_IDS or e.is_send or not e.enabled:
+            if e.effect_id in FADE_IDS or e.is_send or e.effect_id == "envelope-send" \
+                    or not e.enabled:
                 continue
             p = e.parameters[0]
             if e.effect_id == "gain" and not p.envelope:
@@ -325,14 +350,22 @@ class Exporter:
         self.chains.append(master)
         self.taken.add("Main")
         self.by_id[0] = master
+        used = {id(project.output_of(t)) for t in project.all_tracks()}
         for track in project.tracks:
+            if track.is_bus and track.output_nowhere and id(track) not in used:
+                continue        # (not heard: what it moves is automated)
             chain = self._new(track.name)
             chain.track, chain.bus, chain.off = track, track.is_bus, bool(track.mute)
             self.by_id[track.track_id] = chain
         sends: list = []
         for track in project.all_tracks():
-            chain = self.by_id[track.track_id]
+            chain = self.by_id.get(track.track_id)
             effects = track.effects
+            if chain is None:
+                for e in effects:
+                    if id(e) in self.active:
+                        self.note(f"{track.name}: what its {e.name} moves is automated instead")
+                continue
             if track.is_mix:
                 left = [e for e in effects if e.is_send]
                 for e in left:
@@ -354,7 +387,10 @@ class Exporter:
             tap = self._new(f"{source.title} to {bus.title}")
             tap.source, tap.group = source.name, bus.name
             points = [(t, v - taken_off) for t, v in envelope_points(level) or []]
-            tap.volume = Op("eadb", [level._base_value - taken_off], moves={0: points})
+            sine = self.sines.get(id(level))
+            if sine is not None:
+                sine = sine._replace(low=sine.low - taken_off, high=sine.high - taken_off)
+            tap.volume = Op("eadb", [level._base_value - taken_off], moves={0: points}, sine=sine)
 
     # -- time ------------------------------------------------------------
 
@@ -412,6 +448,14 @@ class Exporter:
     # -- writing ---------------------------------------------------------
 
     def _effect(self, n: int, op: Op, owner: str = "") -> str:
+        points = op.moves.get(0)
+        if op.kind == "eadb" and points and op.sine is None and len(points) > POINTS_EACH:
+            # (each goes from 0 to where the next one starts, and stays)
+            for k in range(POINTS_EACH, len(points) - 1, POINTS_EACH):
+                part = points[k:k + POINTS_EACH + 1]
+                self._effect(n, Op("eadb", [0.0], f"{op.name or 'Volume'} moves", op.enabled,
+                                   {0: [(t, v - part[0][1]) for t, v in part]}))
+            op = Op(op.kind, op.values, op.name, op.enabled, {0: points[:POINTS_EACH + 1]})
         identity = self._identity(len(self.effects))
         fx = {"class": "Audio::Nama::Effect", "id": identity, "type": op.kind, "chain": str(n),
               "params": [f"{v:.9g}" for v in op.values], "owns": [], "display": "scale"}
@@ -422,7 +466,20 @@ class Exporter:
             fx["bypassed"] = 1
         self.effects.append(fx)
         self.chain_ids.append(identity)
+        if op.sine is not None:
+            # (its sound is ahead of the mix; a phase of 1 is half a wave)
+            sine = op.sine
+            phase = (sine.phase / 180 + 2 * sine.freq * self.late) % 2.0
+            fx["params"][0] = f"{(sine.low + sine.high) / 2:.9g}"
+            self._controller(n, fx, "kos", ["1", f"{sine.low:.9g}", f"{sine.high:.9g}",
+                                            f"{sine.freq:.9g}", f"{phase:.9g}"])
         for position, points in op.moves.items():
+            if op.sine is not None and position == 0:
+                continue
+            if len(points) > MOST_POINTS and op.kind != "eadb":
+                self.leave(f"{op.name}: its automation moves too much for ecasound "
+                           f"({len(points)} points)")
+                continue
             low, high = min(v for _, v in points), max(v for _, v in points)
             fx["params"][position] = f"{points[0][1]:.9g}"
             if high - low < 1e-9:
@@ -435,15 +492,18 @@ class Exporter:
                 t = max(t, last + JUMP) if last >= 0 else t
                 last = t
                 flat += [f"{t:.6f}", f"{(v - low) / (high - low):.9g}"]
-            child = self._identity(len(self.effects))
-            self.effects.append({
-                "class": "Audio::Nama::Effect", "id": child, "type": "klg", "chain": str(n),
-                "parent": identity, "owns": [], "display": "scale",
-                "params": [str(position + 1), f"{low:.9g}", f"{high:.9g}",
-                           str(len(points))] + flat})
-            fx["owns"].append(child)
-            self.chain_ids.append(child)
+            self._controller(n, fx, "klg", [str(position + 1), f"{low:.9g}", f"{high:.9g}",
+                                            str(len(points))] + flat)
         return identity
+
+    def _controller(self, n: int, fx: dict, kind: str, params: List[str]):
+        """What moves a value of an effect"""
+        child = self._identity(len(self.effects))
+        self.effects.append({
+            "class": "Audio::Nama::Effect", "id": child, "type": kind, "chain": str(n),
+            "parent": fx["id"], "owns": [], "display": "scale", "params": params})
+        fx["owns"].append(child)
+        self.chain_ids.append(child)
 
     @staticmethod
     def _identity(n: int) -> str:
@@ -467,6 +527,10 @@ class Exporter:
     def export(self) -> Tuple[dict, dict, dict]:
         """(State.json, Aux.json, mixlab.json)"""
         import soundfile
+        self.sines, active, left = write_in(self.project)
+        self.active = {id(e) for e in active}
+        for track, effect, param, why in left:
+            self.leave(f"{track.name}: {effect.name} {param.name}: {why}")
         self._collect()
         tracks, buses = [], []
         base = self.project.filepath.parent if self.project.filepath else Path.cwd()
@@ -604,6 +668,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "".join(f"{k} = {v}\n" for k, v in exporter.presets.items()))
     except (NamaError, OSError, ValueError) as e:
         print(e, file=sys.stderr)
+        return 1
+    except RuntimeError as e:
+        print(f"What envelope sends do could not be measured (files of its own in "
+              f"{tempfile.gettempdir()}, or in TMPDIR): {e}", file=sys.stderr)
         return 1
     print(f"{directory}: {len(exporter.chains)} tracks, {len(state['marks_data'])} marks")
     print(f"\nIn Nama's .namarc, the sample rate must be {project.sample_rate}.")

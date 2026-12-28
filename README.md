@@ -223,11 +223,13 @@ it), or with `--output "NAME"` when starting.
 
 - [docs/howto/README.md](docs/howto/README.md): lessons, step by step,
   from playing a song to recording, cutting and comping.
+- [docs/manual/README.md](docs/manual/README.md): the manual, which
+  documents every feature: what it is for, and its keys and commands.
 - [demos/README.md](demos/README.md): six multitrack recordings to try
   MixLab on, from a jazz quartet to a rock band (`make demos` downloads
   them).
-- [USAGE.md](USAGE.md): every screen, key and command, and how
-  automation, scenes, linked settings, buses and recording work.
+- [USAGE.md](USAGE.md): one page to start with: how to start MixLab, and
+  the few keys to know first.
 - [docs/RECOMMENDED_PLUGINS.md](docs/RECOMMENDED_PLUGINS.md): reverbs,
   compressors, equalizers and a limiter worth using on voices.
 - [docs/REMOTE_CONTROL.md](docs/REMOTE_CONTROL.md): letting a script or

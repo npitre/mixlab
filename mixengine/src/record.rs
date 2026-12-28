@@ -136,9 +136,8 @@ impl Input {
     /// Frames captured; the first one entered the input at `first_ns`
     /// (monotonic clock).  Never allocates nor waits.
     pub fn capture(&mut self, l: &[f32], r: &[f32], first_ns: u64) {
-        let peak = |x: &[f32]| x.iter().fold(0f32, |m, v| m.max(v.abs()));
-        raise(&self.status.peaks[0], peak(l));
-        raise(&self.status.peaks[1], peak(r));
+        raise(&self.status.peaks[0], crate::dsp::peak(l));
+        raise(&self.status.peaks[1], crate::dsp::peak(r));
         let clipped = l.iter().zip(r).filter(|(a, b)| a.abs() >= 1.0 || b.abs() >= 1.0).count();
         if clipped > 0 {
             self.status.clips.fetch_add(clipped as u64, Ordering::Relaxed);

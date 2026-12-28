@@ -131,6 +131,34 @@ in between, crossfading) is "on" and "on_envelope" in its dict, and
 p = `mixengine.EFFECT_ON` in `set_param` and `param_value`.  Off, it runs
 unheard, so that it does not give out what it held once back on.
 
+An envelope send ([ENVELOPE_SEND_DESIGN.md](ENVELOPE_SEND_DESIGN.md)) has the
+kind "envelope-send".  An effect that one moves has a number in its dict,
+"id", its own whatever happens to the chain around it.  An envelope send has
+one too, with "moves", what it moves: (id of the effect, its parameter,
+factor, by ratio, min, max, together) for each.
+
+- The movement is added to the parameter's value, multiplied by the factor,
+  and kept from min to max.  A value set outside them is not moved.
+- By ratio (a frequency), it is in octaves.
+- Several movements of one parameter add up.  Those with the same "together",
+  if not 0, count as one, the largest of them at each frame: the pieces of
+  one track.  An envelope send that follows the wave always adds up.
+- An id that no effect has moves nothing.  The indices follow by themselves
+  when a chain changes.
+- One which would move what feeds it is refused (RuntimeError), as a bus
+  feeding itself.
+
+A "send" with "sidechain", the id of an effect, in place of "bus" sends to
+the sidechain input of that effect.  All that is said above of the id and of
+loops goes for it too.
+
+```python
+eng.envelope_send(t, fx)              # (highest level heard since the last call, 0 to 1;
+    # how much it moves by now), or None if it moves nothing there is
+eng.move_stopped()                    # (node, effect) whose latency changed as it was moved,
+    # and which is not moved any more, since the last call; or None
+```
+
 ## Meters and counters
 
 ```python
@@ -192,6 +220,7 @@ Static methods (see [EFFECTS_DESIGN.md](EFFECTS_DESIGN.md)):
 
 ```python
 Engine.effect_catalog(sample_rate=48000); Engine.describe_effect(kind, sample_rate=48000)
+Engine.sidechain_channels(kind, sample_rate=48000)  # of its sidechain input, 0 without one
 Engine.ladspa_plugins(); Engine.lv2_plugins()   # LADSPA labels, LV2 URIs found
 Engine.clap_plugins()                           # CLAP plugin ids found
 Engine.check_effect(kind, report, sample_rate=48000)  # report("STATUS KIND: details"), see Plugin checks

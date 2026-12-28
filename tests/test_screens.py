@@ -805,3 +805,30 @@ def test_on_a_tracks_details_a_adds_at_the_start_and_rename_names_the_track(proj
         assert manager.current_mode is screen
     finally:
         ui.controller.disconnect()
+
+
+def test_a_fades_time_is_typed_with_its_minutes(project_dir):
+    """The colon opens the list of commands on any other value"""
+    from mixlab.effects import effect_info
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.effect import ParamAdjustMode
+    from mixlab.project import Effect
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        track, key = ui.project.tracks[0], ui.mode_manager.process_key
+        fade = Effect("fade-in", "Fade in")
+        for info in effect_info("fade-in").params:
+            fade.add_parameter(info.name, info.default)
+        track.effects.append(fade)
+        ui.controller.rebuild_track(track)
+        time, length = fade.parameters[:2]
+        ui.mode_manager.push_mode(ParamAdjustMode(ui, track, fade, time))
+        for ch in ("c-u", *"1:05.5", "enter"):
+            key(ch)
+        assert time._base_value == 65.5
+        ui.mode_manager.push_mode(ParamAdjustMode(ui, track, fade, length))
+        key(":")
+        assert not isinstance(ui.mode_manager.current_mode, ParamAdjustMode)
+    finally:
+        ui.controller.disconnect()

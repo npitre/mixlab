@@ -12,7 +12,7 @@ from typing import Optional
 from .terminal import Terminal, text_width
 from .logger import get_logger
 
-from .project import Project, Track, Marker
+from .project import UNTITLED, Project, Track, Marker, new_take
 from .services import ParameterService
 from .engine import MixEngineController
 from .widgets import VUMeter
@@ -22,7 +22,11 @@ from .modes.top import speed_text
 
 
 def format_time(seconds: float) -> str:
-    """Format seconds as MM:SS.mmm"""
+    """Format seconds as MM:SS.mmm (a negative one, such as the offset of a
+    file whose start is cut: -MM:SS.mmm)"""
+    if seconds < 0:
+        text = format_time(-seconds)
+        return text if text == "0:00.000" else f"-{text}"
     minutes = int(seconds // 60)
     secs = seconds % 60
     return f"{minutes}:{secs:06.3f}"
@@ -112,6 +116,10 @@ class MixLabInterface:
         # The take being recorded, shown in the tracks view where it will
         # go (take_plan), its meter the input's
         self.take_row: Optional[dict] = None
+        # The pass under way (punch.py): its track and its passage
+        self.punch: Optional[dict] = None
+        # The last one made: its track and its marker (punch._again_there)
+        self.last_punch: Optional[tuple] = None
         self.input_meter = VUMeter()
         # The selection on that row (no track selected meanwhile)
         self.on_take_row = False
@@ -177,10 +185,7 @@ class MixLabInterface:
 
         errors = project.validate_track_files()
         for error in errors:
-            logger.error(error)
-        if errors:
-            self.status_message = f"{len(errors)} track file(s) missing - type :log to view"
-            return False
+            logger.error(f"{error} (silent until it is back, or another file is chosen)")
 
         self.set_project(project)
         try:
@@ -216,11 +221,23 @@ class MixLabInterface:
         self.close_screens()
         logger.info(f"Loaded project: {project.name} from {path}")
         self.status_message = f"Loaded: {project.name} ({project.track_count()} tracks)"
-        self.status_message += monitor_said
+        self.status_message += monitor_said + self.missing_note()
         if self.controller.no_output:
             self.status_message += f"; no sound: {self.controller.no_output} (exporting works)"
         self.offer_recovery(path)
         return True
+
+    def missing_note(self) -> str:
+        """After a message: the tracks whose files are missing"""
+        tracks = self.controller.tracks_missing()
+        if not tracks:
+            return ""
+        files = len({t.file for t in tracks})
+        names = list(dict.fromkeys(
+            (self.project.folded_into(t) or t).name for t in tracks))
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        return (f"; {files} audio file{'s' if files > 1 else ''} missing (see :log), "
+                f"silent: {', '.join(names[:3])}{more}")
 
     def set_project(self, project: Project):
         """Make a project current (without touching the audio engine)"""
@@ -228,6 +245,7 @@ class MixLabInterface:
             # (the last one's unsaved changes are let go: not to recover)
             self.recovery.clear()
         self.project = project
+        self.last_punch = None
         self.param_service = ParameterService(project, self.controller)
         project.param_service = self.param_service
         # The first track (none: the mix track)
@@ -252,7 +270,7 @@ class MixLabInterface:
     def ensure_project(self) -> Project:
         """Return the current project, creating an empty one if needed"""
         if self.project is None:
-            self.set_project(Project("Untitled"))
+            self.set_project(Project())
             self.project.sample_rate = 48000     # (as new_project)
             self.controller.project = self.project
         return self.project
@@ -267,9 +285,14 @@ class MixLabInterface:
             self.notice("No file name yet - use :save-as")
             return False
         old_dir = self.project.filepath.parent if self.project.filepath else Path.cwd()
+        name = self.project.name
+        if name == UNTITLED:
+            # (never named: as its file, until :project-name)
+            self.project.name = path.stem
         try:
             self.project.save(path, current_position=self.controller.current_position)
         except Exception as e:
+            self.project.name = name
             self.status_message = f"Error saving: {e}"
             return False
         self.project_saved_this_session = True
@@ -334,6 +357,8 @@ class MixLabInterface:
         track, k = probe
         where = (f"before {track.effects[k].name}" if k < len(track.effects)
                  else "its output")
+        if self.controller.file_missing(track):
+            where += " (its file is missing: silent)"
         return f"{self.describe_track(track)}, {where}"
 
     def listening_note(self) -> str:
@@ -488,8 +513,12 @@ class MixLabInterface:
             self.notice("Nothing to export")
             return
         settings = self.project.export
-        if settings.end is not None and settings.end.time <= (settings.start.time
-                                                               if settings.start else 0.0):
+        end = settings.end.time if settings.end is not None else self.controller.get_length()
+        if end <= 0.0:
+            # (no file, only a sound made in a bus, say)
+            self.notice("The project has no length: set the export's end" + self.missing_note())
+            return
+        if end <= (settings.start.time if settings.start else 0.0):
             self.notice("The export's end must come after its start")
             return
         output_path = self.export_path()
@@ -693,6 +722,8 @@ class MixLabInterface:
                 and self.controller.recording is None:
             self.controller.solo_track(track, True)
         state = " (muted)" if track.mute and not track.solo else ""
+        if self.controller.file_missing(track):
+            state = " (its file is missing: silent)"
         if track.is_monitor:
             # (on or off, and how to change it: a monitor track's state)
             states = ["enabled" if track.monitor else "disabled"]
@@ -808,7 +839,10 @@ class MixLabInterface:
         new track (after the current one, as it is: see take_track; on the
         Mix row, at the end); again (or Space): stop, the take placed where
         it was played.  `ended`: the playback ended it."""
+        from . import punch
         ctl = self.controller
+        if ended and ctl.take_ended is None:
+            return      # (said late: of a take stopped since, another may be under way)
         if ctl.recording is not None:
             if not ended:
                 ctl.pause()
@@ -817,20 +851,20 @@ class MixLabInterface:
             except RuntimeError as e:
                 self.take_row, self.on_take_row = None, False
                 self.recovery.take(None)
+                if self.punch is not None:
+                    punch.leave(self)
                 self.status_message = f"Recording failed: {e}"
                 return
-            self.finish_take(take)
+            if self.punch is not None:
+                punch.finish(self, take)
+            else:
+                self.finish_take(take)
             return
         if ended:
             return
-        from .control import busy_mode
-        if busy_mode(self) is not None:
-            # (its keys would wait for the end of the take)
-            self.notice("Finish this first (Enter or ESC), then Shift+R")
-            return
-        if self.measuring:
-            # (its noise would be recorded, the input taken from it)
-            self.notice("Measuring: a moment, then Shift+R")
+        refusal = self.take_refusal("Shift+R")
+        if refusal:
+            self.notice(refusal)
             return
         self.ensure_project()
         track = self._get_current_track()
@@ -845,11 +879,31 @@ class MixLabInterface:
             self.switch_monitor(target, True)
             if not target.monitor:
                 return
-        plan = self.take_plan(target)
-        path = self._take_path(plan["name"])
         changed = self._play_plainly()
         if self.speed != 1.0:
             return              # (said why: the take would hold nothing)
+        if self.start_take(target, changed):
+            self.status_message = (f"Recording {self.take_row['name']} from "
+                                   f"{format_time(ctl.current_position)}: Shift+R or Space stops"
+                                   + self._take_note)
+
+    def take_refusal(self, key: str) -> Optional[str]:
+        """Why a take cannot start now, None if it can"""
+        from .control import busy_mode
+        if busy_mode(self) is not None:
+            # (its keys would wait for the end of the take)
+            return f"Finish this first (Enter or ESC), then {key}"
+        if self.measuring:
+            # (its noise would be recorded, the input taken from it)
+            return f"Measuring: a moment, then {key}"
+        return None
+
+    def start_take(self, target: Optional[Track], changed: list) -> bool:
+        """Record a take of a track (None: a new one) from the position;
+        changed: what _play_plainly left.  False (said why) if it cannot."""
+        ctl = self.controller
+        plan = self.take_plan(target)
+        path = self._take_path(plan["name"])
         self._take_note = f" ({', '.join(changed)})" if changed else ""
         try:
             ctl.start_recording(str(path), target)
@@ -859,7 +913,7 @@ class MixLabInterface:
             except RuntimeError:
                 pass
             self.status_message = f"Cannot record: {e}"
-            return
+            return False
         self.take_row = plan
         with self._take_lock:
             self._take_noted = False
@@ -868,9 +922,7 @@ class MixLabInterface:
         self.input_meter.update(None, None)
         # (the selection on its row: a braille display shows it)
         self.on_take_row = True
-        self.status_message = (f"Recording {plan['name']} from "
-                               f"{format_time(ctl.current_position)}: Shift+R or Space stops"
-                               + self._take_note)
+        return True
 
     def _play_plainly(self) -> list:
         """Before a take: playing backward, at another speed or repeating
@@ -961,11 +1013,17 @@ class MixLabInterface:
         ctl.pause()
         on = [t for t in self.project.monitor_tracks if t.monitor] if self.project else []
         if on:
+            from .modes.takes import TakesMode
+            choosing = next((m for m in self.mode_manager.mode_stack
+                             if isinstance(m, TakesMode)), None)
             # (a take just ended: a step of its own, before this one)
-            self.history.note(self.project)
+            if choosing is None:
+                self.history.note(self.project)
             for track in on:
                 ctl.set_monitor(track, False)
             self.project.dirty = True
+            if choosing is not None:
+                choosing.monitors_off(on)
             stopped.append("monitoring of " + ", ".join(t.name for t in on)
                            + " (Ctrl+Z: back on)")
             # (a monitor track off gives nothing: soloed, nothing is heard)
@@ -1109,7 +1167,7 @@ class MixLabInterface:
             title=(f"MixLab stopped unexpectedly: {what} from {data.get('written', '?')}."
                    f"{newer} Recover them?"),
             get_items=lambda text: items, on_select=chosen,
-            on_cancel=lambda: chosen("keep"), prompt="Filter: ", selected="recover"))
+            on_cancel=lambda: chosen("keep"), prompt="Selection filter: ", selected="recover"))
         self.recovery_question = (f"MixLab stopped unexpectedly: {what} found "
                                   "(Enter: recover)")
         self.status_message = self.recovery_question
@@ -1133,6 +1191,7 @@ class MixLabInterface:
             entry["mute"] = True
         for track, _ in mutes:
             track.mute = True
+        self.controller.note_missing([t.get("file") for t in data["project"].get("tracks", [])])
         try:
             restore(self, data["project"])
         except ValueError as e:
@@ -1148,7 +1207,7 @@ class MixLabInterface:
         logger = get_logger()
         logger.info(f"Recovered the unsaved changes of {project.name} from {path} "
                     f"(written {data.get('written', '?')} by MixLab pid {data.get('pid', '?')})")
-        text = "Recovered the unsaved changes"
+        text = "Recovered the unsaved changes" + self.missing_note()
         take = data.get("take")
         if isinstance(take, dict) and take.get("file"):
             take = dict(take)
@@ -1372,6 +1431,7 @@ class MixLabInterface:
         from .fades import is_fade
         from . import links
         from .project import Effect
+        from .envelope_sends import own_twins
         from .services import rebuild_parameter_envelope
         project = self.project
         track = Track(plan["name"], file)
@@ -1381,6 +1441,7 @@ class MixLabInterface:
             track.effects = [Effect.from_dict(e.to_dict()) for e in effects]
             for src, new in zip(effects, track.effects):
                 new.enabled = src.enabled
+                new.moves, new.not_moved = src.moves, list(src.not_moved)
                 if src.on_parameter is not None:
                     new.ensure_on()     # (not in to_dict when simply on)
                 for p in src.parameters:
@@ -1389,6 +1450,7 @@ class MixLabInterface:
                         links.copy_values(project, links.LinkMember(template, src, p),
                                           links.LinkMember(track, new, q))
                         rebuild_parameter_envelope(q, project)
+            own_twins(effects, track.effects)
             # (from a piece: where its track goes, not among its pieces)
             bus = project.folded_into(template)
             goes = bus if bus is not None and bus.pieced else template
@@ -1406,11 +1468,9 @@ class MixLabInterface:
             project.tracks.insert(after + 1, track)
         return track, note
 
-    def finish_take(self, take: Optional[dict]):
-        """A take recorded: a new track where take_plan put it, placed where
-        it was played, its effects from the track selected now
-        (take_track)"""
-        from .modes.track import project_relative
+    def end_take(self) -> tuple:
+        """A take is no longer under way: (its plan, whether the selection
+        was on its row)"""
         with self._take_lock:
             # (the ticker notes no take from now on: this one ended)
             self._take_noted = True
@@ -1419,6 +1479,14 @@ class MixLabInterface:
         self._lost = None
         plan, self.take_row = self.take_row, None
         on_row, self.on_take_row = self.on_take_row, False
+        return plan, on_row
+
+    def finish_take(self, take: Optional[dict]):
+        """A take recorded: a new track where take_plan put it, placed where
+        it was played, its effects from the track selected now
+        (take_track)"""
+        from .modes.track import project_relative
+        plan, on_row = self.end_take()
         if not take:
             self.recovery.take(None)
             self.status_message = "Nothing recorded: the input gave nothing while playing"
@@ -1427,7 +1495,7 @@ class MixLabInterface:
         self._take_noted = True
         file = project_relative(project, str(take["path"]))
         start, seconds = take["start"], take["frames"] / project.sample_rate
-        new = {'file': file, 'offset': start}
+        new = new_take(file, start)
         if plan is None:
             plan = self.take_plan(take["track"])
         # (the selection still on the take's row: as the track recorded from;
@@ -1454,6 +1522,11 @@ class MixLabInterface:
         self.status_message = (f"{what}: "
                                f"{format_time(max(start, 0.0))} to {format_time(start + seconds)} "
                                f"({seconds:.1f} s)")
+        self.say_take_troubles(take, what, start + seconds)
+
+    def say_take_troubles(self, take: dict, what: str, end: float):
+        """What went wrong during a take, logged and said, if anything did;
+        end: where it was recorded to"""
         # Dropouts it went on through (see record.rs, Take.pauses)
         pauses = take.get("pauses") or []
         if pauses:
@@ -1471,10 +1544,10 @@ class MixLabInterface:
         error = take.get("error")
         if error:
             from .logger import get_logger
-            end = format_time(start + seconds)
-            get_logger().error(f"{what}: recording stopped at {end}, the take could not be "
+            at = format_time(end)
+            get_logger().error(f"{what}: recording stopped at {at}, the take could not be "
                                f"written further: {error}")
-            self.status_message = (f"{what} stops at {end}: it could not be written further "
+            self.status_message = (f"{what} stops at {at}: it could not be written further "
                                    f"({error}). What was recorded before that is kept.")
 
     def meter(self, track: Track) -> VUMeter:
@@ -1507,7 +1580,8 @@ class MixLabInterface:
             self.status_message = "End of project reached"
         elif kind == engine.EXHAUSTED:
             position = self.controller.current_position
-            self.status_message = ("Start reached" if position <= 0.01 else
+            # (its first moments, faded in, are not kept to be played back)
+            self.status_message = ("Start reached" if position <= 0.1 else
                                    f"Stopped at {format_time(position)}: nothing played "
                                    "before it (Space plays forward)")
         elif kind == engine.FORWARD:

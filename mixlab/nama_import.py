@@ -30,7 +30,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 from .effects import effect_info
 from .fades import FADE_IDS
@@ -47,6 +47,13 @@ SAME_TIME = 0.0005
 # How much later a ramp starts when its parameter also jumps at its start
 AFTER_JUMP = 0.001
 
+# The controllers that are oscillators (sine, drawn, drawn in a file)
+OSCILLATORS = {"kos", "kog", "kf"}
+DRAWN_FILES = ("~/.ecasound/generic_oscillators", "/usr/local/share/ecasound/generic_oscillators",
+               "/usr/share/ecasound/generic_oscillators")
+# A new envelope send's High, and so the level of the oscillator it follows
+WAVE_DB = -30.0
+
 PRESET_FILES = ("~/.ecasound/effect_presets", "/usr/local/share/ecasound/effect_presets",
                 "/usr/share/ecasound/effect_presets")
 
@@ -55,6 +62,25 @@ PRESET_FILES = ("~/.ecasound/effect_presets", "/usr/local/share/ecasound/effect_
 SIDE_FILE = "mixlab.json"
 
 Points = List[Tuple[float, float]]
+
+
+class Wave(NamedTuple):
+    """A value that an oscillator moves, between two others"""
+    low: float
+    high: float
+    freq: float
+    phase: float = 0.0          # (degrees)
+    shape: int = 0              # (as the Oscillator effect's: a sine)
+    first: float = 0.0          # where it stays without a frequency
+
+    def scaled(self, by: float) -> "Wave":
+        return self._replace(low=self.low * by, high=self.high * by, first=self.first * by)
+
+    def later(self, seconds: float) -> "Wave":
+        return self._replace(phase=(self.phase - 360 * self.freq * seconds) % 360)
+
+
+Moves = Dict[int, Union[Points, Wave]]
 
 
 class NamaError(Exception):
@@ -155,6 +181,60 @@ def controller_points(kind: str, values: List[float]) -> Optional[Points]:
     return [(t, low + v * (high - low)) for t, v in sorted(points, key=lambda p: p[0])]
 
 
+def drawn_shape(mode: float, first: float, last: float,
+                points: List[float]) -> Optional[Tuple[int, float, float, float]]:
+    """Which of the Oscillator's waves a drawn one is: (shape, phase in
+    degrees, its lowest value, its highest), None if none of them"""
+    import numpy as np
+    xs, ys = [0.0] + points[::2] + [1.0], [first] + points[1::2] + [last]
+    if len(xs) != len(ys) or any(b < a for a, b in zip(xs, xs[1:])):
+        return None
+    at = (np.arange(720) + 0.5) / 720
+    if mode == 0:               # (each value held until the next point)
+        drawn = np.array(ys)[np.searchsorted(xs, at, side="right") - 1]
+    else:
+        drawn = np.interp(at, xs, ys)
+    low, high = (min(ys), max(ys)) if mode else (float(drawn.min()), float(drawn.max()))
+    if high - low < 1e-6:
+        return None
+    drawn = (drawn - low) / (high - low) * 2 - 1
+    waves = (np.sin(2 * np.pi * at), 4 * np.abs((at + 0.75) % 1 - 0.5) - 1,
+             2 * ((at + 0.5) % 1) - 1, 1 - 2 * ((at + 0.5) % 1), np.where(at < 0.5, 1.0, -1.0))
+    off, shape, turn = min((float(np.sqrt(np.mean((np.roll(w, -k) - drawn) ** 2))), s, k)
+                           for s, w in enumerate(waves) for k in range(0, 720, 2))
+    return (shape, turn / 2, low, high) if off < 0.05 else None
+
+
+def _within(info, value: float) -> float:
+    """A value kept where a parameter's may be"""
+    value = value if info.min is None else max(value, info.min)
+    return value if info.max is None else min(value, info.max)
+
+
+def controller_wave(kind: str, values: List[float],
+                    drawn: Dict[int, List[float]]) -> Optional[Wave]:
+    """What an ecasound controller that is an oscillator does (None: not
+    one that can be).  drawn: the waves of its file, by number"""
+    if kind not in OSCILLATORS or len(values) < 5:
+        return None
+    low, high, freq = values[1:4]
+    if kind == "kos":
+        # (a phase of 1: half a wave)
+        return Wave(low, high, freq, 180 * values[4] % 360, 0, high)
+    if kind == "kog":
+        points = values[6:] if len(values) >= 8 else []
+        ends, points = points[:2], points[2:2 + 2 * int(values[5])]
+    else:
+        points = drawn.get(int(values[5]), []) if len(values) > 5 else []
+        ends, points = points[:2], points[2:]
+    found = drawn_shape(values[4], *ends, points) if len(ends) == 2 else None
+    if found is None:
+        return None
+    shape, phase, bottom, top = found
+    return Wave(low + bottom * (high - low), low + top * (high - low), freq, phase, shape,
+                low + ends[0] * (high - low))
+
+
 # ----------------------------------------------------------------------
 # The conversion
 # ----------------------------------------------------------------------
@@ -168,16 +248,25 @@ class Fx:
         self.effect_id, self.name, self.params = effect_id, name, dict(params)
         self.enabled, self.bus = enabled, bus
         self.moves: Dict[str, Points] = {}
+        self.waves: Dict[str, Wave] = {}
+        # An envelope send's: the track, the effect and its parameter
+        self.target: Optional[Tuple["NewTrack", "Fx", str]] = None
 
     def neutral(self) -> bool:
         """Whether it is a volume or a pan that changes nothing"""
-        return not self.moves and self.params in ({"gain-db": 0.0}, {"right-%": 50.0})
+        return not self.moves and not self.waves and self.params in ({"gain-db": 0.0}, {"right-%": 50.0})
 
     def data(self) -> dict:
         data = {"effect_id": self.effect_id, "name": self.name, "enabled": self.enabled,
                 "parameters": [{k: v} for k, v in self.params.items()]}
         if self.bus is not None:
             data["bus"] = self.bus.id
+        if self.target is not None:
+            track, fx, param = self.target
+            data["target"] = {"track_id": track.id, "effect_id": fx.effect_id, "param": param}
+            same = [e for e in track.effects if e.effect_id == fx.effect_id]
+            if len(same) > 1:
+                data["target"]["instance"] = next(k for k, e in enumerate(same) if e is fx)
         return data
 
 
@@ -216,6 +305,7 @@ class NewTrack:
         self.output: Optional["NewTrack"] = None
         self.length = 0.0                       # (its file's, in seconds)
         self.pieced = False
+        self.unheard = False                    # (a bus that goes nowhere)
         self.effects: List[Fx] = []
         self.volume: Optional[Fx] = None        # the one Nama shows as its volume
         self.pan: Optional[Fx] = None           # (the same for its pan)
@@ -262,7 +352,9 @@ class NewTrack:
             data["mute"] = self.mute
         if self.offset:
             data["offset"] = self.offset
-        if self.output is not None and self.output.id:
+        if self.unheard:
+            data["output"] = "nowhere"
+        elif self.output is not None and self.output.id:
             data["output"] = self.output.id
         data["effects"] = [e.data() for e in self.effects]
         return data
@@ -387,6 +479,32 @@ class Converter:
                         self._presets.setdefault(key.strip(), body.strip())
         return self._presets
 
+    def drawn(self) -> Dict[int, List[float]]:
+        """ecasound's drawn waves, by number: the values of their start and
+        end, then the time and the value of each point"""
+        found: Dict[int, List[float]] = {}
+        for name in DRAWN_FILES:
+            try:
+                text = Path(name).expanduser().read_text(errors="replace")
+            except OSError:
+                continue
+            for line in text.replace("\\\n", " ").splitlines():
+                key, sep, body = line.partition("=")
+                if sep and key.strip().isdigit():
+                    try:
+                        found.setdefault(int(key), [float(v) for v in body.split()])
+                    except ValueError:
+                        continue
+        # (the one its installation always has)
+        found.setdefault(0, [0.0, 0.0, 0.5, 1.0])
+        return found
+
+    def _controller(self, kind: str, values: List[float]) -> Union[Points, Wave, None]:
+        """What a controller does to its value (None: not one that can be)"""
+        if kind in OSCILLATORS:
+            return controller_wave(kind, values, self.drawn() if kind == "kf" else {})
+        return controller_points(kind, values)
+
     def _note(self, text: str):
         if text not in self.notes:
             self.notes.append(text)
@@ -394,10 +512,10 @@ class Converter:
     # -- effects ---------------------------------------------------------
 
     def _effect(self, track: str, kind: str, values: List[float], name: str = "",
-                moves: Optional[Dict[int, Points]] = None) -> Optional[List[Fx]]:
+                moves: Optional[Moves] = None) -> Optional[List[Fx]]:
         """An ecasound chain operator as MixLab effects (None: it has no
-        equivalent).  moves: the points of the values that move, by
-        position"""
+        equivalent).  moves: the points of the values that move, or the wave
+        that moves them, by position"""
         moves = moves or {}
         value = values[0] if values else 0.0
         if kind == "eadb" and (len(values) < 2 or values[1] == 0):
@@ -407,13 +525,15 @@ class Converter:
         elif kind == "ea":
             # (percent; the amplitude goes up to 1, a gain does the rest)
             points = moves.pop(0, None)
-            top = max([value] + [v for _, v in points or []])
+            wave = points if isinstance(points, Wave) else None
+            top = max([value] + (list(wave[:2]) if wave else [v for _, v in points or []]))
             if not points and value > 0:
                 result = [gain(20 * math.log10(value / 100), name or "Volume/Gain")]
             else:
                 scale = max(100.0, top)
                 fx = Fx("amplitude", name or "Amplitude", [("amplitude", value / scale)])
-                self._move(fx, "amplitude", [(t, v / scale) for t, v in points or []])
+                self._move(fx, "amplitude", wave.scaled(1 / scale) if wave else
+                           [(t, v / scale) for t, v in points or []])
                 result = [fx] + ([gain(20 * math.log10(scale / 100))] if scale > 100 else [])
         elif kind in ("epp", "efl", "efh", "eal"):
             effect_id, title, param = {
@@ -437,7 +557,7 @@ class Converter:
         return result
 
     def _ladspa(self, track: str, label: str, values: List[float], name: str,
-                moves: Dict[int, Points]) -> Fx:
+                moves: Moves) -> Fx:
         plugin = ladspa_plugin(label)
         if plugin is None:
             self._note(f"{track}: the LADSPA plugin {label} is not installed here, or does not "
@@ -477,10 +597,11 @@ class Converter:
                         title: str) -> Optional[List[Fx]]:
         body = re.sub(r"%(\d+)", lambda m: repr(values[int(m.group(1)) - 1])
                       if 0 < int(m.group(1)) <= len(values) else m.group(0), body)
-        result: List[Fx] = []
+        # (each operator, then what moves its values)
+        ops: List[Tuple[str, List[float], Moves]] = []
         for word in body.split():
-            if word.startswith("-pp"):
-                continue        # (the names and defaults of its parameters)
+            if word.startswith(("-pp", "-pd:")):
+                continue        # (its description, its parameters' names)
             match = re.fullmatch(r"-((?:eli?:)?[^:,]+(?:://[^,]+)?)(?:[:,](.*))?", word)
             if match is None:
                 return None
@@ -488,17 +609,30 @@ class Converter:
                 numbers = [float(v) for v in (match.group(2) or "").split(",") if v]
             except ValueError:
                 return None
-            fx = self._effect(track, match.group(1), numbers, title)
+            kind = match.group(1)
+            if kind in OSCILLATORS or kind in ("kl", "kl2", "klg"):
+                moved = self._controller(kind, numbers)
+                if moved is None or not ops:
+                    return None
+                ops[-1][2][int(numbers[0]) - 1] = moved
+            else:
+                ops.append((kind, numbers, {}))
+        result: List[Fx] = []
+        for kind, numbers, moves in ops:
+            fx = self._effect(track, kind, numbers, title, moves)
             if fx is None:
                 return None
             result += fx
         return result
 
     @staticmethod
-    def _move(fx: Fx, param: str, points: Optional[Points]):
-        """Have a parameter follow points.  Its values stay as they are,
-        even outside the range shown: both programs play them"""
-        if points:
+    def _move(fx: Fx, param: str, points: Union[Points, Wave, None]):
+        """Have a parameter follow points, or a wave.  Its values stay as they
+        are, even outside the range shown: both programs play them"""
+        if isinstance(points, Wave):
+            fx.waves[param] = points
+            fx.params[param] = (points.low + points.high) / 2
+        elif points:
             fx.moves[param] = points
             fx.params[param] = points[0][1]     # (as ecasound: before its first point)
 
@@ -521,18 +655,20 @@ class Converter:
                 new.mute = True
             elif op["id"] == track.get("pan") and track.get("old_pan_level") is not None:
                 values[0] = float(track["old_pan_level"])
-            moves: Dict[int, Points] = {}
+            moves: Moves = {}
             for c in self.fx.values():
                 if c.get("parent") != op["id"]:
                     continue
                 numbers = [float(v) for v in c.get("params") or []]
-                points = controller_points(c["type"], numbers)
-                if points is None:
+                points = self._controller(c["type"], numbers)
+                if points is None or c.get("owns"):
                     self.left_out.append(f"{name}: the controller {c['type']} on {kind}")
+                elif isinstance(points, Wave):
+                    moves[int(numbers[0]) - 1] = points.later(late)
                 else:
                     moves[int(numbers[0]) - 1] = [(t + late if t > 0 else t, v) for t, v in points]
             if kind == "ea" and not op.get("bypassed") and op["id"] != track.get("vol"):
-                spans = ramps(moves.get(0))
+                spans = ramps(moves[0] if isinstance(moves.get(0), list) else None)
                 if spans:
                     for start, end, rises in spans:
                         new.effects.append(fade_fx(start, end, rises))
@@ -703,7 +839,7 @@ class Converter:
             if t.output is not bus:
                 continue
             extra = [e for e in t.effects if not e.effect_id.startswith("fade-")
-                     and (e.moves or not e.enabled or e.effect_id not in ("gain", "pan"))]
+                     and (e.moves or e.waves or not e.enabled or e.effect_id not in ("gain", "pan"))]
             if t.file is None or extra or t.mute:
                 return False
             start, end, soft = max(0.0, t.offset), t.offset + t.length, 0.0
@@ -836,6 +972,7 @@ class Converter:
                     new.pieced = True
                     self._note(f"{new.name}: what goes to this bus is made its pieces")
                 new.settle()
+        self._convert_waves()
         if skipped:
             self._note(f"Not brought: {len(skipped)} tracks turned off and without a "
                               f"recording ({', '.join(sorted(skipped))})")
@@ -849,6 +986,52 @@ class Converter:
         comments = project.get("track_comments") if isinstance(project, dict) else None
         for name, comment in sorted((comments or {}).items()):
             self.left_out.append(f"{name}: its comment: {comment}")
+
+    def _convert_waves(self):
+        """The values that oscillators move: each by a bus of its own, not
+        heard, with an Oscillator and an envelope send that follows its wave"""
+        for track in list(self.tracks):
+            for fx in track.effects:
+                for param, wave in fx.waves.items():
+                    self._wave(track, fx, param, wave)
+
+    def _wave(self, track: NewTrack, fx: Fx, param: str, wave: Wave):
+        from .envelope_sends import _unit
+        title = f"{track.name}: the oscillator on {fx.name}"
+        info = effect_info(fx.effect_id)
+        info = info.param(param) if info is not None else None
+        if info is None or info.kind != "continuous":
+            self.left_out.append(title)
+            return
+        _, per, ratio = _unit(info)
+        low, high = wave.low, wave.high
+        for limit, over in ((info.min, min), (info.max, max)):
+            if limit is not None and over(low, high, limit) != limit:
+                self._note(f"{title} goes past what the effect takes: it stops there")
+        if ratio:
+            low, high = (max(v, info.min or 1e-6) for v in (low, high))
+            fx.params[param] = math.sqrt(low * high)
+            depth = math.log2(high / low) / 2 / per
+            if not info.in_db:
+                self._note(f"{title} moves by octaves, not by Hz: it sounds a little different")
+        else:
+            depth = (high - low) / 2 / per
+            fx.params[param] = _within(info, fx.params[param])
+        if wave.freq <= 0:              # (as ecasound: it stays there)
+            fx.params[param] = _within(info, wave.first)
+            return
+        if wave.freq < 0.05:
+            self.left_out.append(f"{title}, slower than MixLab's")
+            return
+        bus = self._new(f"{track.name} {fx.name} oscillator")
+        bus.unheard = True
+        send = Fx("envelope-send", "Envelope send", [
+            ("follows", 1.0), ("depth", round(depth, 6)), ("high-db", WAVE_DB)])
+        send.target = (track, fx, param)
+        bus.effects = [Fx("oscillator", "Oscillator", [
+            ("wave", float(wave.shape)), ("freq", wave.freq), ("phase", round(wave.phase, 4)),
+            ("level-db", WAVE_DB)]), send]
+        bus.settle()
 
     def _is_send(self, track: dict, group: str) -> bool:
         """Whether a track that plays another one only gives it a level on
@@ -872,7 +1055,8 @@ class Converter:
 
     def _sends(self, taps: List[Tuple[dict, Optional[NewTrack]]], feeds: Dict[str, NewTrack]):
         """The tracks that play another track: sends"""
-        def send(source: str, to: NewTrack, level: float, points: Optional[Points] = None):
+        def send(source: str, to: NewTrack, level: float,
+                 points: Union[Points, Wave, None] = None):
             fx = Fx("send", f"Send to {to.name}", [("level-db", level)], bus=to)
             self._move(fx, "level-db", points)
             self.made[source].effects.append(fx)
@@ -889,7 +1073,7 @@ class Converter:
                 self._chain(t, own)
                 if own.volume in own.effects:
                     level = own.volume.params["gain-db"]
-                    points = own.volume.moves.get("gain-db")
+                    points = own.volume.moves.get("gain-db") or own.volume.waves.get("gain-db")
             send(source, to, level, points)
         for t in self.nama:
             kind, to = t.get("send_type"), t.get("send_id")

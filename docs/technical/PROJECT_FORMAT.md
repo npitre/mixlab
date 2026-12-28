@@ -294,7 +294,7 @@ links:
 
 | Key | What it holds | Default |
 |-----|---------------|---------|
-| `name` | The project's name. | `Untitled` |
+| `name` | The project's name, which `:project-name` changes. A project still called `Untitled` takes its file's name when MixLab saves it. | `Untitled` |
 | `sample_rate` | The rate in Hz at which the mix runs and plays. Exports use it unless `export` gives a rate of their own. Track files at other rates are resampled. MixLab sets it from the first file added to a new project. `:sample-rate` and the master mix's Sample rate line change it. It is a whole number from 8000 to 384000. | 44100 |
 | `format` | Kept for older versions of MixLab and otherwise unused. MixLab writes back what it read. The export's format is set in `export`. | `s24_le` |
 | `current_position` | Where playback was when the project was saved. Loading the project goes back there. | 0 |
@@ -328,6 +328,7 @@ the project starts from them.
 | `opus` | The Opus bit rate in kbit/s, from 32 to 510. | 160 |
 | `start` | The number of the marker where the export starts. Without it, the export starts at the beginning. | |
 | `end` | The number of the marker where the export ends. Without it, the export goes to the end. | |
+| `start_time`, `end_time` | Instead of `start` or `end`, a time in seconds. | |
 | `file` | The exported file's name without its extension, relative to the project's folder. Without it, the export takes the project file's name. | |
 | `sample_rate` | The file's sample rate, from 8000 to 384000 Hz. Without it, the export takes the master mix's rate. MP3 holds no more than 48 kHz, so a higher rate gives 44.1 kHz for the multiples of 11025 and 48 kHz for the others. Opus is always written at 48 kHz. | |
 
@@ -363,7 +364,7 @@ There are four kinds of track, told apart by their keys:
 |-----|---------------|---------|
 | `file` | The audio file's path. A relative path starts from the folder of the project file. A save writes the path of a file inside the project's folder relative to it, so that the folder can be moved whole. An absolute path to a file elsewhere stays as it is. A save to another folder rewrites the relative paths so that they still lead to the same files. | |
 | `offset` | Where the file starts in the project, in seconds. A positive offset starts it that much later, with silence before. A negative offset leaves out the file's first seconds. It is left out when 0. | 0 |
-| `takes` | The takes recorded for this track: a list of mappings, each with a `file` and an `offset`. A recorded track lists the take it was made from. A track made of pieces lists those of its pieces taken out. When a passage is played from another file (`:comp`), a file listed here plays at the offset given here, the time it was recorded. It is left out when empty. | |
+| `takes` | The takes recorded for this track: a list of mappings, each with a `file`, an `offset`, and `recorded`: when it was recorded, a text such as `2026-12-27T21:14:03-05:00`. A take recorded before MixLab 1.4 has no `recorded`: the date of its file is used. A recorded track lists the take it was made from. A track made of pieces lists those of its pieces taken out. When a passage is played from another file (`:comp`), a file listed here plays at the offset given here, the time it was recorded. It is left out when empty. | |
 
 ### Buses
 
@@ -401,7 +402,7 @@ then `output`.
 | Key | Where the track goes |
 |-----|----------------------|
 | `output: N` | To the bus whose `track_id` is N. An output that names no bus, or that would make a loop, goes back to the master mix when the file is loaded. |
-| `output: nowhere` | Nowhere. This is for a bus that the master mix sends to: it is not heard until it is given a device. |
+| `output: nowhere` | Nowhere: it is not heard. This is for a bus that the master mix sends to, until it is given a device, and for a bus made for its envelope only. |
 | `device` | To an output device of its own, given by its PipeWire node name: a headphone mix, for example. An empty string means the system's default device. `device_label` holds the name shown for it, and is optional. |
 | `stem` | To a file of its own when the project is exported, instead of into the mix. The value is the file's name, which goes beside the export's file. It cannot contain a slash or a backslash, nor be `.` or `..`. |
 
@@ -419,12 +420,15 @@ Each effect in a track's `effects` list is a mapping:
 | `enabled` | Whether the effect runs. A disabled effect lets the sound through unchanged. | true |
 | `parameters` | The parameters' values: a list of one-key mappings, `- name: value`. | |
 | `bus` | For a send only: the `track_id` of the bus it sends to. | |
+| `sidechain` | For a send only: the effect whose sidechain input it goes to, in place of `bus` (see [Sends](#sends)). | |
+| `target` | For an envelope send only: the parameter it moves (see [Envelope sends](#envelope-sends)). | |
+| `not_moved` | For an envelope send only: of the parameters linked to its target, a list of those it does not move. | |
 
 ### Effect ids
 
 - **Built-in effects** have a plain name: `gain`, `pan`, `mono`,
   `amplitude`, `lowpass`, `highpass`, `clip`, `truepeak-limiter`,
-  `time-delay`, `fade-in`, `fade-out` and `send`. `limiter` is the
+  `time-delay`, `oscillator`, `fade-in`, `fade-out`, `send` and `envelope-send`. `limiter` is the
   master mix's limiter, and only the master mix has one.  A fade's
   parameters are `starts-at` (a fade-in) or `ends-at` (a fade-out), in
   seconds of the project, `length-ms`, and `curve`: 0 linear, 1 equal
@@ -453,7 +457,7 @@ names are unknown, MixLab leaves the list as it is and gives the effect
 the values by position.
 
 Every effect added to a chain (not a track's own volume and pan, a fade, a
-send or the limiter) has one more parameter, last, of MixLab's own: `On`,
+send, an envelope send or the limiter) has one more parameter, last, of MixLab's own: `On`,
 1 when it is on, 0 when it is off (what it gets goes through, as
 bypassed), in between while a ramp crossfades.  It is written only when it
 is not 1, and is 1 when missing.  Its automation is written as any
@@ -491,12 +495,39 @@ its `level-db`. The rest of the chain carries on unchanged. A send
 before the volume works as a pre-fader send, and a send after it as a
 post-fader send. Its `bus` key names the bus by `track_id`.
 
-A send that names no bus, that names a track that is not a bus, or that
-would make a loop, goes nowhere after loading. A send in the master mix
+A send can go to the sidechain input of an effect instead: it then has
+`sidechain` in place of `bus`, which names the effect by its `track_id` and
+its `effect_id`, with `instance` when the track has several effects of that
+kind.
+
+A send that names no bus and no effect, that names a track that is not a
+bus or an effect without a sidechain input, or that would make a loop, goes nowhere after loading. A send in the master mix
 may only go to a bus that nothing else goes or sends to, and that sends
-nothing itself. If that bus has no device, its output becomes `nowhere`
+nothing and moves nothing itself. If that bus has no device, its output becomes `nowhere`
 when the file is loaded. The [routing design](ROUTING_DESIGN.md) gives the
 full rules.
+
+### Envelope sends
+
+An envelope send (`envelope-send`) moves a parameter of another track, of a
+bus, of the master mix, or of an effect after it in its own chain, with the
+loudness of the sound at its place in the chain. Its `target` names that parameter as automations do:
+
+```yaml
+target:
+  track_id: 12
+  effect_id: gain
+  param: gain-db
+```
+
+`instance` is added when the track has several effects of that kind. Each
+entry of `not_moved` has the same keys. The `depth` parameter is in the
+unit of the parameter moved, or in octaves for a frequency.
+
+A target that does not exist, that cannot be moved, or that would make a
+loop, is dropped when the file is loaded. A target that comes before the
+envelope send in its own chain is kept, but not moved. The [envelope send
+design](ENVELOPE_SEND_DESIGN.md) says what each parameter does.
 
 ## Naming a parameter
 
@@ -579,8 +610,9 @@ parameter that overrides something uses the long form, with `value` and
 the settings it overrides. When saving, MixLab writes each setting at
 the highest level that all the parameters below it share. The side is an
 exception: it is written for the whole entry or for single parameters,
-never for an effect. A ramp or a side that equals the default is left
-out. The type is always written, and must be one of these two:
+never for an effect. A ramp or a side is written when it was chosen for
+the automation, even if it equals the default, and left out when the
+automation follows the default. The type is always written, and must be one of these two:
 
 - **`step`**: the parameter moves from the value in effect to the new
   value over `ramp_period` seconds. A ramp of 0 makes the change at

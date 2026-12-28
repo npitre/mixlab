@@ -8,6 +8,7 @@ import threading
 from typing import List
 
 from .base import Mode, KeyBinding
+from ..project import Moment
 from ..screen import Page
 
 # Keys that only move or change playback: the export goes on meanwhile
@@ -78,7 +79,8 @@ class ExportMode(Mode):
             self.interface.status_message = f"Export failed: {error}"
         elif result:
             self.interface.status_message = (f"Exported to {self.output_path.name}: "
-                                             f"{describe_export(result)}")
+                                             f"{describe_export(result)}"
+                                             + self.interface.missing_note())
         else:
             self.interface.status_message = "Export cancelled (previous export, if any, left untouched)"
         self.interface.refresh()
@@ -105,7 +107,7 @@ NEEDS = {"mp3": ("mp3_encoder", "LAME (libmp3lame)",
 
 
 class ExportSettingsMode(Mode):
-    """The export screen: what is exported (from a marker to another, the
+    """The export screen: what is exported (from a marker or a time to another, the
     whole project by default; its start, end and duration shown), the
     format (FLAC, WAV, MP3 or Opus) and its options, the file; then Export.
     The settings are the project's (saved with it).
@@ -151,10 +153,11 @@ class ExportSettingsMode(Mode):
         end = s.end.time if s.end is not None else self.interface.controller.get_length()
         return start, end
 
-    def _marker_text(self, marker, none: str) -> str:
-        if marker is None:
-            return none
-        return f"marker {marker.number} ({marker.name})"
+    def _place_text(self, place, none: str, time: float) -> str:
+        if isinstance(place, Moment):
+            return clock(time)
+        name = none if place is None else f"marker {place.number} ({place.name})"
+        return f"{name} at {clock(time)}"
 
     def describe(self, row: str) -> str:
         """A line's label and value"""
@@ -162,9 +165,9 @@ class ExportSettingsMode(Mode):
         s = self.settings
         start, end = self._range()
         if row == "start":
-            return f"Start: {self._marker_text(s.start, 'the start of the project')} at {clock(start)}"
+            return f"Start: {self._place_text(s.start, 'the start of the project', start)}"
         if row == "end":
-            return f"End: {self._marker_text(s.end, 'the end of the project')} at {clock(end)}"
+            return f"End: {self._place_text(s.end, 'the end of the project', end)}"
         if row == "format":
             return f"Format: {FORMAT_NAMES[s.format]}"
         if row == "rate":
@@ -185,7 +188,7 @@ class ExportSettingsMode(Mode):
 
     # the lines Enter opens a list or a prompt on (marked […], as elsewhere)
     OPENS = ("start", "end", "format", "rate", "bits", "level", "mp3", "opus", "file")
-    HINTS = {"start": "Enter chooses a marker", "end": "Enter chooses a marker",
+    HINTS = {"start": "Enter sets a marker or a time", "end": "Enter sets a marker or a time",
              "format": "Enter chooses", "rate": "Enter chooses", "bits": "Enter chooses",
              "dither": "Enter toggles", "level": "Enter chooses", "mp3": "Enter chooses",
              "opus": "Enter chooses",
@@ -274,7 +277,7 @@ class ExportSettingsMode(Mode):
         row = self.selected if self.selected in self.rows() else "export"
         s = self.settings
         if row in ("start", "end"):
-            return self._choose_marker(row)
+            return self._choose_place(row)
         if row == "rate":
             return self._choose_rate()
         if row == "format":
@@ -345,7 +348,7 @@ class ExportSettingsMode(Mode):
             interface=self.interface, title=title,
             get_items=lambda text: [(d, v) for d, v in items
                                     if all(w in d.lower() for w in text.lower().split())],
-            on_select=select, on_cancel=cancel, prompt="Filter: ", selected=current))
+            on_select=select, on_cancel=cancel, prompt="Selection filter: ", selected=current))
         return True
 
     def _choose(self, row, title, items, current, apply) -> bool:
@@ -354,29 +357,28 @@ class ExportSettingsMode(Mode):
                 self._changed(row)
         return self._list(title, items, current, chosen)
 
-    def _choose_marker(self, row: str) -> bool:
-        """A marker for the start or the end (or the project's own)"""
-        project = self.interface.project
-        s = self.settings
-        own = "start" if row == "start" else "end"
-        length = self.interface.controller.get_length()
-        items = [(f"The {own} of the project, at {clock(0.0 if row == 'start' else length)}", "-")]
-        for m in project.markers:
-            if m.number == 0 and m.time == 0.0:
-                continue
-            items.append((f"Marker {m.number} ({m.name}) at {clock(m.time)}", str(m.number)))
-        current = getattr(s, row)
+    def _choose_place(self, row: str) -> bool:
+        """The start or the end: a marker, a time, or the project's own"""
+        from ..widgets.place import PlaceSelector
+        ui, s = self.interface, self.settings
+        at = clock(0.0 if row == "start" else ui.controller.get_length())
 
-        def chosen(value):
-            marker = None if value == "-" else project.get_marker(int(value))
-            setattr(s, row, marker)
+        def done(place):
+            setattr(s, row, place)
             start, end = self._range()
             self._changed(row)
             if end <= start:
-                self.interface.notice(f"{self.describe(row)} - the end must come after the start")
+                ui.notice(f"{self.describe(row)} - the end must come after the start")
 
-        return self._list(f"The export's {row}", items,
-                          str(current.number) if current is not None else "-", chosen)
+        def cancelled():
+            ui.status_message = "Unchanged"
+        # (a marker 0 at the start: the project's start, already there)
+        ui.mode_manager.push_mode(PlaceSelector(
+            ui, f"The export's {row}", done, cancelled, current=getattr(s, row),
+            own=f"The {row} of the project, at {at}",
+            markers=[m for m in ui.project.markers if m.number != 0 or m.time != 0.0
+                     or m is getattr(s, row)]))
+        return True
 
     def _type_file(self) -> bool:
         from ..project import EXPORT_EXTENSIONS

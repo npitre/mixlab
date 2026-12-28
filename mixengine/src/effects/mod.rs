@@ -16,14 +16,19 @@
 mod builtin;
 pub mod check;
 pub mod clap;
+pub mod envelope_send;
 pub mod ladspa;
 pub mod lv2;
+mod oscillator;
 
 use std::ops::Range;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::bail;
 use crate::envelope::Envelope;
 use crate::error::Result;
+use crate::routing::{put, take, Line, Reading};
 
 pub use builtin::{delay_max, rate_scale, Clip, Delay, Gain, Highpass, LimiterSettings, Lowpass,
                   Pan, TruePeakLimiter, DELAY_MAX};
@@ -76,6 +81,106 @@ pub trait Effect: Send {
     fn sending(&self) -> Option<&Buffers> {
         None
     }
+    /// A setting changed while it may be heard: as set_param, without a jump
+    /// where it can
+    fn set_by_hand(&mut self, i: usize, v: f32) {
+        self.set_param(i, v);
+    }
+    /// The project frame of the first one it is about to process
+    fn at(&mut self, _frame: u64) {}
+    /// Whether it makes sound of silence (its chain then never rests: see
+    /// Chain::rest)
+    fn sounds(&self) -> bool {
+        false
+    }
+    /// Whether more silence would change nothing in it: it, or its chain,
+    /// may rest (a plugin does not tell: see REST_PLUGIN_SECONDS)
+    fn settled(&self) -> bool {
+        true
+    }
+    /// What its sidechain input gets over the next block (`side`: 0 left, 1
+    /// right), None: silence, until told otherwise.  Nothing to an effect
+    /// without one.
+    fn set_sidechain(&mut self, _side: usize, _sound: Option<&[f32]>) {}
+    /// An envelope send's movement this block, per frame (see
+    /// envelope_send::EnvelopeSend); then the level it hears (a peak),
+    /// whether it is away from 0, back to it (a start), and where it is
+    /// (to go on from in a chain made anew)
+    fn movement(&self) -> Option<&[f32]> {
+        None
+    }
+    fn level(&self) -> f32 {
+        0.0
+    }
+    fn moving(&self) -> bool {
+        false
+    }
+    fn restart(&mut self) {}
+    fn state(&self) -> Option<(f64, u64)> {
+        None
+    }
+    fn resume(&mut self, _state: (f64, u64)) {}
+}
+
+/// A parameter an envelope send moves
+/// (docs/technical/ENVELOPE_SEND_DESIGN.md)
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoveSpec {
+    /// The effect moved, by its EffectSpec::id (none there: nothing is
+    /// moved), and which parameter
+    pub effect: u64,
+    pub param: usize,
+    /// What the movement is multiplied by (a link's formula)
+    pub factor: f32,
+    /// Moved by ratio: the movement in octaves
+    pub log: bool,
+    /// Where it stays; a value set outside is not moved
+    pub min: f32,
+    pub max: f32,
+    /// Those of one number (but 0) moving one parameter do not add up: the
+    /// largest movement counts (the pieces of one track, which are one
+    /// sound).  Not those following the wave.
+    pub together: u64,
+}
+
+impl MoveSpec {
+    /// What a "send" to the sidechain input of an effect (its id) has
+    pub fn sidechain(effect: u64) -> [MoveSpec; 2] {
+        [0, 1].map(|c| MoveSpec { effect, param: SIDECHAIN + c, factor: 1.0, log: false,
+                                  min: f32::MIN, max: f32::MAX, together: 0 })
+    }
+}
+
+/// What an effect's sidechain input is given, for the plugin hosts
+pub(crate) struct Sidechain {
+    bufs: Buffers,
+}
+
+impl Sidechain {
+    pub(crate) fn new() -> Self {
+        Sidechain { bufs: new_buffers() }
+    }
+
+    /// See Effect::set_sidechain
+    pub(crate) fn set(&mut self, side: usize, sound: Option<&[f32]>) {
+        match sound {
+            Some(s) => self.bufs[side][..s.len()].copy_from_slice(s),
+            None => self.bufs[side].fill(0.0),
+        }
+    }
+
+    /// What channel k of `count` gets of it, for these frames of the block:
+    /// its side, or both together when there is one channel only
+    pub(crate) fn give(&self, k: usize, count: usize, r: Range<usize>, out: &mut [f32]) {
+        if count > 1 {
+            out.copy_from_slice(&self.bufs[k.min(1)][r]);
+            return;
+        }
+        let [left, right] = &self.bufs;
+        for ((o, a), b) in out.iter_mut().zip(&left[r.clone()]).zip(&right[r]) {
+            *o = 0.5 * (a + b);
+        }
+    }
 }
 
 /// What to instantiate
@@ -101,11 +206,39 @@ pub struct EffectSpec {
     /// as a mute), it changes along the song: see Chain::process.
     pub on: f32,
     pub on_envelope: Option<Envelope>,
+    /// Which one it is, for an envelope send to name it (0: none does); it
+    /// stays its own as the chain around it changes
+    pub id: u64,
+    /// An "envelope-send": what it moves.  A "send": the sidechain input it
+    /// goes to, if it does (see MoveSpec::sidechain)
+    pub moves: Vec<MoveSpec>,
+    /// Whether an envelope send moves its first parameter: a pan is then
+    /// not one that keeps a mono track mono (see pan_stays_mono).  The
+    /// engine's to say (routing::mark_moved).
+    pub moved: bool,
+    /// What an "envelope-send" does now, where it moves something of its own
+    /// chain (elsewhere: routing::Follower's)
+    pub reading: Arc<Reading>,
 }
 
 /// The parameter index standing for an effect's on/off (EffectSpec::on)
 /// in set_param, set_envelope and param_value
 pub const EFFECT_ON: usize = usize::MAX;
+
+/// In place of a parameter in a MoveSpec: the left side of the effect's
+/// sidechain input, SIDECHAIN + 1 the right one.  A "send" gives them
+/// sound, as an envelope send gives a parameter its movement.
+pub const SIDECHAIN: usize = usize::MAX - 2;
+
+/// The side of a sidechain input a MoveSpec's `param` stands for, if it does
+pub(crate) fn sidechain_side(param: usize) -> Option<usize> {
+    param.checked_sub(SIDECHAIN).filter(|&c| c < 2)
+}
+
+/// Effects for an export: they are not to say what they do
+pub(crate) fn unread(specs: &[EffectSpec]) -> Vec<EffectSpec> {
+    specs.iter().map(|s| EffectSpec { reading: Default::default(), ..s.clone() }).collect()
+}
 
 impl EffectSpec {
     /// The same effect, its envelopes at another rate (see
@@ -122,12 +255,19 @@ impl EffectSpec {
 
     pub fn new(kind: &str, params: &[f32]) -> Self {
         EffectSpec { kind: kind.to_string(), params: params.to_vec(), enabled: true,
-                     envelopes: Vec::new(), bus: None, on: 1.0, on_envelope: None }
+                     envelopes: Vec::new(), bus: None, on: 1.0, on_envelope: None, id: 0,
+                     moves: Vec::new(), moved: false, reading: Default::default() }
     }
 
     /// A send sending to a bus at a level (dB)
     pub fn send(bus: usize, level_db: f32) -> Self {
         EffectSpec { bus: Some(bus), ..EffectSpec::new("send", &[level_db]) }
+    }
+
+    /// A send to the sidechain input of an effect (its id), at a level (dB)
+    pub fn sidechain_send(effect: u64, level_db: f32) -> Self {
+        EffectSpec { moves: MoveSpec::sidechain(effect).into(),
+                     ..EffectSpec::new("send", &[level_db]) }
     }
 }
 
@@ -144,8 +284,11 @@ pub fn create(kind: &str, channels: usize, rate: u32) -> Result<Box<dyn Effect>>
         "limiter" => Box::new(LimiterSettings::new(channels)),
         "truepeak-limiter" => Box::new(TruePeakLimiter::new(channels, rate)),
         "delay" => Box::new(Delay::new(channels)),
+        "oscillator" => Box::new(oscillator::Oscillator::new(channels, rate)),
+        "listen" => Box::new(builtin::Listen::new(channels)),
         "time-delay" => Box::new(builtin::TimeDelay::new(channels, rate)),
         "send" => Box::new(builtin::SendFx::new(channels)),
+        "envelope-send" => Box::new(envelope_send::EnvelopeSend::new(channels, rate)),
         _ => {
             if let Some(label) = kind.strip_prefix("ladspa:") {
                 Box::new(ladspa::LadspaEffect::new(label, channels, rate)?)
@@ -167,7 +310,7 @@ pub fn output_channels(kind: &str, ch: usize) -> Result<usize> {
         "pan" => 2,
         "mono" => 1,
         "gain" | "amplitude" | "lowpass" | "highpass" | "clip" | "limiter" | "delay"
-        | "truepeak-limiter" | "send" | "time-delay" => ch,
+        | "truepeak-limiter" | "send" | "envelope-send" | "time-delay" => ch,
         _ => {
             if let Some(label) = kind.strip_prefix("ladspa:") {
                 ladspa::output_channels(label, ch)?
@@ -182,10 +325,10 @@ pub fn output_channels(kind: &str, ch: usize) -> Result<usize> {
     })
 }
 
-/// A pan that keeps a mono track mono: centered and not automated (see
-/// Pan)
+/// A pan that keeps a mono track mono: centered, neither automated nor
+/// moved (see Pan)
 fn pan_stays_mono(spec: &EffectSpec, ch: usize) -> bool {
-    spec.kind == "pan" && ch == 1
+    spec.kind == "pan" && ch == 1 && !spec.moved
         && spec.envelopes.first().map_or(true, |e| e.is_none())
         && spec.params.first().map_or(true, |&v| v == 50.0)
 }
@@ -285,9 +428,141 @@ struct Slot {
     /// Its automated values as its chain came to rest: each parameter's,
     /// then its On (see Chain::rests)
     at_rest: Vec<f32>,
+    /// EffectSpec::id
+    id: u64,
+    /// Each parameter's value at the end of the last block, of an effect
+    /// that takes per-sample values (see ramped): one changed by hand goes
+    /// there over a block, as a Gain does
+    last: Vec<f32>,
+    /// Whether each side of its sidechain input was given sound last
+    sidechain: [bool; 2],
+    /// Runs left in which another latency is taken to come from a setting
+    /// changed otherwise than by a movement (see Chain::check_moved)
+    settling: u8,
+    /// Its own rest (see Chain::slot_rests): whether it may, whether it
+    /// holds nothing (STATELESS: silence at once, whatever its values),
+    /// frames of silence for silence before it rests (beyond its latency),
+    /// how many in a row so far, whether it is at rest, and the frames it
+    /// was not given since
+    may_rest: bool,
+    stateless: bool,
+    rest_after: usize,
+    quiet_run: usize,
+    resting: bool,
+    skipped: usize,
+    /// An envelope send: frames until it starts again (see
+    /// Chain::restart_after_tail), 0: it has
+    restart_in: usize,
+}
+
+/// Slot::settling once a setting changed: a plugin may give its new latency
+/// a few runs later
+const SETTLING: u8 = 8;
+
+/// A parameter of a chain moved by envelope sends elsewhere (MoveSpec):
+/// how much, per frame of the block about to be processed, filled by what
+/// moves it (see routing::fill_moves).  Or one side of an effect's sidechain
+/// input (`param`: SIDECHAIN), the sound it gets.  Made with the routing.
+pub struct Moved {
+    pub(crate) fx: usize,
+    pub(crate) param: usize,
+    log: bool,
+    min: f32,
+    max: f32,
+    pub(crate) buf: Vec<f32>,
+    /// Not moved any more: moving it changed its effect's latency
+    pub(crate) stopped: bool,
+}
+
+impl Moved {
+    pub(crate) fn new(fx: usize, m: &MoveSpec) -> Self {
+        Moved { fx, param: m.param, log: m.log, min: m.min, max: m.max,
+                buf: vec![0.0; MAX_FRAMES], stopped: false }
+    }
+
+    /// The side of a sidechain input it is, if not a parameter
+    fn side(&self) -> Option<usize> {
+        sidechain_side(self.param)
+    }
+
+    /// The parameter moved by so much, given its value without
+    fn value(&self, base: f32, by: f32) -> f32 {
+        if by == 0.0 || !(base >= self.min && base <= self.max) {
+            return base;
+        }
+        let v = if self.log { base * by.exp2() } else { base + by };
+        if v.is_finite() { v.clamp(self.min, self.max) } else { base }
+    }
+}
+
+/// A parameter moved by an envelope send before it in the same chain.  The
+/// chain sees to it, at each block, between the two effects: nothing else
+/// has to be done first, and nothing is read further ahead.
+struct Within {
+    from: usize,
+    to: Moved,
+    factor: f32,
+    /// The movements, late by the latency of the effects between
+    line: Line,
+    delay: usize,
+    /// Frames until the last movement given is out of the line
+    left: usize,
+    /// After a start with a tail (see Chain::restart_after_tail): how many
+    /// frames are still moved as they were, and how many more not at all
+    tail: usize,
+    unmoved: usize,
+}
+
+/// What each envelope send of these effects moves after it in the chain
+fn within(specs: &[EffectSpec], slots: &[Slot], rate: u32) -> Vec<Within> {
+    let mut out = Vec::new();
+    for (from, spec) in specs.iter().enumerate() {
+        for m in &spec.moves {
+            let Some(fx) = moved_within(specs, from, m) else { continue };
+            if m.param < slots[fx].params.len() {
+                let size = delay_max(rate) + MAX_FRAMES + 2
+                    + (envelope_send::AHEAD_MAX_MS * rate as f32 / 1000.0).ceil() as usize;
+                out.push(Within { from, to: Moved::new(fx, m), factor: m.factor,
+                                  line: Line::new(size), delay: 0, left: 0,
+                                  tail: 0, unmoved: 0 });
+            }
+        }
+    }
+    out
+}
+
+/// The effect that envelope send `from` of a chain moves by `m`, if it is
+/// after it in that chain
+pub(crate) fn moved_within(specs: &[EffectSpec], from: usize, m: &MoveSpec) -> Option<usize> {
+    if specs[from].kind != "envelope-send" || m.effect == 0 {
+        return None;
+    }
+    specs.iter().position(|s| s.id == m.effect).filter(|&to| to > from)
 }
 
 impl Slot {
+    /// Not at rest any more: what it gives is to be looked at again
+    fn wake(&mut self) {
+        self.quiet_run = 0;
+        self.resting = false;
+    }
+
+    /// Note its automated values at a frame, as it comes to rest
+    fn note_values(&mut self, frame: u64) {
+        for i in 0..self.at_rest.len() {
+            let env = self.envelopes.get(i).unwrap_or(&self.on_env);
+            self.at_rest[i] = env.as_ref().map_or(0.0, |e| e.value(frame));
+        }
+    }
+
+    /// Whether an automated parameter changes within n frames
+    fn automated(&self, frame: u64, n: usize) -> bool {
+        self.envelopes.iter().flatten().any(|e| {
+            e.next_point(frame).is_some_and(|p| p <= frame + n as u64)
+                || e.value(frame) != e.value(frame + n as u64)
+        })
+    }
+
     /// Whether an automated value is, anywhere in n frames, other than as
     /// its chain came to rest: at both ends, and around each point between
     /// (an export's chunk may hold a whole passage)
@@ -328,12 +603,8 @@ impl DryLine {
         let len = self.bufs[0].len();
         let delay = delay.min(len - n);
         for (c, line) in self.bufs.iter_mut().enumerate().take(channels) {
-            for i in 0..n {
-                line[(self.pos + i) % len] = input[c][i];
-            }
-            for i in 0..n {
-                input[c][i] = line[(self.pos + len + i - delay) % len];
-            }
+            put(line, self.pos as u64, &input[c][..n]);
+            take(line, (self.pos + len - delay) as u64, &mut input[c][..n], |o, v| *o = v);
         }
         self.pos = (self.pos + n) % len;
     }
@@ -371,6 +642,7 @@ pub struct Chain {
     probed_ch: usize,
     /// The longest latency compensated at its rate (delay_max)
     pub cap: usize,
+    rate: u32,
     /// Only effects keeping no state (volumes, pans, sends...): silence in
     /// gives silence out, at once (see quiet)
     stateless: bool,
@@ -390,10 +662,26 @@ pub struct Chain {
     /// The plugins' cycle (see plugin_cycle), and what they get to end
     /// it: None without a plugin
     cycle: Option<(usize, Buffers)>,
+    /// Its parameters moved from elsewhere (installed with the routing:
+    /// see set_moved)
+    moved: Vec<Moved>,
+    /// Those moved from within
+    within: Vec<Within>,
+    /// Its envelope sends that do so, and where to say what they do
+    readings: Vec<(usize, Arc<Reading>)>,
+    /// What it last gave is silence, exactly (see gave_silence)
+    silent: bool,
+    /// An effect whose latency changed as it was moved (see run), to say
+    pub(crate) stopped: Option<usize>,
 }
 
 /// Below this, what a chain gives counts as silence (-140 dB) for resting
 const REST_LEVEL: f32 = 1e-7;
+
+/// Whether n frames of a buffer's channels count as silence
+fn near_silent(bufs: &Buffers, ch: usize, n: usize) -> bool {
+    bufs[..ch.clamp(1, 2)].iter().all(|b| crate::dsp::below(&b[..n], REST_LEVEL))
+}
 
 /// Frames a chain of builtin effects gives silence for silence, beyond
 /// its latency, before it rests
@@ -489,6 +777,8 @@ impl Chain {
             };
             let plugin = ["ladspa:", "lv2:", "clap:"].iter().any(|p| spec.kind.starts_with(p));
             // (a Delay has a latency once its time is made negative)
+            let may_rest = !effect.sounds() && effect.movement().is_none();
+            let stateless = STATELESS.contains(&spec.kind.as_str());
             let dry_line = (effect.reports_latency() || effect.latency() > 0
                             || spec.kind == "time-delay")
                 .then(|| DryLine::new(delay_max(rate)));
@@ -496,18 +786,29 @@ impl Chain {
                               ch_out, ramp, on: spec.on,
                               on_env: spec.on_envelope.clone().map(Box::new),
                               on_buf: vec![0.0; MAX_FRAMES], dry: new_buffers(), dry_line,
-                              at_rest: vec![0.0; n + 1] });
+                              at_rest: vec![0.0; n + 1], id: spec.id,
+                              last: vec![f32::NAN; n], sidechain: [false; 2],
+                              settling: SETTLING, may_rest, stateless,
+                              rest_after: if stateless { 0 }
+                                          else { rest_after(std::slice::from_ref(spec), rate) },
+                              quiet_run: 0, resting: false, skipped: 0,
+                              restart_in: 0 });
             ch = ch_out;
         }
         let stateless = specs.iter().all(|s| STATELESS.contains(&s.kind.as_str()));
+        let within = within(specs, &slots, rate);
+        let readings = specs.iter().enumerate()
+            .filter(|&(k, _)| within.iter().any(|w| w.from == k))
+            .map(|(k, s)| (k, s.reading.clone())).collect();
         let mut chain = Chain { slots, channels_in: channels, missing, nonfinite: 0,
                                 nonfinite_at: 0,
                                 probe: None, probed: new_buffers(), probed_ch: 0,
                                 trail: std::collections::VecDeque::with_capacity(TRAIL),
-                                given: GIVEN, cap: delay_max(rate), stateless, window: None,
+                                given: GIVEN, cap: delay_max(rate), rate, stateless, window: None,
                                 quiet_run: 0, resting: false,
                                 rest_after: rest_after(specs, rate), skipped: 0,
-                                cycle: None };
+                                cycle: None, moved: Vec::new(), within, readings,
+                                silent: false, stopped: None };
         if chain.slots.iter().any(|s| s.plugin) {
             chain.cycle = Some((plugin_cycle(rate), new_buffers()));
         }
@@ -555,9 +856,11 @@ impl Chain {
     /// than when it came to rest wakes it: a generator may be brought in
     /// (its On, its level, an Amplitude after it), which its input, still
     /// silent, does not tell.
-    pub fn rests(&mut self, segs: &[(u64, usize)]) -> bool {
-        if self.resting && self.slots.iter().any(|s| s.plugin) {
-            let changed = segs.iter().filter(|s| s.1 > 0)
+    /// (`moved`: a parameter of it is moved from elsewhere in them, or a
+    /// sidechain input gets sound.)
+    pub fn rests(&mut self, segs: &[(u64, usize)], moved: bool) -> bool {
+        if self.resting && self.slots.iter().any(|s| s.plugin || s.sidechain != [false; 2]) {
+            let changed = moved || segs.iter().filter(|s| s.1 > 0)
                 .any(|&(frame, n)| self.slots.iter().any(|s| s.moves(frame, n)));
             if changed {
                 self.wake();
@@ -583,10 +886,134 @@ impl Chain {
             for b in bufs.iter_mut() {
                 b[..n].fill(0.0);
             }
-            self.run(&mut bufs, &[(from.saturating_sub(left as u64), n)]);
+            self.unmoved(|c| c.run(&mut bufs, &[(from.saturating_sub(left as u64), n)]));
             left -= n;
         }
         self.cycle = Some((cycle, bufs));
+    }
+
+    /// Run f with nothing moved: over frames other than those the movements
+    /// were filled for
+    fn unmoved<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let moved = std::mem::take(&mut self.moved);
+        let r = f(self);
+        self.moved = moved;
+        r
+    }
+
+    /// Its parameters moved from elsewhere: exchanged with `moved`, which
+    /// gets the old ones (to free elsewhere).  One no longer moved goes back
+    /// to its value; one that was stopped stays so.
+    pub(crate) fn set_moved(&mut self, moved: &mut Vec<Moved>) {
+        std::mem::swap(&mut self.moved, moved);
+        for new in &self.moved {
+            if !moved.iter().any(|m| m.fx == new.fx && m.param == new.param) {
+                if let Some(v) = self.slots.get_mut(new.fx).and_then(|s| s.last.get_mut(new.param)) {
+                    *v = f32::NAN;
+                }
+            }
+        }
+        for old in moved.iter() {
+            let new = self.moved.iter_mut().find(|m| m.fx == old.fx && m.param == old.param);
+            if let Some(new) = new {
+                new.stopped |= old.stopped;
+                new.buf.copy_from_slice(&old.buf);
+            } else if let Some(s) = self.slots.get_mut(old.fx) {
+                if s.envelopes.get(old.param).is_some_and(|e| e.is_none()) {
+                    s.effect.set_param(old.param, s.params[old.param]);
+                }
+            }
+        }
+    }
+
+    /// Its parameters moved, to fill before its next frames
+    pub(crate) fn moved_mut(&mut self) -> &mut [Moved] {
+        &mut self.moved
+    }
+
+    /// Whether any is, in its next n frames
+    pub(crate) fn is_moved(&self, n: usize) -> bool {
+        self.moved.iter().any(|m| !crate::dsp::silent(&m.buf[..n]))
+    }
+
+    /// The movements held at their first value, for the frames before those
+    /// filled (a chain made ready while playing); a sidechain input gets
+    /// silence
+    pub(crate) fn hold_moved(&mut self) {
+        for m in &mut self.moved {
+            let v = if m.side().is_some() { 0.0 } else { m.buf[0] };
+            m.buf.fill(v);
+        }
+    }
+
+    /// What envelope send fx moves by, per frame of the last block, and the
+    /// level it hears; None bypassed
+    pub(crate) fn movement(&self, fx: usize) -> Option<(&[f32], f32)> {
+        let slot = self.slots.get(fx).filter(|s| s.enabled)?;
+        Some((slot.effect.movement()?, slot.effect.level()))
+    }
+
+    /// Its envelope sends back to moving nothing (a start)
+    pub(crate) fn restart(&mut self) {
+        for s in &mut self.slots {
+            s.effect.restart();
+            s.restart_in = 0;
+        }
+        for w in &mut self.within {
+            w.line.clear();
+            (w.left, w.tail, w.unmoved) = (0, 0, 0);
+        }
+    }
+
+    /// The same, but what the chain still holds is to be heard (the master
+    /// mix's, at a seek): it is moved as it was, each envelope send starting
+    /// again once that has gone by it
+    pub(crate) fn restart_after_tail(&mut self) {
+        if self.resting {
+            self.restart();
+            return;
+        }
+        let mut before = 0;
+        for s in &mut self.slots {
+            if before == 0 || !s.enabled || s.resting {
+                s.effect.restart();
+                s.restart_in = 0;
+            } else {
+                s.restart_in = before;
+            }
+            if s.enabled {
+                before += s.effect.latency();
+            }
+        }
+        for i in 0..self.within.len() {
+            let tail = self.latency_before(self.within[i].to.fx);
+            let between = tail - self.latency_before(self.within[i].from);
+            let w = &mut self.within[i];
+            // (what a negative Ahead would still bring from before)
+            (w.tail, w.unmoved) = (tail, w.delay.saturating_sub(between));
+        }
+    }
+
+    /// Its envelope sends go on from where they are in `old`, the chain it
+    /// replaces while playing
+    pub(crate) fn resume(&mut self, old: &Chain) {
+        for s in self.slots.iter_mut().filter(|s| s.id != 0) {
+            let was = old.slots.iter().find(|o| o.id == s.id).and_then(|o| o.effect.state());
+            if let Some(was) = was {
+                s.effect.resume(was);
+            }
+            s.restart_in = old.slots.iter().find(|o| o.id == s.id).map_or(0, |o| o.restart_in);
+        }
+        let key = |c: &Chain, w: &Within| (c.slots[w.from].id, c.slots[w.to.fx].id, w.to.param);
+        for i in 0..self.within.len() {
+            let me = key(self, &self.within[i]);
+            if let Some(was) = old.within.iter().find(|w| key(old, w) == me) {
+                let w = &mut self.within[i];
+                w.line.resume(&was.line, was.delay + MAX_FRAMES);
+                (w.delay, w.left, w.to.stopped) = (was.delay, was.left, was.to.stopped);
+                (w.tail, w.unmoved) = (was.tail, was.unmoved);
+            }
+        }
     }
 
     /// Not at rest any more: what it gives is to be looked at again
@@ -595,10 +1022,22 @@ impl Chain {
         self.resting = false;
     }
 
+    /// Whether the frames it last gave are all silence (0, exactly): there
+    /// is nothing to add to a mix, or to measure
+    pub fn gave_silence(&self) -> bool {
+        self.silent
+    }
+
+    /// Whether one of its effects makes sound of silence (switched off or
+    /// not: it may be on again)
+    pub fn sounds(&self) -> bool {
+        self.slots.iter().any(|s| s.effect.sounds())
+    }
+
     /// After processing n frames (its output in bufs, ch channels): whether
     /// its input was silent (the cache's zero page: a piece's track
     /// between passages, a file's silence).  Once silence in has given
-    /// silence out (its sends and its probe too) for its latency and
+    /// silence out (its sends and its probe too, its envelope sends back at 0) for its latency and
     /// rest_after more, its effects are at rest: a filter's or a
     /// reverb's tail has died away, a delay line holds only silence, and
     /// the chain need not run until its input sounds again (see Mixer's
@@ -613,22 +1052,22 @@ impl Chain {
         if self.resting {
             return;
         }
-        let quiet = |b: &Buffers, ch: usize| {
-            b[..ch.clamp(1, 2)].iter().all(|c| c[..n].iter().all(|v| v.abs() < REST_LEVEL))
-        };
-        let sends = self.slots.iter().filter(|s| s.enabled)
-            .all(|s| s.effect.sending().map_or(true, |b| quiet(b, s.ch_in)));
-        let probed = self.probed().map_or(true, |(b, ch)| quiet(b, ch));
-        if quiet(bufs, ch) && sends && probed {
+        let sends = self.slots.iter().filter(|s| s.enabled && !s.resting)
+            .all(|s| s.effect.sending().map_or(true, |b| near_silent(b, s.ch_in, n)));
+        let probed = self.probed().map_or(true, |(b, ch)| near_silent(b, ch, n));
+        let moving = self.slots.iter().any(|s| s.enabled && (s.effect.moving() || s.effect.sounds()))
+            || self.within.iter().any(|w| w.left > 0);
+        // (what a movement or a sidechain does to a plugin goes on after it)
+        let moved = self.is_moved(n)
+            && self.slots.iter().any(|s| s.plugin || s.sidechain != [false; 2]);
+        let settled = self.slots.iter().all(|s| !s.enabled || s.effect.settled());
+        if near_silent(bufs, ch, n) && sends && probed && !moving && !moved {
             self.quiet_run += n;
-            self.resting = self.quiet_run >= self.latency_bound() + self.rest_after;
+            self.resting = settled && self.quiet_run >= self.latency_bound() + self.rest_after;
             if self.resting {
                 let (frame, _) = self.source(self.given - 1);
                 for s in &mut self.slots {
-                    for i in 0..s.at_rest.len() {
-                        let env = s.envelopes.get(i).unwrap_or(&s.on_env);
-                        s.at_rest[i] = env.as_ref().map_or(0.0, |e| e.value(frame));
-                    }
+                    s.note_values(frame);
                 }
             }
         } else {
@@ -660,9 +1099,10 @@ impl Chain {
     }
 
     /// What send effect fx gave out in the last block (see builtin::SendFx),
-    /// and its channels; None if it is not a send, or bypassed
+    /// and its channels; None if it is not a send, or bypassed, or it gave
+    /// silence, at rest
     pub fn send(&self, fx: usize) -> Option<(&Buffers, usize)> {
-        let slot = self.slots.get(fx).filter(|s| s.enabled)?;
+        let slot = self.slots.get(fx).filter(|s| s.enabled && !s.resting)?;
         Some((slot.effect.sending()?, slot.ch_in))
     }
 
@@ -687,12 +1127,14 @@ impl Chain {
     pub fn set_param(&mut self, fx: usize, i: usize, v: f32) {
         self.wake();
         if let Some(s) = self.slots.get_mut(fx) {
+            s.wake();
             if i == EFFECT_ON {
                 s.on = v;
             } else if i < s.params.len() {
                 s.params[i] = v;
+                s.settling = SETTLING;
                 if s.envelopes.get(i).map_or(true, |e| e.is_none()) {
-                    s.effect.set_param(i, v);
+                    s.effect.set_by_hand(i, v);
                 }
             }
         }
@@ -703,6 +1145,7 @@ impl Chain {
                         -> Option<Box<Envelope>> {
         self.wake();
         let s = self.slots.get_mut(fx)?;
+        s.wake();
         if i == EFFECT_ON {
             return std::mem::replace(&mut s.on_env, env);
         }
@@ -710,6 +1153,7 @@ impl Chain {
             return env;
         }
         let old = std::mem::replace(&mut s.envelopes[i], env);
+        s.settling = SETTLING;
         if s.envelopes[i].is_none() {
             if let Some(&v) = s.params.get(i) {
                 s.effect.set_param(i, v);
@@ -728,6 +1172,8 @@ impl Chain {
             return false;
         }
         s.enabled = enabled;
+        s.wake();
+        s.settling = SETTLING;
         true
     }
 
@@ -795,6 +1241,13 @@ impl Chain {
         let n = (self.given - first) as usize;
         debug_assert!(n <= MAX_FRAMES);
         let mut delay = 0u64;
+        // Whether what goes from an effect to the next is silence, exactly
+        // (all its frames 0): those at rest pass it on without a look at it.
+        // (Sound is told by its first sample or so)
+        let all_zeros = |bufs: &Buffers, ch: usize| {
+            bufs[..ch.clamp(1, 2)].iter().all(|b| crate::dsp::silent(&b[..n]))
+        };
+        let mut silent = all_zeros(bufs, self.channels_in);
         for k in 0..self.slots.len() {
             if self.probe == Some(k) {
                 let ch = self.slots[k].ch_in.clamp(1, 2);
@@ -803,18 +1256,58 @@ impl Chain {
                 }
                 self.probed_ch = ch;
             }
+            self.move_within(k, n);
             if !self.slots[k].enabled {
                 continue;
             }
+            let latency = self.slots[k].effect.latency();
+            if silent && self.slot_rests(k, first - delay, n) {
+                if std::mem::take(&mut self.slots[k].restart_in) > 0 {
+                    self.slots[k].effect.restart();
+                }
+                if self.slots[k].ch_out > self.slots[k].ch_in {
+                    bufs[1][..n].fill(0.0);
+                }
+                delay += latency as u64;
+                continue;
+            }
+            if self.slots[k].resting {
+                self.slots[k].wake();
+            }
+            if self.slots[k].skipped > 0 {
+                self.slot_catches_up(k, first - delay);
+            }
+            // (after what it catches up with, which is silence there too)
+            self.give_sidechain(k, n);
+            let quiet_in = self.slots[k].may_rest
+                && (silent || near_silent(bufs, self.slots[k].ch_in, n))
+                && (self.slots[k].stateless || !self.slot_moved(k, n));
             // What this effect gets comes from as many frames before as
             // the effects before it delay (lookahead plugins): its
             // automation is read there, run by run
             let mut at = 0;
             while at < n {
                 let (frame, run) = self.source(first + at as u64 - delay);
-                let len = run.min(n - at);
-                run_switched(&mut self.slots[k], bufs, at..at + len, frame);
+                let mut len = run.min(n - at);
+                if self.slots[k].restart_in > 0 {
+                    len = len.min(self.slots[k].restart_in);
+                }
+                run_switched(&mut self.slots[k], bufs, at..at + len, frame, moves(&self.moved, &self.within, k));
                 at += len;
+                let slot = &mut self.slots[k];
+                if slot.restart_in > 0 {
+                    slot.restart_in -= len;
+                    if slot.restart_in == 0 {
+                        slot.effect.restart();
+                    }
+                }
+            }
+            if self.moves_of(k).any(|m| !m.stopped) {
+                let (frame, _) = self.source(first - delay);
+                if self.slots[k].automated(frame, n) {
+                    self.slots[k].settling = SETTLING;
+                }
+                self.check_moved(k, latency, n);
             }
             let slot = &self.slots[k];
             delay += slot.effect.latency() as u64;
@@ -838,8 +1331,205 @@ impl Chain {
                     }
                 }
             }
+            let slot = &mut self.slots[k];
+            silent = all_zeros(bufs, slot.ch_out);
+            if quiet_in && (silent || near_silent(bufs, slot.ch_out, n)) {
+                slot.quiet_run += n;
+            } else {
+                slot.quiet_run = 0;
+            }
+        }
+        self.silent = silent;
+        for (fx, r) in &self.readings {
+            let (now, level) = self.movement(*fx).map_or((0.0, 0.0), |(m, l)| (m[n.max(1) - 1], l));
+            r.level.fetch_max(level.to_bits(), Ordering::Relaxed);
+            r.movement.store(now.to_bits(), Ordering::Relaxed);
         }
         self.channels_out()
+    }
+
+    /// Whether effect k is moved in the next n frames, or its sidechain gets
+    /// sound
+    fn slot_moved(&self, k: usize, n: usize) -> bool {
+        self.moved.iter().chain(self.within.iter().map(|w| &w.to))
+            .any(|m| m.fx == k && !crate::dsp::silent(&m.buf[..n]))
+    }
+
+    /// Whether effect k is at rest for the next n frames, silent, the first
+    /// being input `at` (see source): it then gives silence without running,
+    /// as a whole chain does (see rest), whatever silences what it gets,
+    /// such as an Amplitude at 0 before it; the effects after it get silence
+    /// too.  It wakes with its input, or as a value of its own changes.
+    /// Such a change, or a sound on its sidechain, counts as sound: what it
+    /// left (a compressor's release) goes on before it rests again.
+    /// (One gets silence, exactly, soon after the effect before it is at
+    /// rest, if that one's tail lingers.)
+    fn slot_rests(&mut self, k: usize, at: u64, n: usize) -> bool {
+        let slot = &self.slots[k];
+        if !slot.resting && (!slot.may_rest || slot.quiet_run == 0 || !slot.effect.settled()
+                             || slot.quiet_run < slot.effect.latency() + slot.rest_after) {
+            return false;
+        }
+        if !slot.stateless {
+            if self.slot_moved(k, n) {
+                self.slots[k].quiet_run = 0;
+                return false;
+            }
+            if !slot.resting {
+                let (frame, _) = self.source(at);
+                self.slots[k].note_values(frame);
+            }
+            let mut done = 0;
+            while done < n {
+                let (frame, run) = self.source(at + done as u64);
+                let len = run.min(n - done);
+                if self.slots[k].moves(frame, len) {
+                    self.slots[k].quiet_run = 0;
+                    return false;
+                }
+                done += len;
+            }
+        }
+        self.slots[k].resting = true;
+        self.slots[k].skipped += n;
+        true
+    }
+
+    /// Effect k, before its next frames: given the end of the silence it
+    /// rested through (see catch_up)
+    fn slot_catches_up(&mut self, k: usize, at: u64) {
+        if !self.slots[k].plugin {
+            self.slots[k].skipped = 0;
+            return;
+        }
+        // (None while the whole chain catches up: at its next frames, then)
+        let Some((cycle, mut bufs)) = self.cycle.take() else { return };
+        let skipped = std::mem::take(&mut self.slots[k].skipped);
+        let mut left = skipped % cycle;
+        while left > 0 {
+            let n = left.min(MAX_FRAMES);
+            for b in bufs.iter_mut() {
+                b[..n].fill(0.0);
+            }
+            // (silence on its sidechain too, whatever it last got there)
+            for side in 0..2 {
+                if self.slots[k].sidechain[side] {
+                    self.slots[k].effect.set_sidechain(side, Some(&bufs[0][..n]));
+                }
+            }
+            let (frame, _) = self.source(at - left as u64);
+            run_switched(&mut self.slots[k], &mut bufs, 0..n, frame, moves(&[], &[], k));
+            left -= n;
+        }
+        self.cycle = Some((cycle, bufs));
+    }
+
+    /// What moves effect k's parameters, from elsewhere or from within
+    fn moves_of(&self, k: usize) -> impl Iterator<Item = &Moved> {
+        self.moved.iter().filter(|m| m.side().is_none())
+            .chain(self.within.iter().map(|w| &w.to)).filter(move |m| m.fx == k)
+    }
+
+    /// Effect k's movements by the envelope sends before it in the chain,
+    /// for the next n frames: those of the frames it is to get, late by the
+    /// latency between.  A negative Ahead adds to it; above 0, it does
+    /// nothing: the sound is heard as it is given.
+    fn move_within(&mut self, k: usize, n: usize) {
+        for i in 0..self.within.len() {
+            let from = self.within[i].from;
+            if self.within[i].to.fx != k {
+                continue;
+            }
+            let between = self.latency_before(k) - self.latency_before(from);
+            let later = (-self.slots[from].params[envelope_send::AHEAD]
+                         .clamp(-envelope_send::AHEAD_MAX_MS, 0.0)
+                         * self.rate as f32 / 1000.0).round() as usize;
+            let w = &mut self.within[i];
+            let slot = &self.slots[from];
+            let by = if slot.enabled { slot.effect.movement().map(|m| &m[..n]) } else { None };
+            w.delay = between + later;
+            w.line.push(by, n);
+            w.left = if by.is_some_and(|m| !crate::dsp::silent(m)) { w.delay + n }
+                     else { w.left.min(w.delay + n).saturating_sub(n) };
+            w.to.buf[..n].fill(0.0);
+            w.line.add_delayed(w.delay, w.factor, &mut w.to.buf[..n]);
+            if w.unmoved > 0 {
+                let tail = w.tail.min(n);
+                let none = w.unmoved.min(n - tail);
+                w.to.buf[tail..tail + none].fill(0.0);
+                (w.tail, w.unmoved) = (w.tail - tail, w.unmoved - none);
+            }
+        }
+    }
+
+    /// Effect k's sidechain input for the next n frames: what is sent there,
+    /// silence once nothing is
+    fn give_sidechain(&mut self, k: usize, n: usize) {
+        let slot = &mut self.slots[k];
+        for side in 0..2 {
+            let sent = self.moved.iter().find(|m| m.fx == k && m.side() == Some(side));
+            if sent.is_some() || slot.sidechain[side] {
+                slot.effect.set_sidechain(side, sent.map(|m| &m.buf[..n]));
+            }
+            slot.sidechain[side] = sent.is_some();
+        }
+    }
+
+    /// Effect k was run moved, its latency `before`: another now, the
+    /// movement made it so.  The mix makes up for a latency by reading
+    /// ahead, so that the sound would jump each time: it is not moved any
+    /// more, its settings back to what they are without.  Not so if another
+    /// setting was just changed by hand, or is changing by automation.
+    fn check_moved(&mut self, k: usize, before: usize, n: usize) {
+        let slot = &mut self.slots[k];
+        let settling = slot.settling > 0;
+        slot.settling = slot.settling.saturating_sub(1);
+        if settling || self.slots[k].effect.latency() == before
+            || !self.moves_of(k).any(|m| !crate::dsp::silent(&m.buf[..n])) {
+            return;
+        }
+        let within = self.within.iter_mut().map(|w| &mut w.to);
+        for m in self.moved.iter_mut().chain(within).filter(|m| m.fx == k && m.side().is_none()) {
+            m.stopped = true;
+        }
+        self.stopped = Some(k);
+    }
+}
+
+/// What moves a chain's effect k (None: nothing moves in the chain, as
+/// mostly)
+#[derive(Clone, Copy)]
+struct Moves<'a> {
+    moved: &'a [Moved],
+    within: &'a [Within],
+    k: usize,
+}
+
+fn moves<'a>(moved: &'a [Moved], within: &'a [Within], k: usize) -> Moves<'a> {
+    let any = moved.iter().any(|m| m.fx == k && m.side().is_none());
+    let inside = within.iter().any(|w| w.to.fx == k);
+    Moves { moved: if any { moved } else { &[] }, within: if inside { within } else { &[] }, k }
+}
+
+impl Moves<'_> {
+    fn none(&self) -> bool {
+        self.moved.is_empty() && self.within.is_empty()
+    }
+
+    fn all(&self, param: usize) -> impl Iterator<Item = &Moved> {
+        let k = self.k;
+        self.moved.iter().chain(self.within.iter().map(|w| &w.to))
+            .filter(move |m| m.fx == k && m.param == param)
+    }
+
+    fn any(&self, param: usize) -> bool {
+        self.all(param).next().is_some()
+    }
+
+    /// A parameter at frame i of the block, given its value without
+    fn value(&self, param: usize, base: f32, i: usize) -> f32 {
+        let by = self.all(param).filter(|m| !m.stopped).map(|m| m.buf[i]).sum();
+        self.all(param).next().map_or(base, |m| m.value(base, by))
     }
 }
 
@@ -850,9 +1540,10 @@ impl Chain {
 /// after.  (The bypass is what spares its processing.)  What it got is as
 /// late as it delays the sound (its dry line), so that the timing does not
 /// change.
-fn run_switched(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64) {
+fn run_switched(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64,
+                moves: Moves) {
     if slot.on_env.is_none() && slot.on >= 1.0 && slot.dry_line.is_none() {
-        run_slot(slot, bufs, range, frame);
+        run_slot(slot, bufs, range, frame, moves);
         return;
     }
     let n = range.len();
@@ -879,7 +1570,7 @@ fn run_switched(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame:
         let latency = slot.effect.latency();
         line.delay(&mut slot.dry, co, n, latency);
     }
-    run_slot(slot, bufs, range.clone(), frame);
+    run_slot(slot, bufs, range.clone(), frame, moves);
     if all_on {
         return;
     }
@@ -898,26 +1589,44 @@ fn run_switched(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame:
     }
 }
 
-fn run_slot(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64) {
-    if slot.envelopes.iter().all(|e| e.is_none()) {
+fn run_slot(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64, moves: Moves) {
+    slot.effect.at(frame);
+    if moves.none() && slot.envelopes.iter().all(|e| e.is_none()) {
         slot.effect.process(bufs, range);
+        if !slot.ramp.is_empty() {
+            // (see ramped)
+            slot.last.copy_from_slice(&slot.params);
+        }
         return;
     }
     // Per-sample values, if the effect takes them
     if slot.effect.takes_ramped() && slot.ramp.len() <= 16 {
-        ramped(slot, bufs, range.clone(), frame);
+        ramped(slot, bufs, range.clone(), frame, moves);
         return;
     }
-    control_rate(slot, bufs, range, frame);
+    control_rate(slot, bufs, range, frame, moves);
 }
 
 /// The effect given per-sample values
-fn ramped(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64) {
+fn ramped(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64, moves: Moves) {
     let n = range.len();
     for (i, r) in slot.ramp.iter_mut().enumerate() {
         match &slot.envelopes[i] {
             Some(e) => e.fill(frame, &mut r[..n]),
             None => r[..n].fill(slot.params[i]),
+        }
+        // (changed by hand: there over the block, not at once)
+        let now = slot.params[i];
+        let was = std::mem::replace(&mut slot.last[i], now);
+        if slot.envelopes[i].is_none() && was != now && was.is_finite() {
+            for (k, v) in r[..n].iter_mut().enumerate() {
+                *v = was + (now - was) * (k + 1) as f32 / n as f32;
+            }
+        }
+        if moves.any(i) {
+            for (k, v) in r[..n].iter_mut().enumerate() {
+                *v = moves.value(i, *v, range.start + k);
+            }
         }
     }
     {
@@ -931,12 +1640,13 @@ fn ramped(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64) 
             return;
         }
     }
-    control_rate(slot, bufs, range, frame);
+    control_rate(slot, bufs, range, frame, moves);
 }
 
 /// The effect's parameters set at the control rate and at envelope
 /// points, the block processed in sub-blocks between
-fn control_rate(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64) {
+fn control_rate(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame: u64,
+                moves: Moves) {
     let n = range.len();
     let mut f = frame;
     let end = frame + n as u64;
@@ -949,8 +1659,13 @@ fn control_rate(slot: &mut Slot, bufs: &mut Buffers, range: Range<usize>, frame:
         }
         let stop = stop.min(end);
         for (i, e) in slot.envelopes.iter().enumerate() {
-            if let Some(e) = e {
-                slot.effect.set_param(i, e.value(f));
+            match (e, moves.any(i)) {
+                (None, false) => {}
+                (e, _) => {
+                    let base = e.as_ref().map_or(slot.params[i], |e| e.value(f));
+                    let at = range.start + (f - frame) as usize;
+                    slot.effect.set_param(i, moves.value(i, base, at));
+                }
             }
         }
         let a = range.start + (f - frame) as usize;
@@ -1006,6 +1721,13 @@ impl ParamInfo {
         self.logarithmic = true;
         self
     }
+
+    /// One of these, from 0 on
+    fn choice(mut self, labels: &[&str]) -> Self {
+        self.kind = ParamKind::Choice;
+        self.choices = labels.iter().enumerate().map(|(i, l)| (i as f32, l.to_string())).collect();
+        self
+    }
 }
 
 /// An effect that can be used, for the effect browser
@@ -1020,6 +1742,8 @@ pub struct EffectDesc {
     pub category: String,
     pub audio_in: usize,
     pub audio_out: usize,
+    /// Its sidechain input's channels (0: it has none)
+    pub sidechain: usize,
     pub params: Vec<ParamInfo>,
 }
 
@@ -1040,8 +1764,27 @@ fn builtin_params(kind: &str, rate: u32) -> Option<Vec<ParamInfo>> {
         // (the sound later, wanted, or earlier: see TimeDelay)
         "time-delay" => vec![p("delay-ms", 0.0, builtin::TIME_DELAY_MIN_MS,
                                builtin::TIME_DELAY_MAX_MS).unit("ms")],
+        "oscillator" => {
+            use oscillator::{DEFAULTS as d, FREQ_MAX, FREQ_MIN, WAVES};
+            vec![p("wave", d[0], 0.0, (WAVES.len() - 1) as f32).choice(&WAVES),
+                 p("freq", d[1], FREQ_MIN, FREQ_MAX).unit("Hz").log(),
+                 p("phase", d[2], 0.0, 360.0).unit("degrees"),
+                 p("level-db", d[3], -60.0, 0.0).unit("dB")]
+        }
         // (a send to a bus: its level; the bus is the routing's)
         "send" => vec![p("level-db", 0.0, -60.0, 24.0).unit("dB")],
+        // (an envelope send: its Depth is in the unit of what it moves)
+        "envelope-send" => {
+            let d = envelope_send::DEFAULTS;
+            let a = envelope_send::AHEAD_MAX_MS;
+            vec![p("follows", d[0], 0.0, 1.0).choice(&envelope_send::FOLLOWED),
+                 p("depth", d[1], -2000.0, 2000.0), p("low-db", d[2], -80.0, 0.0).unit("dB"),
+                 p("high-db", d[3], -80.0, 0.0).unit("dB"),
+                 p("attack-ms", d[4], 1.0, 1000.0).unit("ms").log(),
+                 p("hold-ms", d[5], 0.0, 5000.0).unit("ms"),
+                 p("release-ms", d[6], 1.0, 5000.0).unit("ms").log(),
+                 p("ahead-ms", d[7], -a, a).unit("ms")]
+        }
         // ("limiter" is not in the catalog: only the mix track has one,
         // see LimiterSettings; "truepeak-limiter" is the same on any track)
         "limiter" | "truepeak-limiter" =>
@@ -1066,6 +1809,21 @@ pub fn describe(kind: &str, rate: u32) -> Result<Vec<ParamInfo>> {
     }
 }
 
+/// The channels of an effect's sidechain input: 0 if it has none (or
+/// cannot be loaded)
+pub fn sidechain_channels(kind: &str, rate: u32) -> usize {
+    let found = if let Some(label) = kind.strip_prefix("ladspa:") {
+        ladspa::sidechain_channels(label)
+    } else if let Some(uri) = kind.strip_prefix("lv2:") {
+        lv2::sidechain_channels(uri, rate)
+    } else if let Some(id) = kind.strip_prefix("clap:") {
+        clap::sidechain_channels(id)
+    } else {
+        Ok(0)
+    };
+    found.unwrap_or(0)
+}
+
 /// A parameter's value as the plugin writes it, for the plugins that do
 /// (ParamInfo::texts)
 pub fn value_text(kind: &str, index: usize, value: f64) -> Option<String> {
@@ -1084,11 +1842,11 @@ pub fn catalog(rate: u32) -> Vec<EffectDesc> {
     let mut v: Vec<EffectDesc> = [("amplitude", "Amplitude"), ("gain", "Gain"), ("pan", "Pan"),
                                   ("mono", "Stereo to mono"), ("lowpass", "Lowpass filter"),
                                   ("highpass", "Highpass filter"), ("clip", "Clip"),
-                                  ("time-delay", "Delay"),
+                                  ("time-delay", "Delay"), ("oscillator", "Oscillator"),
                                   ("truepeak-limiter", "Track limiter")]
         .iter().map(|&(kind, name)| EffectDesc {
             kind: kind.to_string(), name: name.to_string(), maker: "MixLab".to_string(),
-            category: "Builtin".to_string(), audio_in: 1, audio_out: 1,
+            category: "Builtin".to_string(), audio_in: 1, audio_out: 1, sidechain: 0,
             params: builtin_params(kind, rate).unwrap(),
         }).collect();
     v.extend(ladspa::catalog(rate));
@@ -1127,6 +1885,30 @@ pub(crate) fn quiet<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn a_dry_line_gives_what_it_got_so_much_later() {
+        let sample = |i: i64| if i < 0 { 0.0 } else { i as f32 + 1.0 };
+        for delay in [0, 1, 255, 256, 700, 1000] {
+            let mut line = DryLine::new(1000);
+            let mut at = 0;
+            // (blocks of all sizes, several times around the line)
+            for n in [256, 1, 255, 100, 256, 37].into_iter().cycle().take(60) {
+                let mut bufs = new_buffers();
+                for i in 0..n {
+                    let x = sample(at + i as i64);
+                    (bufs[0][i], bufs[1][i]) = (x, -x);
+                }
+                line.delay(&mut bufs, 2, n, delay);
+                for i in 0..n {
+                    let x = sample(at + i as i64 - delay as i64);
+                    assert_eq!((bufs[0][i], bufs[1][i]), (x, -x), "{delay}, {n}, {i}");
+                }
+                at += n as i64;
+            }
+        }
+    }
     use crate::dsp::db_to_gain;
 
     #[test]
@@ -1190,8 +1972,8 @@ mod tests {
             pos += 256;
         }
         assert!(pos < 600_000);
-        assert!(chain.rests(&[(600_000, 65536)]), "nothing there");
-        assert!(!chain.rests(&[(680_000, 65536)]), "the passage inside");
+        assert!(chain.rests(&[(600_000, 65536)], false), "nothing there");
+        assert!(!chain.rests(&[(680_000, 65536)], false), "the passage inside");
     }
 
     #[test]
@@ -1335,7 +2117,7 @@ mod tests {
                         }
                         let silent = crate::dsp::silent(&bufs[0][..n]);
                         let segs = [(pos as u64, n)];
-                        if rests && silent && chain.rests(&segs) {
+                        if rests && silent && chain.rests(&segs, false) {
                             rested += n;
                         } else {
                             let ch = chain.process(&mut bufs, &segs);
@@ -1351,6 +2133,267 @@ mod tests {
                 }
                 assert!(outs[0] == outs[1], "{rate} Hz, {pause} frames");
             }
+        }
+    }
+
+    #[test]
+    fn effects_rest_once_what_they_get_is_silenced() {
+        // An Amplitude at 0 from 1 s on, for a while, its input sounding
+        // all along: the effects after it rest, those before do not, and
+        // what comes out is the same as if none did
+        for (kind, pause) in [("highpass", 60_123u64), ("truepeak-limiter", 100_123),
+                              ("lv2:urn:none", 700_123)] {
+            for by_hand in [false, true] {
+                let (from, to) = (48_000u64, 48_000 + pause);
+                let mut outs = Vec::new();
+                for rests in [false, true] {
+                    let mut level = EffectSpec::new("amplitude", &[1.0]);
+                    if !by_hand {
+                        level.envelopes = vec![Envelope::new(vec![(0, 1.0), (from, 1.0),
+                            (from, 0.0), (to, 0.0), (to, 1.0)])];
+                    }
+                    let fx = || EffectSpec::new(kind, match kind {
+                        "highpass" => &[100.0],
+                        "truepeak-limiter" => &[-12.0, 200.0],
+                        _ => &[],
+                    });
+                    let mut chain = Chain::new(&[fx(), level, fx(), fx()], 1, 48000);
+                    for s in &mut chain.slots {
+                        if s.plugin {
+                            s.effect = Box::new(Cyclic(0));
+                        }
+                        s.may_rest &= rests;
+                    }
+                    let (mut bufs, mut out, mut most) = (new_buffers(), Vec::new(), 0);
+                    for k in 0..(to + 20_000) / 256 {
+                        let pos = k * 256;
+                        if by_hand && (pos / 256 == from / 256 || pos / 256 == to / 256) {
+                            chain.set_param(1, 0, if pos < to - 256 { 0.0 } else { 1.0 });
+                        }
+                        for (i, v) in bufs[0][..256].iter_mut().enumerate() {
+                            *v = 0.3 + 0.2 * ((pos + i as u64) as f32 * 0.05).sin();
+                        }
+                        chain.process(&mut bufs, &[(pos, 256)]);
+                        assert!(!chain.slots[0].resting);
+                        let resting: Vec<bool> = chain.slots[2..].iter().map(|s| s.resting).collect();
+                        most = most.max(resting.iter().filter(|&&r| r).count());
+                        out.extend_from_slice(&bufs[0][..256]);
+                    }
+                    assert_eq!(most, if rests { 2 } else { 0 }, "{kind}");
+                    outs.push(out);
+                }
+                for (i, (a, b)) in outs[0].iter().zip(&outs[1]).enumerate() {
+                    // (what a filter holds as it rests is nothing: below 1e-30)
+                    assert!((a - b).abs() < 1e-29, "{kind}, by hand {by_hand}, {i}: {a} {b}");
+                }
+                assert!(outs[1][to as usize + 5000..].iter().any(|v| v.abs() > 0.1));
+            }
+        }
+    }
+
+    #[test]
+    fn filters_settle_at_any_cutoff() {
+        for kind in ["highpass", "lowpass"] {
+            for hz in 20..200 {
+                let mut chain = Chain::new(&[EffectSpec::new(kind, &[hz as f32])], 1, 48000);
+                let (mut bufs, mut seed) = (new_buffers(), hz as u32);
+                let settled = (0..5 * 48000 / 256u64).any(|k| {
+                    for v in bufs[0][..256].iter_mut() {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *v = if k < 100 { seed as i32 as f32 / 4294967296.0 } else { 0.0 };
+                    }
+                    chain.process(&mut bufs, &[(k * 256, 256)]);
+                    k > 100 && chain.slots[0].effect.settled()
+                });
+                assert!(settled, "{kind} at {hz} Hz");
+            }
+        }
+    }
+
+    /// A plugin ducked by its sidechain, which comes back slowly; counts the
+    /// frames of the sidechain's sound it was given
+    struct Duck {
+        side: Sidechain,
+        gain: f32,
+        heard: Arc<AtomicU64>,
+    }
+
+    impl Effect for Duck {
+        fn channels_out(&self) -> usize { 1 }
+        fn param_count(&self) -> usize { 0 }
+        fn set_param(&mut self, _i: usize, _v: f32) {}
+        fn set_sidechain(&mut self, side: usize, sound: Option<&[f32]>) {
+            self.side.set(side, sound);
+        }
+        fn process(&mut self, bufs: &mut Buffers, range: Range<usize>) {
+            let mut key = vec![0.0; range.len()];
+            self.side.give(0, 1, range.clone(), &mut key);
+            for (v, k) in bufs[0][range].iter_mut().zip(key) {
+                if k != 0.0 {
+                    self.heard.fetch_add(1, Ordering::Relaxed);
+                    self.gain = 0.1;
+                } else {
+                    self.gain += (1.0 - self.gain) * 0.0005;
+                }
+                *v *= self.gain;
+            }
+        }
+    }
+
+    /// Duck after an Amplitude at 0 until `voice`, its sidechain sounding
+    /// over `key`: what comes out, and how much of the key it was given
+    fn ducked(rests: bool, key: Range<u64>, voice: u64) -> (Vec<f32>, u64) {
+        let mut level = EffectSpec::new("amplitude", &[1.0]);
+        level.envelopes = vec![Envelope::new(vec![(0, 0.0), (voice, 0.0), (voice, 1.0)])];
+        let mut chain = Chain::new(&[level, EffectSpec::new("lv2:urn:none", &[])], 1, 48000);
+        let heard = Arc::new(AtomicU64::new(0));
+        chain.slots[1].effect = Box::new(Duck { side: Sidechain::new(), gain: 1.0,
+                                                heard: heard.clone() });
+        chain.slots[1].may_rest = rests;
+        let mut moved: Vec<Moved> = MoveSpec::sidechain(5).iter().map(|m| Moved::new(1, m)).collect();
+        chain.set_moved(&mut moved);
+        let (mut bufs, mut out, mut rested) = (new_buffers(), Vec::new(), false);
+        for k in 0..(voice + 48000) / 256 {
+            let pos = k * 256;
+            bufs[0][..256].fill(0.5);
+            for m in chain.moved_mut() {
+                for (i, v) in m.buf[..256].iter_mut().enumerate() {
+                    *v = if key.contains(&(pos + i as u64)) { 0.5 } else { 0.0 };
+                }
+            }
+            chain.process(&mut bufs, &[(pos, 256)]);
+            rested |= chain.slots[1].resting;
+            out.extend_from_slice(&bufs[0][..256]);
+        }
+        assert_eq!(rested, rests);
+        (out, heard.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn a_plugin_whose_sidechain_stops_releases_before_it_rests() {
+        // The key for 15 s, nothing to duck meanwhile; the voice long after
+        // it: heard as if the plugin had never rested, at its full level
+        let voice = 30 * 48000;
+        let (awake, _) = ducked(false, 0..15 * 48000, voice);
+        let (rested, _) = ducked(true, 0..15 * 48000, voice);
+        assert!(awake == rested);
+        assert!(rested[voice as usize + 10] > 0.49);
+    }
+
+    #[test]
+    fn a_silent_track_whose_sidechain_stops_releases_before_it_rests() {
+        // The whole chain silent, or nearly so and then exactly, the key
+        // stopping at any moment of the time it takes to come to rest
+        for (dither, key) in [(false, 9.8), (false, 10.0), (false, 19.95), (true, 15.0)] {
+            let frames = |s: f64| (s * 48000.0) as u64;
+            let (stop, voice) = (frames(key), frames(key + 15.0));
+            let mut outs = Vec::new();
+            for rests in [false, true] {
+                let mut chain = Chain::new(&[EffectSpec::new("lv2:urn:none", &[])], 1, 48000);
+                chain.slots[0].effect = Box::new(Duck { side: Sidechain::new(), gain: 1.0,
+                                                        heard: Arc::new(AtomicU64::new(0)) });
+                chain.slots[0].may_rest = rests;
+                let mut moved: Vec<Moved> = MoveSpec::sidechain(5).iter().map(|m| Moved::new(0, m)).collect();
+                chain.set_moved(&mut moved);
+                let (mut bufs, mut out, mut rested) = (new_buffers(), Vec::new(), false);
+                for k in 0..(voice + 24000) / 256 {
+                    let pos = k * 256;
+                    let input = if pos >= voice { 0.5 } else if dither && pos < stop + 256 { 1e-9 } else { 0.0 };
+                    bufs[0][..256].fill(input);
+                    for m in chain.moved_mut() {
+                        m.buf[..256].fill(if pos < stop { 0.5 } else { 0.0 });
+                    }
+                    let (segs, silent) = ([(pos, 256)], input == 0.0);
+                    if !(rests && silent && chain.rests(&segs, chain.is_moved(256))) {
+                        let ch = chain.process(&mut bufs, &segs);
+                        if rests {
+                            chain.rest(silent, &bufs, ch, 256);
+                        }
+                    }
+                    rested |= chain.resting || chain.slots[0].resting;
+                    if pos >= voice {
+                        out.extend_from_slice(&bufs[0][..256]);
+                    }
+                }
+                assert_eq!(rested, rests);
+                outs.push(out);
+            }
+            assert!(outs[0] == outs[1], "stopping at {key} s, dither {dither}: {} {}", outs[0][0], outs[1][0]);
+        }
+    }
+
+    #[test]
+    fn a_plugin_woken_by_its_sidechain_hears_it_once() {
+        // (20 frames of key, long after the plugin came to rest)
+        let start = 12 * 48000 + 256 * 4 + 7;
+        let (_, heard) = ducked(true, start..start + 20, 13 * 48000);
+        assert_eq!(heard, 20);
+    }
+
+    #[test]
+    fn silence_goes_through_sends_volumes_and_pans_untouched() {
+        // Sound, silence, sound: the same as effects that never rest, in
+        // the block of each change; a send at rest gives nothing
+        let specs = [EffectSpec::new("gain", &[-3.0]), EffectSpec::send(0, -6.0),
+                     EffectSpec::new("pan", &[20.0]), EffectSpec::new("amplitude", &[0.7])];
+        let (mut resting, mut awake) = (Chain::new(&specs, 1, 48000), Chain::new(&specs, 1, 48000));
+        for s in &mut awake.slots {
+            s.may_rest = false;
+        }
+        for k in 0..12u64 {
+            let sound = |i: usize| if (3..7).contains(&k) || k == 8 && i < 200 { 0.0 } else { 0.4 };
+            if k == 5 {
+                // (a volume set in the silence is there at once after it)
+                resting.set_param(0, 0, -9.0);
+                awake.set_param(0, 0, -9.0);
+            }
+            let mut out = Vec::new();
+            for chain in [&mut resting, &mut awake] {
+                let mut bufs = new_buffers();
+                // (nothing is to be left of what the buffers had)
+                bufs[1].fill(9.0);
+                (0..256).for_each(|i| bufs[0][i] = sound(i));
+                assert_eq!(chain.process(&mut bufs, &[(k * 256, 256)]), 2);
+                assert_eq!(chain.gave_silence(), (3..7).contains(&k), "{k}");
+                let sent = chain.send(1).map_or(vec![0.0; 256], |(b, _)| b[0][..256].to_vec());
+                out.push((bufs[0][..256].to_vec(), bufs[1][..256].to_vec(), sent));
+            }
+            assert!(out[0] == out[1], "block {k}");
+            assert_eq!(resting.send(1).is_none(), (4..7).contains(&k), "{k}");
+        }
+    }
+
+    #[test]
+    fn an_effect_at_rest_wakes_as_it_is_changed() {
+        // A generator (a plugin) after silence, brought in by its own On
+        // or set by hand
+        let change = 12 * 48000u64;
+        for how in 0..3 {
+            let mut tone = EffectSpec::new("lv2:urn:none", &[]);
+            tone.on = 0.0;
+            if how == 0 {
+                tone.on_envelope = Envelope::new(vec![(0, 0.0), (change, 0.0), (change, 1.0)]);
+            }
+            let mut chain = Chain::new(&[EffectSpec::new("amplitude", &[0.0]), tone], 1, 48000);
+            chain.slots[1].effect = Box::new(Tone);
+            let (mut bufs, mut heard) = (new_buffers(), None);
+            for k in 0..13 * 48000 / 256u64 {
+                if k == change / 256 {
+                    assert!(chain.slots[1].resting);
+                    match how {
+                        1 => chain.set_param(1, EFFECT_ON, 1.0),
+                        2 => drop(chain.set_envelope(1, EFFECT_ON,
+                            Envelope::new(vec![(0, 1.0), (1, 1.0)]).map(Box::new))),
+                        _ => {}
+                    }
+                }
+                bufs[0][..256].fill(0.5);
+                chain.process(&mut bufs, &[(k * 256, 256)]);
+                if heard.is_none() {
+                    heard = bufs[0][..256].iter().position(|&v| v > 0.4).map(|i| k * 256 + i as u64);
+                }
+            }
+            assert_eq!(heard, Some(change), "{how}");
         }
     }
 
@@ -1394,7 +2437,7 @@ mod tests {
                     chain.set_param(0, EFFECT_ON, 1.0);
                 }
                 let segs = [(pos, block)];
-                if chain.rests(&segs) {
+                if chain.rests(&segs, false) {
                     rested = true;
                     continue;
                 }

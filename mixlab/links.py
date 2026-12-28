@@ -213,13 +213,25 @@ def sync_all(project):
         sync(project, group.members[0].param, lambda *_: None)
 
 
+def automatable(effect, param) -> bool:
+    """Whether a parameter follows automation: not the limiter's settings, a
+    fade's, or how far ahead an envelope send moves (services.py)"""
+    from .services import cannot_automate
+    return cannot_automate(effect, param) is None
+
+
 def link(project, here: Tuple, there: Tuple, a: float, b: float, keep_here: bool) -> LinkGroup:
     """Link parameter `there` to `here` (each (track, effect, param)):
     there's value = a * here's + b.  keep_here: the values kept are
     here's (else there's, and so its group's).  ValueError if both are
-    in groups (never merged), or a == 0."""
+    in groups (never merged), if only one can be automated (it would give
+    the other its automation), or a == 0."""
     if a == 0:
         raise ValueError("The formula must not be constant (a = 0)")
+    if automatable(*here[1:]) != automatable(*there[1:]):
+        fixed = there if automatable(*here[1:]) else here
+        raise ValueError(f"{fixed[1].name} {fixed[2].name} can't be automated: it can't be linked "
+                         "to what can")
     prune(project)
     gh, gt = group_of(project, here[2]), group_of(project, there[2])
     if gh is not None and gh is gt:
@@ -247,6 +259,19 @@ def link(project, here: Tuple, there: Tuple, a: float, b: float, keep_here: bool
     mark_in_step(project, group)
     project.dirty = True
     return group
+
+
+def relate(project, here, there, a: float, b: float):
+    """How two parameters of a group are related, changed: there's value =
+    a * here's + b; here and the others keep their values"""
+    if a == 0:
+        raise ValueError("The formula must not be constant (a = 0)")
+    group = group_of(project, here)
+    mh, mt = group.member(here), group.member(there)
+    mt.a, mt.b = a * mh.a, a * mh.b + b
+    copy_values(project, mh, mt)
+    mark_in_step(project, group)
+    project.dirty = True
 
 
 def unlink(project, param) -> Optional[LinkGroup]:

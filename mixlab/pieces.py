@@ -185,7 +185,8 @@ def heard(project: Project, track: Track) -> Optional[Tuple[float, float]]:
 def window(track: Track) -> Optional[Tuple[float, float]]:
     """The part of a track's file its sound needs (seconds, [start, end)),
     None for all of it: what its fades silence, unless something else has
-    it first.  A send before a fade sends what the fade silences; what an
+    it first.  A send before a fade sends what the fade silences, and an
+    envelope send there hears it; what an
     effect before a fade-in holds (a delay, a reverb's tail, a
     compressor's state) is heard after it, and a Delay before a fade-out
     may have it play what comes later in the file (as far as it may go,
@@ -196,7 +197,7 @@ def window(track: Track) -> Optional[Tuple[float, float]]:
     for effect in track.effects:
         if not effect.enabled:
             continue
-        if effect.is_send:
+        if effect.is_send or effect.moves is not None:
             break
         if effect.effect_id == FADE_OUT:
             end = min(end, _value(effect, TIME[FADE_OUT], 0.0) + ahead)
@@ -331,6 +332,8 @@ def _copy_effect(effect: Effect) -> Effect:
     copy = Effect(effect.effect_id, effect.name, is_builtin=effect.is_builtin)
     copy.enabled = effect.enabled
     copy.target_id = effect.target_id
+    copy.moves, copy.not_moved = effect.moves, list(effect.not_moved)
+    copy.depth_unit = effect.depth_unit
     for p in effect.parameters:
         # (all of them, in order: a plugin may name two alike)
         copy.parameters.append(EffectParameter(p.name, p._base_value))
@@ -340,15 +343,36 @@ def _copy_effect(effect: Effect) -> Effect:
 def _copy_settings(project: Project, piece: Track, new: Track):
     """A piece's mute and effects given to a new one (its other half, a
     copy), with all their values: automation, scenes, stretches; not in
-    the groups its parameters are linked in"""
+    the groups its parameters are linked in.  What moves the piece, or
+    feeds a sidechain input of it, is copied where it is, for the new one."""
+    from .envelope_sends import own_twins
     from .links import LinkMember, copy_values
     from .services import rebuild_parameter_envelope
     new.mute = piece.mute
     new.effects = [_copy_effect(e) for e in piece.effects]
+    own_twins(piece.effects, new.effects)
     for effect, copy in zip(piece.effects, new.effects):
         for p, q in zip(effect.parameters, copy.parameters):
             copy_values(project, LinkMember(piece, effect, p), LinkMember(new, copy, q))
             rebuild_parameter_envelope(q, project)
+    twins = {id(e): c for e, c in zip(piece.effects, new.effects)}
+    for track in project.all_tracks():
+        if track is piece or track is new:
+            continue
+        for sender in list(track.effects):
+            to = twins.get(id(sender.moves[0])) if sender.moves is not None else None
+            if to is None:
+                continue
+            effect, param = sender.moves
+            at = next((i for i, p in enumerate(effect.parameters) if p is param), None)
+            if param is not None and at is None:
+                continue
+            copy = _copy_effect(sender)
+            copy.moves, copy.not_moved = (to, None if at is None else to.parameters[at]), []
+            track.effects.insert(track.effects.index(sender) + 1, copy)
+            for p, q in zip(sender.parameters, copy.parameters):
+                copy_values(project, LinkMember(track, sender, p), LinkMember(track, copy, q))
+                rebuild_parameter_envelope(q, project)
 
 
 def split(project: Project, bus: Track, time: float, resolve: Callable[[Track], str],
@@ -598,6 +622,16 @@ def unpiece_refusal(project: Project, bus: Track, resolve: Callable[[Track], str
         if track is not piece and (project.output_of(track) is bus or
                                    any(project.send_target(e) is bus for e in track.effects)):
             return f"{track.name} goes to it too, and a plain track takes no other sound"
+    # (its effects become the track's: what they reach must not lead there)
+    for effect in piece.effects:
+        if project.send_target(effect) is bus:
+            return f"{piece.name} also sends to it ({effect.name}): delete that send first"
+        to = project.track_of(effect.moves[0]) if effect.moves is not None else None
+        # (what it moves in its own chain stays in one chain)
+        if to is not None and to is not piece and project.feeds(to, bus):
+            what = "sends to a sidechain input" if effect.is_send else "moves something"
+            return (f"{piece.name} {what} there, or on the way ({effect.name}), and a track "
+                    f"can't do that to itself: delete that effect first")
     pan = piece.pan_effect
     if pan is not None and pan.enabled and (
             not _plain(project, pan) or abs(pan.parameters[0]._base_value - 50.0) > 1e-6):
@@ -647,6 +681,12 @@ def unpiece(project: Project, bus: Track, resolve: Callable[[Track], str]) -> bo
             moved.insert(0, own)
     _hand_over(project, moved, bus)
     piece.effects = [e for e in piece.effects if not any(e is m for m in moved)]
+    # (what moved the piece's own volume or pan moves the track's)
+    for effect in (e for t in project.all_tracks() for e in t.effects if e.moves is not None):
+        for left, kept in ((own, gain), (piece.pan_effect, bus.pan_effect)):
+            if left is not None and kept is not None and effect.moves[0] is left \
+                    and left in piece.effects and effect.moves[1] is not None:
+                effect.moves = (kept, kept.parameters[0])
     bus.mute, bus.solo = bus.mute or piece.mute, bus.solo or piece.solo
     project.remove_track(piece)
     bus.bus, bus.folded, bus.pieced = False, False, False

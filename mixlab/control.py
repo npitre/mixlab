@@ -80,12 +80,14 @@ def busy_mode(interface):
     from .modes.command import CommandMode
     from .modes.effect import ParamAdjustMode
     from .modes.export import ExportMode
-    from .modes.marker import GotoMarkerMode, QuickKeyMode
+    from .modes.marker import QuickKeyMode
+    from .modes.takes import TakesMode
     from .modes.tuning import LoopTuning
     from .widgets.value_adjust import ValueAdjustMode
-    # (LoopTuning: a marker's time or a track's offset being tuned)
+    # (LoopTuning: a marker's time or a track's offset being tuned;
+    # TakesMode: the project changed until Enter or ESC)
     busy = (TextInputMode, GenericSelector, CommandMode, ParamAdjustMode, ExportMode,
-            GotoMarkerMode, LoopTuning, QuickKeyMode, ValueAdjustMode)
+            LoopTuning, QuickKeyMode, TakesMode, ValueAdjustMode)
     # (anywhere in the stack: the help or the log over a value being
     # adjusted leaves it being adjusted, Esc there puts it back)
     for mode in reversed(interface.mode_manager.mode_stack):
@@ -371,14 +373,13 @@ class ControlServer:
 
     def op_play(self, request):
         if not self.interface.controller.play():
-            ctl = self.interface.controller
-            raise RemoteError("Cannot play (no tracks loaded?)" if not ctl.no_output
-                              else ctl.cannot_play())
+            raise RemoteError(self.interface.controller.cannot_play())
         self.interface.status_message = self._prefix(request) + "playing"
         return True
 
     def op_pause(self, request):
-        self.interface.controller.pause()
+        # (as Space: a passage repeated stays so)
+        self.interface.controller.pause(keep_repeat=True)
         self.interface.status_message = self._prefix(request) + "paused"
         return True
 

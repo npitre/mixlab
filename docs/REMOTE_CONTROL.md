@@ -2,8 +2,9 @@
 
 MixLab's remote control lets another program read and change the running
 session while the person works in it: in practice, an assistant chatting
-in another terminal, applying what is asked live.  USAGE.md ("Remote
-control") covers turning it on and the rules as the person sees them;
+in another terminal, applying what is asked live.  The manual ([Remote
+control](manual/11-undo-and-trouble.md#remote-control)) covers turning it
+on and the rules as the person sees them;
 this is the reference for whoever writes the requests.
 
 The examples below are run by the tests (`tests/test_control.py`,
@@ -28,7 +29,7 @@ mixlab-ctl [-m SAY] [--as WHO] [--pid PID] [--force] OP [ARGS...]
 | `state` | Position, playing or not, the screens open, the track, marker and parameter selected |
 | `project` | The whole project, as its file would hold it (JSON) |
 | `py 'CODE'` | Run Python inside MixLab (`-`: from stdin); a final expression's value is printed, and so is what the code prints |
-| `command NAME` | Run a `:` command (`save`, `export`...; not quitting, nor `control`, nor `control-undo`: use `undo`) |
+| `command NAME` | Run a `:` command (`save`, `history`...; not quitting, nor `control`, nor `control-undo`: use `undo`).  One that opens a screen, a list or a prompt (`export`, `save-as`, `load`...) only opens it in front of the person |
 | `play`, `pause`, `stop`, `seek TIME` | Transport; TIME in seconds, M:SS or H:MM:SS |
 | `panic` | Everything stops at once, as Ctrl+Space: playback, recording (the take kept), monitoring; the probe, a repeat, playing backward and a changed speed end too |
 | `undo [--force]` | Undo the last remote change |
@@ -99,9 +100,10 @@ Names a script defines are kept for the next request of the session.
   the Mix track (track 0 in files); `project.all_tracks()`: both.
 - A track: `name`, `file` (relative to the project's folder),
   `track_id`, `mute`, `solo`, `effects` (the chain, in order),
-  `volume_effect` and `pan_effect` (the volume first, pinned, the pan
-  anywhere after it, never deleted; on the Mix
-  track the last two, before its limiter),
+  `volume_effect` and `pan_effect`, never deleted (on a track, the volume
+  is first and the pan anywhere after it; on a bus and on the Mix track,
+  they are the last two, before the Mix track's limiter: insert effects
+  before them),
   `get_effect(effect_id, instance)`, `instance_of(effect)`.
 - An effect: `effect_id` (`gain`, `pan`, `amplitude`, `highpass`,
   `ladspa:sc4`...), `name`, `enabled`, `parameters`,
@@ -132,8 +134,9 @@ Names a script defines are kept for the next request of the session.
   stretches, scenes and links.
 - `params.context(track, effect, param).value`: the value at the current
   position; setting it changes what an edit there would change (a
-  stretch's value, a marker's automation, the base: see USAGE.md "Where
-  edits go").  `track.volume` and `track.pan` do the same for the pinned
+  stretch's value, a marker's automation, the base: see
+  [Where a change goes](manual/05-markers-and-automation.md#where-a-change-goes)).
+  `track.volume` and `track.pan` do the same for the pinned
   two.
 - `params.refresh(track, effect, param)`: rebuild a parameter's envelope
   and send it to the engine; linked parameters follow.

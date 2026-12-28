@@ -45,6 +45,10 @@ so you can put the best ones first.  This does not change the sound.
 Then mute the others with `m`, to come back to them later, or delete
 them with `d` twice.
 
+If one line of the take you keep went wrong, there is no need to sing it
+all again: put a marker at each end of that line, select the take in the
+tracks view, go to the first marker, and press Shift+P (see [lesson 14](14-comping.md)).
+
 ## Hear yourself through the effects
 
 Singing with reverb in your headphones feels better.  Select Backing
@@ -79,7 +83,7 @@ mix, and not in the export.
 If you listen on speakers and the singer on headphones, each device
 plays a little late, and not by the same amount: one is heard after
 the other.  MixLab can measure each device's delay and line them up:
-see "Lining up the devices" in [USAGE.md](../../USAGE.md).
+see [Lining up the devices](../manual/09-devices.md#lining-up-the-devices).
 
 ## What you learned
 

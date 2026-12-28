@@ -328,6 +328,15 @@ impl Biquad {
     }
 }
 
+impl Biquad {
+    /// Holding nothing (what is left of a sound goes there by
+    /// flush_to_zero, but at a few cutoffs, whose rounding keeps it going
+    /// just above that, around 1e-32, for ever)
+    fn settled(&self) -> bool {
+        self.sin.iter().chain(&self.sout).flatten().all(|v| v.abs() < 1e-30)
+    }
+}
+
 /// Highpass (ecasound's -efh), parameter: cutoff in Hz
 pub struct Highpass(Biquad);
 
@@ -375,6 +384,10 @@ impl Effect for Highpass {
 
     fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
         self.0.process(bufs, r);
+    }
+
+    fn settled(&self) -> bool {
+        self.0.settled()
     }
 }
 
@@ -425,6 +438,10 @@ impl Effect for Lowpass {
 
     fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
         self.0.process(bufs, r);
+    }
+
+    fn settled(&self) -> bool {
+        self.0.settled()
     }
 }
 
@@ -568,6 +585,10 @@ impl Effect for TruePeakLimiter {
 
     fn latency(&self) -> usize {
         self.limiter.latency()
+    }
+
+    fn settled(&self) -> bool {
+        self.limiter.released()
     }
 }
 
@@ -789,5 +810,45 @@ impl Effect for Delay {
             }
         }
         self.at = (at + r.len()) % DELAY_MAX;
+    }
+}
+
+/// What it gets plus its sidechain input: what a plugin with one hears,
+/// known exactly (not in the catalog: for tests, as Delay)
+pub struct Listen {
+    ch: usize,
+    sidechain: super::Sidechain,
+    heard: Vec<f32>,
+}
+
+impl Listen {
+    pub fn new(ch: usize) -> Self {
+        Listen { ch, sidechain: super::Sidechain::new(), heard: vec![0.0; super::MAX_FRAMES] }
+    }
+}
+
+impl Effect for Listen {
+    fn channels_out(&self) -> usize {
+        self.ch
+    }
+
+    fn param_count(&self) -> usize {
+        0
+    }
+
+    fn set_param(&mut self, _i: usize, _v: f32) {}
+
+    fn set_sidechain(&mut self, side: usize, sound: Option<&[f32]>) {
+        self.sidechain.set(side, sound);
+    }
+
+    fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
+        for (c, buf) in bufs.iter_mut().enumerate().take(self.ch) {
+            let heard = &mut self.heard[..r.len()];
+            self.sidechain.give(c, self.ch, r.clone(), heard);
+            for (x, h) in buf[r.clone()].iter_mut().zip(heard) {
+                *x += *h;
+            }
+        }
     }
 }

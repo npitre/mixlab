@@ -171,6 +171,12 @@ class History:
         new_dir = project.filepath.parent if project.filepath else None
         if old_dir is not None and new_dir is not None and Path(old_dir) != new_dir:
             self._rebase(Path(old_dir), new_dir)
+        # (named by its first save: a name undo does not take back)
+        from .project import UNTITLED
+        for step in self.steps:
+            for data in (step.before, step.after):
+                if data['project'].get('name') == UNTITLED:
+                    data['project']['name'] = project.name
         self.saved = project.to_data()
         self.current = history_data(project)
         self.generation = project.generation
@@ -228,14 +234,29 @@ class History:
                 self.generation = project.generation
                 return None
             return top
+        return self._add(Step(who, before, now, say), before)
+
+    def _add(self, step: Step, before: dict) -> Step:
+        """A step after the one gone back to, if any"""
         if self.position < len(self.steps):
             # (back in time: going back becomes a step, nothing is dropped)
             back = len(self.steps) - self.position
             self._append(Step(self.mover, self.steps[-1].after, before,
                               f"back {back} step{'s' if back > 1 else ''}",
                               back_to=self.trimmed + self.position))
-        self._append(Step(who, before, now, say))
-        return self.steps[-1]
+        self._append(step)
+        return step
+
+    def monitors_off(self, before: dict, uids) -> dict:
+        """Monitor tracks turned off while a screen is to put the project
+        back as in `before`: a step of its own, without what the screen
+        changed since.  Returns before, with them off."""
+        after = dict(before, tracks=[dict(t, monitor='off') if t.get('uid') in uids else t
+                                     for t in before['tracks']])
+        self._add(Step(YOU, before, after), before)
+        self.current = after
+        self.generation = None      # (what the screen changed: still to note)
+        return after
 
     def in_force(self, position: Optional[int] = None) -> List[int]:
         """The steps whose changes are in force after the first position
@@ -298,7 +319,10 @@ def restore(ui, data: dict, mutes: Optional[Dict[int, bool]] = None):
         raise ValueError(f"cannot restore that state: {e}") from e
     was, track_idx = history_data(project), ui.current_track_idx
     engine = engine_state(ui)
+    opened = ui.controller.open_files()
     _rebuild(ui, data, path)
+    # (a file gone since: its track silent, rather than that state lost)
+    ui.controller.note_missing([t.file for t in project.file_tracks], opened)
     muted = [(t, t.mute) for t in project.tracks if t.__dict__.get('_uid') in (mutes or {})]
     for track, _ in muted:
         track.mute = mutes[track._uid]
@@ -406,9 +430,36 @@ def _params(effect: dict) -> Dict[str, float]:
     return out
 
 
+def _named(tracks: dict, value, tid=None):
+    """Data that names effects (a target, a marker's automations, a scene's
+    values, links...), each named by its identity: its number among those of
+    its kind changes as others come and go"""
+    if isinstance(value, list):
+        # (values the same on several tracks are written once for them all:
+        # apart here, as they may be grouped otherwise after)
+        return sorted((named for v in value for named in (
+            [{**{k: x for k, x in v.items() if k != 'effects'}, 'track_id': t,
+              'effects': [_named(tracks, e, t)]}
+             for t in (v['track_id'] if isinstance(v['track_id'], list) else [v['track_id']])
+             for e in v['effects']]
+            if isinstance(v, dict) and v.get('effects') and 'track_id' in v
+            else [_named(tracks, v, tid)])), key=repr)
+    if not isinstance(value, dict):
+        return value
+    tid = value.get('track_id', tid)        # (of those inside it too)
+    out = {k: _named(tracks, v, tid) for k, v in value.items()}
+    if 'effect_id' in value:
+        same = [e for e in _effects(tracks.get(tid, {}))
+                if e.get('effect_id') == value['effect_id']]
+        at = out.pop('instance', None) or 0
+        out['uid'] = same[at].get('uid') if at < len(same) else at
+    return out
+
+
 def changed_paths(before: dict, after: dict) -> List[Tuple]:
     """What differs, as paths: ('param', track id, effect index, name),
-    ('enabled', track id, effect index), ('effects', track id),
+    ('enabled', track id, effect index), ('bus', track id, effect index),
+    ('moves', track id, effect index), ('effects', track id),
     ('track', id, field), ('tracks',), ('marker', index, field),
     ('markers',), ('scene', name), ('scenes',), ('links',),
     ('project', key).  Mutes are not changes."""
@@ -436,20 +487,27 @@ def changed_paths(before: dict, after: dict) -> List[Tuple]:
             for name in py:
                 if px.get(name) != py[name]:
                     paths.append(('param', tid, i, name))
+            # (where a send sends, what an envelope send moves)
+            for key in ('bus', 'sidechain', 'target', 'not_moved'):
+                if _named(tb, x.get(key)) != _named(ta, y.get(key)):
+                    paths.append(('bus' if key in ('bus', 'sidechain') else 'moves', tid, i))
+                    break
     mb, ma = before.get('markers', []), after.get('markers', [])
     if [m.get('uid') for m in mb] != [m.get('uid') for m in ma]:
         paths.append(('markers',))
     else:
         for i, (x, y) in enumerate(zip(mb, ma)):
             for key in sorted(set(x) | set(y)):
-                if x.get(key) != y.get(key):
+                if x.get(key) != y.get(key) and _named(tb, x.get(key)) != _named(ta, y.get(key)):
                     paths.append(('marker', i, key))
     sb, sa = before.get('scenes') or [], after.get('scenes') or []
     if [s.get('name') for s in sb] != [s.get('name') for s in sa]:
         paths.append(('scenes',))
     else:
-        paths.extend(('scene', y.get('name')) for x, y in zip(sb, sa) if x != y)
-    if before.get('links') != after.get('links'):
+        paths.extend(('scene', y.get('name')) for x, y in zip(sb, sa)
+                     if x != y and _named(tb, x) != _named(ta, y))
+    if before.get('links') != after.get('links') \
+            and _named(tb, before.get('links')) != _named(ta, after.get('links')):
         paths.append(('links',))
     pb, pa = before.get('project', {}), after.get('project', {})
     for key in sorted(set(pb) | set(pa)):
@@ -532,6 +590,22 @@ def describe(before: dict, after: dict) -> str:
             effect = _effects(ta[tid])[i]
             state = "on" if effect.get('enabled', True) else "bypassed"
             words.append(f"{ta[tid].get('description')}: {effect.get('name')} {state}")
+        elif kind == 'bus':
+            _, tid, i = path
+            effect = _effects(ta[tid])[i]
+            to = ta.get(effect.get('bus'), {}).get('description', 'nowhere')
+            side = effect.get('sidechain')
+            if side:
+                to = (f"the sidechain of {ta.get(side.get('track_id'), {}).get('description')}, "
+                      f"{side.get('effect_id')}")
+            words.append(f"{ta[tid].get('description')}: {effect.get('name')} to {to}")
+        elif kind == 'moves':
+            _, tid, i = path
+            effect = _effects(ta[tid])[i]
+            what = effect.get('target') or {}
+            to = ta.get(what.get('track_id'), {}).get('description')
+            words.append(f"{ta[tid].get('description')}: {effect.get('name')} moves "
+                         + (f"{to}, {what.get('effect_id')} {what.get('param')}" if to else "nothing"))
         elif kind == 'effects':
             tid = path[1]
             old = [e.get('name') for e in _effects(tb[tid])]
@@ -596,6 +670,8 @@ def describe(before: dict, after: dict) -> str:
         elif kind == 'project' and path[1] == 'sample_rate':
             words.append(f"sample rate {before.get('project', {}).get('sample_rate')} -> "
                          f"{after.get('project', {}).get('sample_rate')} Hz")
+        elif kind == 'project' and path[1] == 'name':
+            words.append(f"project named {after.get('project', {}).get('name')}")
         elif kind == 'project':
             words.append(f"{str(path[1]).replace('_', ' ')} changed")
     if not words:
@@ -615,7 +691,8 @@ def engine_state(ui):
     return {
         # (a track given another file is loaded again too)
         'tracks': [(t, t.file) for t in project.tracks],
-        'effects': {t: [(e, e.effect_id, bool(e.enabled), len(e.parameters), e.target_id)
+        'effects': {t: [(e, e.effect_id, bool(e.enabled), len(e.parameters), e.target_id,
+                         e.moves)
                         for e in t.effects]
                     for t in project.all_tracks()},
         'params': {t: ctl._effect_specs(t) for t in project.all_tracks()},
@@ -678,3 +755,5 @@ def sync_engine(ui, before):
             get_logger().error(f"The master mix's device: {e}")
     if not given and now['outputs'] != before.get('outputs'):
         ctl.apply_routing()
+    # (what is linked, or left out, may have changed alone)
+    ctl.apply_moves()

@@ -4,6 +4,8 @@
 """The Devices view (docs/technical/DEVICES_DESIGN.md): the machine's outputs and
 inputs from pw-dump, what MixLab does with each"""
 
+import time
+
 import pytest
 
 from mixlab.devices import scan, with_users
@@ -427,6 +429,90 @@ def test_details_of_a_device_gone_go_back_to_the_list(project_dir, monkeypatch):
         assert manager.current_mode is screen
     finally:
         ui.controller.disconnect()
+
+
+def test_a_bus_alone_is_nothing_to_play():
+    """MixLab started without a project, a bus made: Space, r and :play say
+    there is nothing to play, not that the engine is not running"""
+    from mixlab.interface import MixLabInterface
+    ui = MixLabInterface(output="none")
+    try:
+        for key in (":", *"new-bus", "enter", *"Drums", "enter"):
+            ui.mode_manager.process_key(key)
+        assert [t.name for t in ui.project.tracks] == ["Drums"]
+        for keys in ((" ",), ("r",), (":", *"play", "enter")):
+            ui.status_message = ""
+            for key in keys:
+                ui.mode_manager.process_key(key)
+            assert ui.status_message.startswith("Nothing to play yet"), keys
+    finally:
+        ui.controller.disconnect()
+
+
+def test_an_oscillator_in_a_bus_plays_without_any_track(tmp_path):
+    """... an oscillator added to that bus: it plays until paused, goes on
+    from there, and is over when the oscillator is deleted"""
+    from mixlab.effects import get_catalog
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.effect import EffectListMode
+    from mixlab.project import Marker
+    import soundfile
+    get_catalog()           # (scanned: a waits for it otherwise)
+    ui = MixLabInterface(output="none")
+    controller = ui.controller
+
+    def keys(*names):
+        for key in names:
+            ui.mode_manager.process_key(key)
+
+    def wait(what):
+        end = time.monotonic() + 5
+        while not what() and time.monotonic() < end:
+            time.sleep(0.01)
+        assert what()
+    try:
+        keys(":", *"new-bus", "enter", *"Tone", "enter")
+        ui.mode_manager.push_mode(EffectListMode(ui, 0))
+        keys("a", *"oscillator", "enter")
+        assert "oscillator" in [e.effect_id for e in ui.project.tracks[0].effects]
+        keys(" ")
+        assert ui.status_message.startswith("Playing")
+        wait(lambda: controller.current_position > 0.3)
+        assert controller.is_playing
+        keys(" ")
+        wait(lambda: not controller.is_playing)
+        paused = controller.current_position
+        keys(" ")
+        wait(lambda: controller.current_position > paused + 0.1)
+        assert controller.is_playing and paused > 0.3
+        # Backward: what was heard, to the start
+        controller.toggle_reverse()
+        assert controller.is_reversing
+        wait(lambda: not controller.is_playing)
+        wait(lambda: ui.status_message == "Start reached")
+        assert controller.current_position < 0.1
+        # It has no length: not to be exported, unless a marker gives one
+        mode = ui.mode_manager.current_mode
+        ui.export_project()
+        assert "has no length" in ui.status_message and ui.mode_manager.current_mode is mode
+        path = tmp_path / "x.flac"
+        with pytest.raises(RuntimeError, match="Nothing to export"):
+            controller.render_to_file(str(path))
+        assert not list(tmp_path.iterdir())
+        marker = Marker(1, "End", 0.5)
+        ui.project.markers.append(marker)
+        ui.project.export.end = marker
+        assert controller.render_to_file(str(path), settings=ui.project.export)
+        data, rate = soundfile.read(path, always_2d=True)
+        assert len(data) == rate // 2 and abs(data[-1000:]).max() > 0.02
+        bus = ui.project.tracks[0]
+        bus.remove_effect(next(e for e in bus.effects if e.effect_id == "oscillator"))
+        controller.rebuild_track(bus)
+        wait(lambda: not controller.is_playing)
+        keys(" ")
+        assert ui.status_message.startswith("Nothing to play yet")
+    finally:
+        controller.disconnect()
 
 
 def test_no_project_yet(monkeypatch):

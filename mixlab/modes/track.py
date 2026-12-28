@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, List
 from .base import KeyBinding
 from .top import TopView
 from .tuning import LoopTuning
+from .. import envelope_sends, envelope_ui
 from ..project import SYSTEM_DEFAULT
 from ..screen import Page, column, fit
 from ..terminal import text_width
@@ -118,8 +119,8 @@ def output_choices(interface: 'MixLabInterface', track) -> list:
     the mix track (None) and the buses not making a loop, for a track or
     bus; the devices (output_devices' dicts, the system default first,
     each saying what else plays to it); a stem ("stem"), for a track or
-    bus.  A bus fed by the mix track: the devices, then nowhere
-    ("nowhere").  The current one marked."""
+    bus; nowhere ("nowhere"), for a bus.  A bus fed by the mix track:
+    the devices, then nowhere.  The current one marked."""
     from ..engine import output_devices
     project = interface.project
     mix = project.mix_track
@@ -145,6 +146,8 @@ def output_choices(interface: 'MixLabInterface', track) -> list:
         choices.append(("Nowhere (it gets the master mix: a device, or nowhere)", "nowhere"))
     elif not track.is_mix:
         choices.append(("A file when exporting (stem)", "stem"))
+        if track.is_bus:
+            choices.append(("Nowhere (not heard)", "nowhere"))
     else:
         # (for this session: the project keeps its device)
         choices.append(("Silent (no sound; devices of their own still play; this session "
@@ -223,7 +226,7 @@ def choose_output(interface: 'MixLabInterface', track):
         interface=interface, title=f"Where {track.name} goes",
         get_items=lambda text: [(d, v) for d, v in items
                                 if all(w in d.lower() for w in text.lower().split())],
-        on_select=select, on_cancel=cancel, prompt="Filter: ",
+        on_select=select, on_cancel=cancel, prompt="Selection filter: ",
         selected=str(next((i for i, c in enumerate(choices) if c[0].endswith(" (current)")),
                           0))))
 
@@ -390,6 +393,8 @@ class TrackDetails:
             # (a bus: a track made of pieces had a file a moment ago)
             return ""
         ctl = self.interface.controller
+        if ctl.file_missing(track):
+            return "missing: the track is silent"
         key = (track.file, ctl.files_reloaded)
         if self._details[0] != key:
             self._details = (key, file_details(ctl._resolve_file(track)))
@@ -453,20 +458,39 @@ class TrackDetails:
 
         def chosen(path):
             old = track.file
-            track.file = project_relative(self.interface.project, path)
-            if track.file == old:
+            # (a missing file: in all that plays it, as the pieces cut from it)
+            tracks = [track]
+            if controller.file_missing(track):
+                tracks = [t for t in self.interface.project.file_tracks if t.file == old]
+            takes = [(t, t.takes) for t in self.interface.project.tracks if t.takes]
+            file = project_relative(self.interface.project, path)
+            if controller.file_missing(track):
+                # (the sounds kept for :comp too)
+                for t, had in takes:
+                    t.takes = [dict(k, file=file) if k['file'] == old else k for k in had]
+            missing = controller._missing_files
+            controller.file_chosen(file)
+            for t in tracks:
+                t.file = file
+            if file == old and missing == controller._missing_files:
                 self.interface.status_message = f"{track.name}: same file"
                 return
             try:
                 controller.reload_tracks()
             except RuntimeError as e:
-                track.file = old
+                for t in tracks:
+                    t.file = old
+                for t, had in takes:
+                    t.takes = had
+                controller._missing_files = missing
                 controller.reload_tracks()
                 self.interface.status_message = f"Error: {e} (the file is unchanged)"
                 return
             self.interface.project.dirty = True
             self.interface.status_message = (f"{track.name}: file {track.file} "
                                              f"({self._file_details(track)})")
+            if len(tracks) > 1:
+                self.interface.status_message += f", and {len(tracks) - 1} more that played {old}"
 
         current = Path(controller._resolve_file(track)).parent
         select_file_interactive(interface=self.interface,
@@ -519,7 +543,7 @@ class TrackDetails:
 
         interface.mode_manager.push_mode(GenericSelector(
             interface=interface, title=f"Input of {track.name}", get_items=items,
-            on_select=chosen, on_cancel=cancel, prompt="Filter: "))
+            on_select=chosen, on_cancel=cancel, prompt="Selection filter: "))
         return True
 
     def _type_offset(self) -> bool:
@@ -753,6 +777,12 @@ class TracksView(TopView):
             KeyBinding('@rename', lambda k: self._rename_track(), "Rename the track", "Tracks"),
             KeyBinding('@link-track', lambda k: self._link_track(),
                        "Link this track's parameters with another track's (they move together)", "Tracks"),
+            KeyBinding('@duck', lambda k: self._duck(),
+                       "Duck another track: lower it, or a bus, while this one is heard",
+                       "Tracks"),
+            KeyBinding('@comp', lambda k: self._comp(),
+                       "Play the passage from the marker reached to the next from another take",
+                       "Tracks"),
             KeyBinding('@duplicate', lambda k: self._duplicate_track(),
                        "A copy of the track right after it: its file, offset, effects with all "
                        "their values, and output", "Tracks"),
@@ -841,6 +871,16 @@ class TracksView(TopView):
         self.interface.status_message = f"Deleted track {track.name}"
         return True
 
+    def _duck(self) -> bool:
+        from ..envelope_ui import duck
+        return duck(self.interface, self._current())
+
+    def _comp(self) -> bool:
+        """:comp from here too: Shift+P leaves you in this view"""
+        from ..pieces_ui import comp_here
+        track = self._current()
+        return track is None or comp_here(self.interface, track)
+
     def _add_track(self) -> bool:
         """Add a track (file browser)"""
         from ..file_utils import select_file_interactive, is_audio_file, validate_audio_file
@@ -862,6 +902,8 @@ class TracksView(TopView):
                 except Exception:
                     pass
             project.add_track(track)
+            if self.interface.controller.project is project:
+                self.interface.controller.file_chosen(track.file)
             try:
                 self.interface.controller.add_track(track)
             except RuntimeError as e:
@@ -951,9 +993,14 @@ class TracksView(TopView):
         # The take being recorded: where it will go, the input's level
         plan = self.interface.take_row
 
+        silent = {id(project.folded_into(t) or t)
+                  for t in self.interface.controller.tracks_missing()}
+
         def shown_name(track):
             # (a monitor track: "(off)" after its name when off)
             off = " (off)" if track.is_monitor and not track.monitor else ""
+            if id(track) in silent:
+                off = " (missing)"
             return column(track.name, min(text_width(track.name), 24 - len(off))) + off
 
         def after(track):
@@ -963,6 +1010,13 @@ class TracksView(TopView):
             usual = track.is_mix or project.output_text(track) == project.mix_track.name
             return (kind_text(project, track).replace("(", "").replace(")", "")
                     + ("" if usual else f" to {output_text(self.interface, track)}"))
+
+        moving = envelope_sends.movers(project) if project else {}
+
+        def now(effect, value):
+            """A volume or a pan, as an envelope send moves it"""
+            return envelope_ui.value_now(self.interface, moving, effect.parameters[0], value) \
+                if moving and effect is not None and effect.parameters else value
 
         names = {id(t): shown_name(t) for _, _, t in rows}
         ends = {id(t): after(t) for _, _, t in rows}
@@ -1006,7 +1060,8 @@ class TracksView(TopView):
                     limiter = limiter[limiter.index(" clipped "):]
                 end = limiter + end
             line = (f"{'>' if selected else ' '} {number:>2}  {column(names[id(track)], wide)} "
-                    f"{track.volume:>+6.1f}dB  {format_pan(track.pan):>4}  {flags} "
+                    f"{now(track.volume_effect, track.volume):>+6.1f}dB  "
+                    f"{format_pan(now(track.pan_effect, track.pan)):>4}  {flags} "
                     f"{level(meter, end)}")
             page.line(line, style='class:selected' if selected else '', at=selected)
             if i == take_after:

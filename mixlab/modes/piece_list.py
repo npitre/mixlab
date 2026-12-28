@@ -274,11 +274,12 @@ class PieceListMode(Mode):
             at = i == selected
             start, end = pieces.span(piece, resolve)
             until = "its end" if end == float("inf") else format_time(end)
+            missing = "missing: " if self.interface.controller.file_missing(piece) else ""
             page.line(f"{'> ' if at else '  '}{column(piece.name, names)}  {format_time(start):>11}  "
-                      f"{until:>11}  {fit(piece.file, files)}",
+                      f"{until:>11}  {fit(missing + piece.file, files)}",
                       style='class:selected' if at else '', at=at)
             if at:
-                if text_width(piece.file) > files:
+                if text_width(missing + piece.file) > files:
                     page.line(f"      File: {piece.file}", style='class:info')
                 fades = fades_text(piece)
                 page.line(f"      Offset: {offset_text(piece.offset)}"

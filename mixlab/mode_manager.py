@@ -146,6 +146,9 @@ class ModeManager:
         from .keyboard import key_above_enter
         if self.current_mode is not None and key in self.current_mode.moves_playback:
             return False
+        if key == 'P':
+            # (a pass started over; an ordinary take goes on)
+            return getattr(self.interface, 'punch', None) is not None
         return key in self.RECORDING_KEYS or key == key_above_enter()
 
     def _process_key(self, key: str):
@@ -170,6 +173,10 @@ class ModeManager:
         # (its end, from any screen: the help takes every key)
         if self._recording() and key in (' ', 'R'):
             self.interface.record_toggle()
+            return
+        if self._recording() and key == 'P':
+            from .punch import toggle
+            toggle(self.interface)
             return
         # Intercept '?' for help (unless current mode explicitly handles it)
         if key == '?' and self.current_mode:

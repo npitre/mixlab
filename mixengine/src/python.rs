@@ -106,7 +106,26 @@ impl PyEngine {
             Some(e) => e.extract()?,
             None => None,
         };
+        // An envelope send's targets: (effect id, parameter, factor, by
+        // ratio, min, max, together), see effects::MoveSpec
+        let id: u64 = match d.get_item("id")? { Some(v) => v.extract()?, None => 0 };
+        let moves: Vec<(u64, usize, f32, bool, f32, f32, u64)> = match d.get_item("moves")? {
+            Some(m) => m.extract()?,
+            None => Vec::new(),
+        };
+        // A send's sidechain input: the id of its effect
+        let sidechain: Option<u64> = match d.get_item("sidechain")? {
+            Some(v) => v.extract()?,
+            None => None,
+        };
         Ok(EffectSpec {
+            id,
+            moves: moves.into_iter()
+                .map(|(effect, param, factor, log, min, max, together)| {
+                    effects::MoveSpec { effect, param, factor, log, min, max, together }
+                })
+                .chain(sidechain.into_iter().flat_map(effects::MoveSpec::sidechain))
+                .collect(),
             kind,
             params,
             enabled,
@@ -114,6 +133,8 @@ impl PyEngine {
             bus,
             on,
             on_envelope: self.envelope(on_envelope),
+            // (the engine's to say)
+            moved: false, reading: Default::default(),
         })
     }
 
@@ -582,6 +603,13 @@ impl PyEngine {
         params.iter().map(|p| param_dict(py, p)).collect()
     }
 
+    /// The channels of an effect's sidechain input: 0 if it has none
+    #[staticmethod]
+    #[pyo3(signature = (kind, sample_rate=48000))]
+    fn sidechain_channels(kind: &str, sample_rate: u32) -> usize {
+        effects::sidechain_channels(kind, sample_rate)
+    }
+
     /// Check the effect `kind` for faults (see effects::check): report
     /// gets the result line, "STATUS KIND: details", before the effect is
     /// freed (a plugin crashing in its destructor is told apart that way).
@@ -598,7 +626,7 @@ impl PyEngine {
     }
 
     /// Every effect that can be used: [{kind, name, maker, category,
-    /// audio_in, audio_out, params: [...]}, ...] (builtins, then LADSPA,
+    /// audio_in, audio_out, sidechain, params: [...]}, ...] (builtins, then LADSPA,
     /// LV2 and CLAP plugins with audio ports and features this host
     /// supports).  Takes a few seconds for hundreds of plugins (runs
     /// without the GIL).
@@ -614,6 +642,7 @@ impl PyEngine {
             d.set_item("category", &e.category)?;
             d.set_item("audio_in", e.audio_in)?;
             d.set_item("audio_out", e.audio_out)?;
+            d.set_item("sidechain", e.sidechain)?;
             let params: PyResult<Vec<Py<PyAny>>> = e.params.iter().map(|p| param_dict(py, p))
                 .collect();
             d.set_item("params", params?)?;
@@ -671,6 +700,19 @@ impl PyEngine {
     #[staticmethod]
     fn clap_plugins() -> Vec<String> {
         effects::clap::ids()
+    }
+
+    /// What an envelope send does (a track's, a bus's: number of tracks +
+    /// its index): the highest level heard since last read (a peak, 0-1),
+    /// how much it moves by now; None if it moves nothing there is
+    fn envelope_send(&self, track: usize, effect: usize) -> Option<(f32, f32)> {
+        self.lock().envelope_send(track, effect)
+    }
+
+    /// The effect (track, index) that envelope sends stopped moving since
+    /// last read, if any: its latency changed with it
+    fn move_stopped(&self) -> Option<(usize, usize)> {
+        self.lock().move_stopped()
     }
 
     /// Mute a track or bus (number of tracks + its index)
@@ -983,7 +1025,7 @@ impl PyEngine {
 // argument, a result, a meaning, added or changed); mixlab/engine.py's
 // ENGINE_INTERFACE is raised with it, and MixLab refuses a build whose
 // number is not its own ("run make").
-const INTERFACE: u32 = 30;
+const INTERFACE: u32 = 36;
 
 /// The longest latency the mix compensates at `rate` (frames): what an
 /// output's lag is made up for at most (effects::delay_max)

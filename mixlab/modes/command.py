@@ -69,7 +69,8 @@ class CommandMode(Mode):
             get_items=self._get_commands,
             on_select=self._execute_command,
             on_cancel=self._cancel,
-            prompt=":"
+            prompt=":",
+            unmatched="No action or command of this screen matches"
         )
 
         # Call super().__init__() after selector is created

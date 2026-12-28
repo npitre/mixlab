@@ -90,13 +90,10 @@ def _automatable(ui):
     selected = current_param(ui) if marker else None
     if not selected:
         return None
-    if selected[1].effect_id == 'limiter':
-        ui.notice("The limiter's settings can't be automated")
-        return None
-    from .fades import is_fade
-    if is_fade(selected[1].effect_id):
-        # (the engine plays the curve they make, from their own values)
-        ui.notice("A fade's settings can't be automated (an Amplitude's can)")
+    from .services import cannot_automate
+    refusal = cannot_automate(*selected[1:])
+    if refusal:
+        ui.notice(refusal)
         return None
     return marker, selected
 
@@ -233,7 +230,7 @@ def apply_scene(ui) -> bool:
 
     ui.mode_manager.push_mode(GenericSelector(
         interface=ui, title=f"Scene from marker {marker.number}", get_items=items,
-        on_select=chosen, on_cancel=cancel, prompt="Filter: "))
+        on_select=chosen, on_cancel=cancel, prompt="Selection filter: "))
     return True
 
 

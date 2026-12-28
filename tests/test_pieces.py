@@ -255,14 +255,11 @@ def test_splicing_and_comping_between_markers(ui, project_dir, monkeypatch):
     # :comp lists the other tracks: Tone B's b.wav from 1 s to 2 s
     at(ui, 1.5)
     screen._pieces('comp_here')
-    selector = manager.get_current_mode()
-    items = selector.get_items_func("")
-    assert items[0][0] == "Tone B: b.wav, at 0:00.000" and items[-1][0] == "Another file..."
-    # (typed, then Enter in the filter: the one row left taken)
-    for key in "tone b":
-        manager.process_key(key)
+    assert [s.label for s in manager.get_current_mode().sounds] == [
+        "Track Tone B (b.wav)", "This track's a.wav"]
+    manager.process_key('up')
     manager.process_key('enter')
-    assert ui.status_message == "Tone A: 0:01.000 to 0:02.000 from b.wav"
+    assert ui.status_message == "Tone A: 0:01.000 to 0:02.000 from Track Tone B (b.wav)"
     # (the screen still Tone A's, pieces added before it after its key)
     assert manager.get_current_mode() is screen
     assert screen._get_current_track() is tone and ui._get_current_track() is tone
@@ -275,9 +272,12 @@ def test_splicing_and_comping_between_markers(ui, project_dir, monkeypatch):
                         lambda **kw: kw["on_success"](str(project_dir / "b.wav")))
     at(ui, 1.5)
     screen._pieces('comp_here')
-    selector = manager.get_current_mode()
-    selector.on_select_callback(selector.get_items_func("another")[0][1])
-    assert ui.status_message == "Tone A: 0:01.000 to 0:02.000 from b.wav"
+    manager.process_key('down')
+    manager.process_key('enter')
+    # (the browser gave it: selected and heard, Enter keeps it)
+    assert [p.file for p in pieces.pieces(project, tone, resolve)] == ["a.wav", "b.wav", "a.wav"]
+    manager.process_key('enter')
+    assert ui.status_message == "Tone A: 0:01.000 to 0:02.000 from Track Tone B (b.wav)"
 
 
 def test_a_join_fitted_and_a_piece_moved_or_copied(engine, project_dir):

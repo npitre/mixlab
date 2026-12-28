@@ -285,7 +285,8 @@ def test_the_default_ramp_is_a_change_even_with_nothing_automated(ui):
     ui.after_key()
     ui.project.dirty = False
     ui.history.mark_saved(project)
-    CommandRegistry(ui).execute("default-ramp")
+    CommandRegistry(ui).execute("default-ramps")
+    press(ui, 'enter')
     mode = ui.mode_manager.current_mode
     mode.buffer.text = "0.7"
     press(ui, 'enter')
@@ -387,7 +388,6 @@ def test_undo_to_the_state_loaded_keeps_a_plugins_values_on_their_controls(proje
 
 
 def test_a_state_the_engine_refuses_leaves_the_project_and_the_engine_as_they_were(ui, project_dir):
-    import os
     project = ui.project
     track = project.tracks[1]
     project.remove_track(track)
@@ -395,8 +395,8 @@ def test_a_state_the_engine_refuses_leaves_the_project_and_the_engine_as_they_we
     ui.after_key()
     assert len(ui.history.steps) == 1
     names = [t.name for t in project.tracks]
-    # The track's file moved since: the engine cannot open it
-    os.rename(project_dir / "b.wav", project_dir / "b-moved.wav")
+    # The track's file is damaged since: the engine cannot open it
+    (project_dir / "b.wav").write_bytes(b"not a sound")
     press(ui, 'c-z')
     assert ui.status_message.startswith("Cannot undo: the engine refused that state")
     assert [t.name for t in project.tracks] == names
@@ -611,3 +611,36 @@ def test_undo_after_a_save_elsewhere_keeps_the_takes_files_found(ui, tmp_path):
     take = project.tracks[0].takes[0]['file']
     assert (other / take).resolve() == (old_dir / os.path.basename(take)).resolve()
     assert project.tracks[0].file == take
+
+
+def test_a_project_never_named_takes_its_file_s_name(ui, project_dir):
+    from mixlab.commands import CommandRegistry
+    project = ui.project
+    project.name = "Untitled"
+    ui.history.reset(project)
+    press(ui, '=')
+    assert not ui.save_project(project_dir / "missing" / "x.mixlab") and project.name == "Untitled"
+    assert ui.save_project(project_dir / "reading.mixlab")
+    assert project.name == "reading" and "reading" in ui._get_header_text()
+    # Undoing what came before the save leaves the name; so does another file
+    press(ui, 'c-z')
+    assert ui.project.name == "reading"
+    assert ui.save_project(project_dir / "second.mixlab") and ui.project.name == "reading"
+    # Changed at any time, a step of its own
+    CommandRegistry(ui).execute("project-name")
+    ui.mode_manager.current_mode.buffer.text = "Tale of Two Cities"
+    press(ui, 'enter')
+    assert ui.project.name == "Tale of Two Cities" and ui.project.dirty
+    assert ui.history.steps[-1].say == "project named Tale of Two Cities"
+    press(ui, 'c-z')
+    assert ui.project.name == "reading"
+
+
+@pytest.mark.parametrize("written, name", [("2026", "2026"), ("", "Untitled"), ("yes", "True")])
+def test_a_name_that_is_no_text_in_the_file(project_dir, written, name):
+    import re
+    from mixlab.project import Project
+    path = project_dir / "test.mixlab"
+    text = re.sub(r"(?m)^(\s+)name: .*$", lambda m: f"{m[1]}name: {written}", path.read_text(), count=1)
+    path.write_text(text)
+    assert Project.load(path).name == name

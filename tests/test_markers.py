@@ -304,15 +304,16 @@ def test_marker_screen_shows_and_edits_stretches(project_dir):
     # The marker at the end shows the stretch ending there
     end_screen = MarkerScreen(StubInterface(project), m2)
     assert [r[0] for r in end_screen._row_list()][-1] == "ends"
-    # A point automation's type: step before, after, envelope, before
+    # A point automation's type: step after, envelope, step on the default
+    # side, before
     auto_row = mode._row_list().index(("auto", mode._automations()[0]))
     mode.selected_idx = auto_row
     auto = mode._automations()[0]
     sides = []
-    for _ in range(3):
+    for _ in range(4):
         mode._toggle_type()
         sides.append((auto.type, auto.side))
-    assert sides == [("envelope", "after"), ("step", "before"), ("step", "after")]
+    assert sides == [("envelope", "after"), ("step", None), ("step", "before"), ("step", "after")]
 
 
 def test_scenes_view_screen_and_deleting_a_scene_in_use(project_dir):

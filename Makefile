@@ -45,7 +45,7 @@ PATH_CHARS = a b c d e f g h i j k l m n o p q r s t u v w x y z \
 	A B C D E F G H I J K L M N O P Q R S T U V W X Y Z \
 	0 1 2 3 4 5 6 7 8 9 / . _ + -
 strip_chars = $(if $(2),$(call strip_chars,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
-CHECK_PATHS = $(if $(strip $(call strip_chars,$(DESTDIR)$(PREFIX),$(PATH_CHARS))),$(error PREFIX and DESTDIR take only letters, digits and / . _ + -),$(if $(filter-out 1 0,$(words $(DESTDIR)$(PREFIX))),$(error PREFIX and DESTDIR cannot hold spaces)))
+CHECK_PATHS = $(if $(strip $(call strip_chars,$(DESTDIR)$(PREFIX),$(PATH_CHARS))),$(error PREFIX and DESTDIR take only letters, digits and / . _ + -),$(if $(filter-out 1,$(words x$(DESTDIR)x$(PREFIX)x)),$(error PREFIX and DESTDIR cannot hold spaces)))
 ENGINE = mixengine/target/python/release/libmixengine.so
 
 .PHONY: all engine test test-python test-engine install uninstall clean demos dist rpm deb gpkg
@@ -99,7 +99,8 @@ install:
 	    echo "Nothing built yet: run make first (as yourself), then make install"; exit 1; }
 	@python3 tools/engine-interface.py $(ENGINE)
 	install -d $(DESTDIR)$(MIXLAB_LIB)/mixlab/modes $(DESTDIR)$(MIXLAB_LIB)/mixlab/widgets \
-	    $(MIXLAB_BIN) $(MIXLAB_DOC)/docs/technical $(MIXLAB_DOC)/docs/howto $(MIXLAB_DOC)/demos \
+	    $(MIXLAB_BIN) $(MIXLAB_DOC)/docs/technical $(MIXLAB_DOC)/docs/howto \
+	    $(MIXLAB_DOC)/docs/manual $(MIXLAB_DOC)/demos \
 	    $(MIXLAB_MAN)
 	install -m 755 mixlab.py $(DESTDIR)$(MIXLAB_LIB)/
 	install -m 644 mixlab/*.py $(DESTDIR)$(MIXLAB_LIB)/mixlab/
@@ -123,6 +124,7 @@ install:
 	install -m 644 demos/README.md $(MIXLAB_DOC)/demos/
 	install -m 644 docs/technical/*.md $(MIXLAB_DOC)/docs/technical/
 	install -m 644 docs/howto/*.md $(MIXLAB_DOC)/docs/howto/
+	install -m 644 docs/manual/*.md $(MIXLAB_DOC)/docs/manual/
 	@# (the pages name the documents where they are installed)
 	for page in $(MAN_PAGES); do \
 	    sed 's|@DOCDIR@|$(PREFIX)/share/doc/mixlab|g' man/$$page > $(MIXLAB_MAN)/$$page && \
@@ -135,12 +137,35 @@ install:
 	    $(DESTDIR)$(MIXLAB_LIB)
 	@echo "Installed: $(PREFIX)/bin/mixlab (and mixlab-ctl, mixlab-check-plugins, nama2mixlab, mixlab2nama)"
 
+# What make install puts in place, removed; nothing there: said, as rm -f
+# would not.  Then any mixlab the shell still finds, and its package: one
+# installed from a package is that package manager's to remove.
+INSTALLED = $(DESTDIR)$(MIXLAB_LIB) $(MIXLAB_DOC) \
+	$(addprefix $(MIXLAB_BIN)/,mixlab mixlab-ctl mixlab-check-plugins nama2mixlab mixlab2nama) \
+	$(addprefix $(MIXLAB_MAN)/,$(MAN_PAGES))
+
 uninstall:
 	$(CHECK_PATHS)
-	rm -rf $(DESTDIR)$(MIXLAB_LIB) $(MIXLAB_DOC)
-	rm -f $(MIXLAB_BIN)/mixlab $(MIXLAB_BIN)/mixlab-ctl $(MIXLAB_BIN)/mixlab-check-plugins \
-	    $(MIXLAB_BIN)/nama2mixlab $(MIXLAB_BIN)/mixlab2nama
-	rm -f $(addprefix $(MIXLAB_MAN)/,$(MAN_PAGES))
+	@there=; \
+	for path in $(INSTALLED); do \
+	    if [ -e $$path ] || [ -L $$path ]; then there="$$there $$path"; fi; \
+	done; \
+	if [ -n "$$there" ]; then \
+	    echo "rm -rf$$there"; rm -rf $$there || exit 1; \
+	else \
+	    echo "MixLab is not installed under $(DESTDIR)$(PREFIX): nothing removed"; \
+	fi; \
+	[ -z "$(DESTDIR)" ] || exit 0; \
+	other=$$(command -v mixlab) || exit 0; \
+	package=$$(rpm -qf "$$other" 2>/dev/null) || \
+	    package=$$(dpkg -S "$$other" 2>/dev/null) || \
+	    package=$$(qfile -qC "$$other" 2>/dev/null) || package=; \
+	if [ -n "$$package" ]; then \
+	    echo "Another MixLab is still installed: $$other, from the package $${package%%: /*}"; \
+	    echo "(remove it with your package manager)"; \
+	else \
+	    echo "Another MixLab is still installed: $$other"; \
+	fi
 
 clean:
 	cd mixengine && $(CARGO) clean

@@ -110,4 +110,4 @@ first marker, open it, select its stretch, and press `d` twice.
 - A pitch corrector goes before the Pan; it is off for the song, and
   switched on for a fix.
 
-Next: [Lesson 20: When things go wrong](20-trouble.md).
+Next: [Lesson 20: Making room for a sound](20-ducking.md).

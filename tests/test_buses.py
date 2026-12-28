@@ -490,7 +490,8 @@ def test_one_output_list_for_tracks_buses_and_the_mix(ui, monkeypatch):
     assert labels(t1) == ["Master (current)", "Drums", "Room", "Device: System default (used by Master)",
                           "Device: USB DAC (used by Tone B)", "A file when exporting (stem)"]
     assert labels(drums) == ["Master (current)", "Device: System default (used by Master)",
-                             "Device: USB DAC (used by Tone B)", "A file when exporting (stem)"]
+                             "Device: USB DAC (used by Tone B)", "A file when exporting (stem)",
+                             "Nowhere (not heard)"]
     # (--output none here: played to nothing this session, its device saved)
     silent = "Silent (no sound; devices of their own still play; this session only)"
     assert labels(project.mix_track) == ["Device: System default (saved)",

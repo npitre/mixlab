@@ -108,12 +108,14 @@ class GenericSelector(Mode):
         list_height: int = 10,
         selected: Optional[str] = None,
         group: Optional[Callable[[Tuple[str, str]], str]] = None,
-        first: Tuple[str, ...] = ()
+        first: Tuple[str, ...] = (),
+        unmatched: str = "Nothing in the list matches"
     ):
         """get_items(filter text) gives (display, value) pairs; on_select
         gets the value chosen; list_height: the list's items shown at
         most; selected: the value selected at first (the cursor then on
-        it in the list), if it is listed"""
+        it in the list), if it is listed; unmatched: said, with the text
+        typed, when Enter finds nothing to take"""
         super().__init__(interface)
         self.name = title  # Use title as mode name
         self.title = title
@@ -125,6 +127,7 @@ class GenericSelector(Mode):
         self.selected = selected
         self.group = group          # (see ranked)
         self.first = first
+        self.unmatched = unmatched
 
         # The text typed, which filters the list
         self.text_input = LineEdit()
@@ -272,8 +275,7 @@ class GenericSelector(Mode):
                 _, value = self.filtered_items[self.selected_index]
                 self.on_select_callback(value)
             else:
-                # No items - cancel
-                self.on_cancel_callback()
+                self._no_match()
         else:
             # Focus is in text field - check for exact match
             text = self.text_input.text.strip()
@@ -302,9 +304,17 @@ class GenericSelector(Mode):
                 self.selected_index = 0
                 self.focus = "list"
             else:
-                # No items at all - cancel
-                self.on_cancel_callback()
+                self._no_match()
         return True
+
+    def _no_match(self):
+        """Enter with nothing listed: said, and the text stays, to be
+        corrected; an empty list: closed"""
+        text = self.text_input.text.strip()
+        if text:
+            self.interface.notice(f"{self.unmatched}: {text}")
+        else:
+            self.on_cancel_callback()
 
     def _handle_tab(self) -> bool:
         """Tab - autocomplete with common prefix"""

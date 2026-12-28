@@ -11,8 +11,9 @@
 //! Channels are mapped as for LADSPA and LV2: a plugin whose main input or
 //! output has more than one channel runs as one instance taking the
 //! track's channels (a mono track feeds both of a stereo input); a mono
-//! one runs as one instance per channel.  Other audio ports (sidechains)
-//! are given silence, and their outputs are dropped.
+//! one runs as one instance per channel.  The first other input (a
+//! sidechain) is given what is sent there, else silence, as the others;
+//! other outputs are dropped.
 //!
 //! Parameters are the plugin's, in its order, but for the hidden, read-only
 //! and bypass ones (MixLab bypasses an effect itself).  Their values reach
@@ -44,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use super::{Buffers, Effect, EffectDesc, MAX_FRAMES, ParamInfo, ParamKind};
+use super::{Buffers, Effect, EffectDesc, MAX_FRAMES, ParamInfo, ParamKind, Sidechain};
 use crate::bail;
 use crate::error::Result;
 
@@ -876,6 +877,17 @@ impl Shape {
         self.ins[self.main_in].channels > 1 || self.outs[self.main_out].channels > 1
     }
 
+    /// Its sidechain input: the first that is not the main one; with a
+    /// stereo main input, two of one channel are its left and right sides
+    /// (LSP's stereo multiband plugins)
+    fn side_in(&self) -> Vec<usize> {
+        let others: Vec<usize> = (0..self.ins.len())
+            .filter(|&k| k != self.main_in && self.ins[k].channels > 0).collect();
+        let pair = self.ins[self.main_in].channels == 2 && others.len() == 2
+            && others.iter().all(|&k| self.ins[k].channels == 1);
+        others.into_iter().take(if pair { 2 } else { 1 }).collect()
+    }
+
     fn channels_out(&self, ch: usize) -> usize {
         if self.multi() { self.outs[self.main_out].channels.min(2) } else { ch }
     }
@@ -892,6 +904,7 @@ fn shape_cache() -> &'static Mutex<HashMap<String, std::result::Result<CachedSha
 struct CachedShape {
     audio_in: usize,
     audio_out: usize,
+    sidechain: usize,
     channels_mono: usize,
     channels_stereo: usize,
     params: Vec<ParamInfo>,
@@ -907,6 +920,7 @@ fn cached(id: &str) -> Result<CachedShape> {
         let made = Made::new(id)?;
         let s = Shape::of(&made, id)?;
         Ok(CachedShape { audio_in: s.ins[s.main_in].channels, audio_out: s.outs[s.main_out].channels,
+                         sidechain: s.side_in().iter().map(|&k| s.ins[k].channels).sum::<usize>().min(2),
                          channels_mono: s.channels_out(1), channels_stereo: s.channels_out(2),
                          params: s.params.into_iter().map(|(_, p)| p).collect() })
     });
@@ -916,6 +930,10 @@ fn cached(id: &str) -> Result<CachedShape> {
 
 pub fn describe(id: &str, _rate: u32) -> Result<Vec<ParamInfo>> {
     Ok(cached(id)?.params)
+}
+
+pub fn sidechain_channels(id: &str) -> Result<usize> {
+    Ok(cached(id)?.sidechain)
 }
 
 pub fn output_channels(id: &str, ch: usize) -> Result<usize> {
@@ -989,6 +1007,7 @@ pub fn catalog(_rate: u32) -> Vec<EffectDesc> {
             category: category(&feats),
             audio_in: s.audio_in,
             audio_out: s.audio_out,
+            sidechain: s.sidechain,
             params: s.params,
         })
     }).collect();
@@ -1008,15 +1027,17 @@ struct Ports {
     /// Per port: its channels' pointers
     _channels: Vec<Box<[*mut f32]>>,
     buffers: Box<[AudioBuffer]>,
-    /// The main port's channel pointers
+    /// The main port's channel pointers, the sidechain input's
     main: Vec<*mut f32>,
+    side: Vec<*mut f32>,
 }
 
 impl Ports {
-    fn new(ports: &[Port], main: usize) -> Ports {
+    fn new(ports: &[Port], main: usize, side: &[usize]) -> Ports {
         let mut data = Vec::new();
         let mut channels = Vec::new();
         let mut main_ptrs = Vec::new();
+        let mut side_ptrs = Vec::new();
         let mut buffers = Vec::new();
         for (k, port) in ports.iter().enumerate() {
             let mut ptrs = Vec::new();
@@ -1027,6 +1048,8 @@ impl Ports {
             }
             if k == main {
                 main_ptrs = ptrs.clone();
+            } else if side.contains(&k) {
+                side_ptrs.extend(&ptrs);
             }
             let mut ptrs = ptrs.into_boxed_slice();
             buffers.push(AudioBuffer { data32: ptrs.as_mut_ptr(), data64: std::ptr::null_mut(),
@@ -1035,7 +1058,7 @@ impl Ports {
             channels.push(ptrs);
         }
         Ports { _data: data, _channels: channels, buffers: buffers.into_boxed_slice(),
-                main: main_ptrs }
+                main: main_ptrs, side: side_ptrs }
     }
 }
 
@@ -1082,6 +1105,7 @@ pub struct ClapEffect {
     multi: bool,
     latency: usize,
     steady_time: i64,
+    sidechain: Sidechain,
 }
 
 // Instances are used by one thread at a time
@@ -1117,6 +1141,7 @@ impl ClapEffect {
             multi,
             latency: 0,
             steady_time: 0,
+            sidechain: Sidechain::new(),
         };
         let mut made = Some(first);
         for _ in 0..count {
@@ -1132,8 +1157,8 @@ impl ClapEffect {
             }
             m.active = true;
             m.requests.latency.store(false, Ordering::Relaxed);
-            let ins = Ports::new(&shape.ins, shape.main_in);
-            let outs = Ports::new(&shape.outs, shape.main_out);
+            let ins = Ports::new(&shape.ins, shape.main_in, &shape.side_in());
+            let outs = Ports::new(&shape.outs, shape.main_out, &[]);
             e.instances.push(Instance { made: m, ins, outs });
         }
         e.latency = e.read_latency();
@@ -1212,6 +1237,10 @@ impl Effect for ClapEffect {
         }
     }
 
+    fn set_sidechain(&mut self, side: usize, sound: Option<&[f32]>) {
+        self.sidechain.set(side, sound);
+    }
+
     fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
         let n = r.len();
         // The changes since the last run, at its start
@@ -1236,13 +1265,22 @@ impl Effect for ClapEffect {
                 let src = &bufs[k.min(self.ch_in - 1)][r.clone()];
                 unsafe { std::slice::from_raw_parts_mut(port, n) }.copy_from_slice(src);
             }
+            for (k, &port) in inst.ins.side.iter().enumerate() {
+                let port = unsafe { std::slice::from_raw_parts_mut(port, n) };
+                self.sidechain.give(k, inst.ins.side.len(), r.clone(), port);
+            }
             Self::run(inst, n, self.steady_time, in_events, out_events);
             for c in 0..self.ch_out {
                 let out = unsafe { std::slice::from_raw_parts(inst.outs.main[c], n) };
                 bufs[c][r.clone()].copy_from_slice(out);
             }
         } else {
+            let count = self.instances.len();
             for (c, inst) in self.instances.iter_mut().enumerate() {
+                for &port in &inst.ins.side {
+                    let port = unsafe { std::slice::from_raw_parts_mut(port, n) };
+                    self.sidechain.give(c, count, r.clone(), port);
+                }
                 unsafe { std::slice::from_raw_parts_mut(inst.ins.main[0], n) }
                     .copy_from_slice(&bufs[c][r.clone()]);
                 Self::run(inst, n, self.steady_time, in_events, out_events);

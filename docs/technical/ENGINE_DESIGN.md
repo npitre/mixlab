@@ -455,7 +455,9 @@ A call waits for the real-time thread in two cases only:
 Positions are in samples.  All tracks share one playhead and always play
 together: no track ever plays while another one waits for its samples.  At
 the end of the project, playback stops, except while a take is recorded: it
-then goes on in silence.
+then goes on in silence.  A project with no file has no end if an oscillator
+sounds in a bus or in the master mix: it plays until it is stopped.  Played
+backward, it goes over what the output cache holds, as any project.
 
 ### Seeking
 
@@ -962,8 +964,8 @@ by name when a project loads (`effects.align_parameters`): a plugin that
 gained or reordered ports still gets each value on the right control.
 
 Effect ids are the engine's: `gain`, `amplitude`, `pan`, `mono`,
-`time-delay`, `send`, `lowpass`, `highpass`, `clip`, `limiter` (the mix
-track's), `truepeak-limiter`, `ladspa:LABEL`, `lv2:URI`, `clap:ID`.
+`time-delay`, `oscillator`, `send`, `envelope-send`, `lowpass`, `highpass`, `clip`,
+`limiter` (the mix track's), `truepeak-limiter`, `ladspa:LABEL`, `lv2:URI`, `clap:ID`.
 `fade-in` and `fade-out` are MixLab's own: the engine gets each as an
 `amplitude` (`mixlab/fades.py`).
 

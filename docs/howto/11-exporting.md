@@ -47,7 +47,7 @@ sample width for WAV, and so on.  The defaults are good choices.
 
 ## Export only a part
 
-The Start and End lines can be markers: Enter on Start, choose Vocals
+The Start and End lines can be markers or times: Enter on Start, choose Vocals
 1; Enter on End, choose Outro.  The Duration line says how long the
 part is.
 
@@ -70,7 +70,7 @@ around meanwhile.  ESC cancels it.
 
 - `:export`, then Enter on Export, writes the mix beside the project.
 - Keep the mix in FLAC; share it in MP3 or Opus.
-- Start and End can be markers, and a track or bus can go to a file
+- Start and End can be markers or times, and a track or bus can go to a file
   of its own.
 
 Next: [Lesson 12: Recording yourself](12-recording.md).

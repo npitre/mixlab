@@ -110,6 +110,10 @@ unsafe extern "C" fn p_process(p: *const Plugin, process: *const Process) -> i32
         for k in 0..pr.frames_count as usize {
             me.line[c][at] = unsafe { *src.add(k) };
             unsafe { *dst.add(k) = me.line[c][(at + DELAY - lat) % DELAY] * gain };
+            if me.channels == 1 {
+                // (its sidechain added as it is)
+                unsafe { *dst.add(k) += *(*(*pr.audio_inputs).data32).add(k) };
+            }
             at = (at + 1) % DELAY;
         }
     }
@@ -465,4 +469,68 @@ fn values_given_as_fractions_are_shown_and_read_as_the_plugin_writes_them() {
     // Not for the other effects
     assert_eq!(crate::effects::value_text("gain", 0, 1.0), None);
     assert_eq!(crate::effects::value_text("clap:mixlab.test.mono", 99, 1.0), None);
+}
+
+#[test]
+fn a_sidechain_input_gets_what_is_sent_there() {
+    install();
+    let (mono, stereo) = ("clap:mixlab.test.mono", "clap:mixlab.test.stereo");
+    assert_eq!(crate::effects::sidechain_channels(mono, 48000), 1);
+    assert_eq!(crate::effects::sidechain_channels(stereo, 48000), 0);
+    let left: Vec<f32> = (0..MAX_FRAMES).map(|i| i as f32).collect();
+    let right: Vec<f32> = (0..MAX_FRAMES).map(|i| 3.0 * i as f32).collect();
+    for ch in [1, 2] {
+        let mut e = crate::effects::create(mono, ch, 48000).unwrap();
+        e.set_sidechain(0, Some(&left));
+        e.set_sidechain(1, Some(&right));
+        let mut bufs = new_buffers();
+        // (in two runs, as between envelope points)
+        e.process(&mut bufs, 0..100);
+        e.process(&mut bufs, 100..MAX_FRAMES);
+        for i in 0..MAX_FRAMES {
+            let x = i as f32;
+            let want = if ch == 1 { [2.0 * x, 0.0] } else { [x, 3.0 * x] };
+            assert_eq!([bufs[0][i], bufs[1][i]], want, "{ch}, frame {i}");
+        }
+        e.set_sidechain(0, None);
+        e.set_sidechain(1, None);
+        let mut bufs = new_buffers();
+        e.process(&mut bufs, 0..MAX_FRAMES);
+        assert!(bufs[0].iter().all(|&x| x == 0.0));
+    }
+}
+
+#[test]
+fn a_latency_changed_by_hand_or_automation_does_not_stop_a_movement() {
+    // Its gain moved, its mode (which sets its latency) set by hand, then
+    // by automation: still moved.  The mode itself moved: no more.
+    install();
+    let mode = describe("mixlab.test.stereo", 48000).unwrap().iter()
+        .position(|p| p.name == "Mode").unwrap();
+    let go = |moved: usize, by: f32, change: &dyn Fn(&mut Chain)| {
+        let mut c = Chain::new(&[EffectSpec::new("clap:mixlab.test.stereo", &[])], 2, 48000);
+        let m = crate::effects::MoveSpec { effect: 1, param: moved, factor: 1.0, log: false,
+                                           min: -60.0, max: 24.0, together: 0 };
+        c.set_moved(&mut vec![crate::effects::Moved::new(0, &m)]);
+        let mut last = 0.0;
+        for k in 0..60u64 {
+            if k == 20 {
+                change(&mut c);
+            }
+            c.moved_mut()[0].buf.fill(if k > 10 { by } else { 0.0 });
+            let mut b = new_buffers();
+            b.iter_mut().for_each(|x| x.fill(0.5));
+            c.process(&mut b, &[(k * MAX_FRAMES as u64, MAX_FRAMES)]);
+            last = b[0][MAX_FRAMES - 1];
+        }
+        (c.stopped, last, c.latency())
+    };
+    let (stopped, level, latency) = go(0, -20.0, &|c| c.set_param(0, mode, 1.0));
+    assert!(stopped.is_none() && (level - 0.05).abs() < 1e-3 && latency == 5, "{level} {latency}");
+    let step = Envelope::new(vec![(0, 0.0), (9000, 0.0), (9000, 1.0)]);
+    let (stopped, level, latency) = go(0, -20.0, &|c| {
+        c.set_envelope(0, mode, step.clone().map(Box::new));
+    });
+    assert!(stopped.is_none() && (level - 0.05).abs() < 1e-3 && latency == 5, "{level} {latency}");
+    assert_eq!(go(mode, 1.0, &|_| {}).0, Some(0));
 }

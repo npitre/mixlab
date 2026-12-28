@@ -58,31 +58,53 @@ pub fn mix_track(input: &[&[f32]], g0: f32, g1: f32, pan: (f32, f32),
     peak
 }
 
+/// The largest absolute value (0 for none; a NaN does not count)
+pub fn peak(samples: &[f32]) -> f32 {
+    // (without their sign, the bits of floats are in the order of their
+    // values: compared as integers, which the compiler vectorizes, as it
+    // would not f32::max)
+    let bits = samples.iter().fold(0, |m: i32, v| m.max(v.abs().to_bits() as i32));
+    let peak = f32::from_bits(bits as u32);
+    if peak.is_nan() {
+        return samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+    }
+    peak
+}
+
 /// Whether these are all zeros
 pub fn silent(samples: &[f32]) -> bool {
-    samples.iter().all(|&v| v == 0.0)
+    // (the bits but the sign, which -0 has)
+    by_groups(samples, |g| g.iter().fold(0, |bits, v| bits | v.to_bits()) << 1 == 0)
+}
+
+/// Whether samples are all below `level`, in absolute value
+pub fn below(samples: &[f32], level: f32) -> bool {
+    by_groups(samples, |g| g.iter().fold(true, |all, v| all & (v.abs() < level)))
+}
+
+/// Whether `f` holds for all of the samples, asked for 16 at a time (then
+/// for the rest), up to the first group for which it does not: sound is
+/// told at once, and the compiler vectorizes `f`, as it would not a loop
+/// that may end at any sample (silence is told 10 times as fast)
+#[inline]
+fn by_groups(samples: &[f32], f: impl Fn(&[f32]) -> bool) -> bool {
+    let mut groups = samples.chunks_exact(16);
+    groups.by_ref().all(&f) && f(groups.remainder())
 }
 
 /// Add a track's processed block to the stereo mix: a mono track feeds
 /// both sides at unity (as ecasound's channel copy), stereo goes left and
-/// right.  Returns the track's peak.
+/// right.
 pub fn add_to_mix(bufs: &[Vec<f32>; 2], channels: usize, n: usize, out_l: &mut [f32],
-                  out_r: &mut [f32], add: bool) -> f32 {
+                  out_r: &mut [f32]) {
     let (l, r) = (&bufs[0][..n], &bufs[channels.min(2) - 1][..n]);
-    let mut peak = 0f32;
-    for (a, b) in l.iter().zip(r) {
-        peak = peak.max(a.abs()).max(b.abs());
+    // (slices of one length: no bounds checks, vectorized)
+    for (o, x) in out_l[..n].iter_mut().zip(l) {
+        *o += x;
     }
-    if add {
-        // (slices of one length: no bounds checks, vectorized)
-        for (o, x) in out_l[..n].iter_mut().zip(l) {
-            *o += x;
-        }
-        for (o, x) in out_r[..n].iter_mut().zip(r) {
-            *o += x;
-        }
+    for (o, x) in out_r[..n].iter_mut().zip(r) {
+        *o += x;
     }
-    peak
 }
 
 /// Lookahead brickwall limiter on the stereo master, true peak
@@ -145,7 +167,7 @@ pub struct Limiter {
     pub clips: u64,
 }
 
-use crate::loudness::{by_tap, oversampling_filter, PHASES, TAPS};
+use crate::loudness::{by_tap, oversampling_filter, run_phase, PHASES, TAPS};
 
 /// Denormal floats flushed to zero on this thread while it lives (FTZ
 /// and DAZ), the previous mode put back when dropped.  A reverb's tail
@@ -292,6 +314,11 @@ impl Limiter {
         LIMITER_LATENCY
     }
 
+    /// Its gain back at 1, exactly (see its release)
+    pub fn released(&self) -> bool {
+        self.r_prev == 1.0 && self.boxbuf.iter().all(|&g| g == 1.0)
+    }
+
     /// Forget the audio held (the lookahead): the input jumps elsewhere,
     /// what was held is not to be played.  The gain goes on.
     pub fn clear(&mut self) {
@@ -319,8 +346,8 @@ impl Limiter {
 
     /// Between the samples, for a block: the largest of the 4 phases of
     /// the oversampled signal, both channels (TP_DELAY samples back),
-    /// into self.between.  Computed tap by tap over the block, which the
-    /// compiler vectorizes (the limiting proper goes sample by sample)
+    /// into self.between (over the block, vectorized: see run_phase; the
+    /// limiting proper goes sample by sample)
     fn oversample(&mut self, l: &[f32], r: &[f32]) {
         let m = l.len();
         // A non-finite sample (from a builtin given absurd values) would
@@ -335,13 +362,7 @@ impl Limiter {
         let acc = &mut self.acc[..m];
         for ext in &self.ext {
             for p in 0..PHASES {
-                acc.fill(0.0);
-                for (k, taps) in self.oversampling.iter().enumerate() {
-                    let h = taps[p];
-                    for (a, x) in acc.iter_mut().zip(&ext[k..k + m]) {
-                        *a += h * x;
-                    }
-                }
+                run_phase(&self.oversampling, p, ext, acc);
                 for (b, a) in between.iter_mut().zip(acc.iter()) {
                     *b = b.max(a.abs());
                 }
@@ -442,6 +463,42 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_peak_is_the_largest_absolute_value() {
+        let mut x: Vec<f32> = (0..100).map(|i| ((i * 37) % 100) as f32 / -200.0).collect();
+        assert_eq!(peak(&x), 0.495);
+        x[99] = 0.75;
+        assert_eq!(peak(&x), 0.75);
+        x[3] = -2.0;
+        assert_eq!(peak(&x), 2.0);
+        // (a NaN of either sign: the others' peak)
+        (x[50], x[51]) = (f32::NAN, -f32::NAN);
+        assert_eq!(peak(&x), 2.0);
+        x[7] = f32::NEG_INFINITY;
+        assert_eq!(peak(&x), f32::INFINITY);
+        for none in [&[][..], &[0.0, -0.0], &[f32::NAN]] {
+            assert_eq!(peak(none).to_bits(), 0);
+        }
+    }
+
+    #[test]
+    fn silence_is_told_wherever_a_sound_is() {
+        for n in 0..70 {
+            let mut s = vec![0.0f32; n];
+            s.iter_mut().step_by(3).for_each(|v| *v = -0.0);
+            assert!(silent(&s) && below(&s, 1e-7));
+            for i in 0..n {
+                for (v, low) in [(1e-40, true), (-9e-8, true), (1e-7, false), (-0.5, false),
+                                 (f32::NAN, false), (f32::NEG_INFINITY, false)] {
+                    let was = std::mem::replace(&mut s[i], v);
+                    assert!(!silent(&s), "{v} at {i} of {n}");
+                    assert_eq!(below(&s, 1e-7), low, "{v} at {i} of {n}");
+                    s[i] = was;
+                }
+            }
+        }
+    }
 
     #[test]
     fn pan_law_matches_ecasound() {

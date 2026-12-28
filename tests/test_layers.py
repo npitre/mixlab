@@ -392,3 +392,175 @@ def test_making_a_change_an_automation_puts_back_what_it_touched():
     clock.current_position = 20.0
     take_pending(interface, track, effect, param)
     assert param._base_value == -6.0
+
+
+def test_what_cannot_be_automated_stays_out_of_stretches_and_scenes(project_dir):
+    """Shift+E offers the base value only, within a scene's use too, and even
+    with the stretch chosen for another parameter"""
+    from mixlab.envelope_sends import AHEAD, KIND
+    from mixlab.interface import MixLabInterface
+    from mixlab.project import Effect
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        project, service = ui.project, ui.param_service
+        track, mix = project.tracks[0], project.mix_track
+        scene = Scene("Talk")
+        project.scenes.append(scene)
+        stretch = project.add_stretch(Stretch(project.markers[0], None, scene))
+        ui.controller.seek(1.0)
+        volume = track.volume_effect
+        assert service.next_target(track, volume, volume.parameters[0]).kind == "stretch"
+        limiter = next(e for e in mix.effects if e.effect_id == "limiter")
+        send = Effect(KIND, "Envelope send")
+        send.add_parameter(AHEAD, 0.0)
+        send.add_parameter("depth", 0.0)
+        for where, effect, param, kinds in (
+                (mix, limiter, limiter.parameters[0], ["base"]),
+                (track, send, send.get_parameter(AHEAD), ["base"]),
+                (track, send, send.get_parameter("depth"), ["stretch", "scene", "base"])):
+            assert [t.kind for t in service.targets(where, effect, param, 1.0)] == kinds
+        # (chosen for the volume: not for the limiter)
+        ceiling = limiter.parameters[0]
+        service.context(mix, limiter, ceiling).value = -3.0
+        assert ceiling._base_value == -3.0 and not ceiling.envelope
+        assert not stretch.values and not scene.values
+        # A value an earlier version let in is played: seen, and removed
+        from mixlab.services import Target
+        Target(service, mix, limiter, ceiling, "stretch", stretch, time=1.0).value = -20.0
+        context = service.context(mix, limiter, ceiling)
+        assert context.target.kind == "stretch" and context.value == -20.0
+        kinds = [t.kind for t in service.targets(mix, limiter, ceiling, 1.0)]
+        assert kinds == ["stretch", "base"]
+    finally:
+        ui.controller.disconnect()
+
+
+def test_the_default_ramps_screen(project_dir):
+    """:default-ramps: what follows the defaults follows at once, what has
+    its own does not; saved, and undone"""
+    from mixlab.commands import CommandRegistry
+    from mixlab.interface import MixLabInterface
+    from mixlab.layers import curve_value
+    from helpers import shown
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        project, key = ui.project, ui.mode_manager.process_key
+        for auto in [a for m in project.markers for a in m.automations]:
+            auto.remove()
+        project.markers[1].time, project.markers[2].time = 2.0, 4.0
+        track = project.tracks[0]
+        volume, pan = track.volume_effect.parameters[0], track.pan_effect.parameters[0]
+        for start, effect, param in ((1, track.volume_effect, volume), (1, track.pan_effect, pan)):
+            stretch = project.add_stretch(Stretch(project.markers[start], project.markers[2]))
+            stretch.set_value(track, effect, param, 10.0)
+        stretch.entry = Ramp("outer", 0.2)              # (the pan's: its own)
+        project.default_automation_step_ramp = 0.2
+        ui.param_service.refresh_automations(project.everything_automated())
+        ui.history.note(project)
+
+        def at(param, t):
+            return round(curve_value(param.envelope, param._base_value, t), 3)
+        assert at(volume, 1.9) == 5.0 and at(volume, 2.0) == 10.0
+        CommandRegistry(ui).execute("default-ramps")
+        lines, _ = shown(ui.mode_manager.current_mode)
+        assert any("Stretch entry ramp: outer (outside the stretch), 0.2s (the ramp length)" in x
+                   for x in lines)
+        key('i')
+        assert "Select the entry or exit ramp" in ui.status_message
+        # The steps after their marker, and before again
+        key('down')
+        key('enter')
+        assert project.point_side == "after" and "after the marker" in ui.status_message
+        key('enter')
+        assert project.point_side == "before"
+        # The entry inside, with a length of its own
+        key('down')
+        key('i')
+        assert at(volume, 1.95) == 0.0 and at(volume, 2.1) == 5.0
+        assert at(pan, 2.0) == 10.0
+        for k in ('enter', '1', 'enter'):
+            key(k)
+        assert "inner (inside the stretch), 1s" in ui.status_message
+        assert at(volume, 2.5) == 5.0 and at(volume, 3.9) == 5.0
+        # (saved and loaded)
+        project.save(project_dir / "ramps.mixlab")
+        loaded = Project.load(project_dir / "ramps.mixlab")
+        assert (loaded.entry_default.side, loaded.entry_default.duration) == ("inner", 1.0)
+        # Empty: the length of the first line again
+        ui.history.seal()                   # (not one step with what came before)
+        key('enter')
+        key('c-u')
+        key('enter')
+        assert project.entry_default.duration is None and at(volume, 2.1) == 5.0
+        key('c-z')
+        assert ui.project.entry_default.duration == 1.0
+        key('left')
+        assert ui.mode_manager.current_mode.name == "Tracks"
+    finally:
+        ui.controller.disconnect()
+
+
+def test_a_ramp_keeps_its_own_side_and_goes_back_to_the_default(project_dir):
+    """Its own even when the same as the default: saved so; the key of the
+    side it has gives it back"""
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.marker import MarkerScreen
+    from mixlab.modes.scene import SceneScreen
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        project, key = ui.project, ui.mode_manager.process_key
+        for auto in [a for m in project.markers for a in m.automations]:
+            auto.remove()
+        ui.controller.seek(project.markers[1].time)
+        ui.select_track(0)
+        key('A')
+        ui.select_track(1)
+        key('A')
+        marker = project.markers[1]
+        own, follows = marker.automations
+        scene = Scene("Talk")
+        project.scenes.append(scene)
+        stretch = project.add_stretch(Stretch(marker, None, scene))
+        screen = MarkerScreen(ui, marker)
+        ui.mode_manager.push_mode(screen)
+        screen.selected_idx = screen._row_list().index(("auto", own))
+        key('t')
+        assert own.side == "before" and "step 1s before (duration: default)" in ui.status_message
+        own.ramp_duration = 1.0
+        project.save(project_dir / "sides.mixlab")
+        loaded = Project.load(project_dir / "sides.mixlab").markers[1].automations
+        assert [(a.side, a.ramp_duration) for a in loaded] == [("before", 1.0), (None, None)]
+        for _ in range(3):
+            key('t')
+        assert (own.type, own.side) == ("step", None) and "(side: default)" in ui.status_message
+        # A stretch's ramp: its own, then its scene's, else the default
+        screen.selected_idx = screen._row_list().index(("entry", stretch))
+        scene.entry = Ramp("inner")
+        key('o')
+        assert stretch.entry.side == "outer" and stretch.ramp(project, "entry")[0] == "outer"
+        key('o')
+        assert stretch.entry.side is None and "inner" in ui.status_message
+        key('left')
+        ui.mode_manager.push_mode(SceneScreen(ui, scene))
+        ui.mode_manager.current_mode.selected_idx = 1
+        key('i')
+        assert scene.entry.side is None and "default side" in ui.status_message
+    finally:
+        ui.controller.disconnect()
+
+
+def test_a_adds_a_scene(project_dir):
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.scene import ScenesView
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        ui.mode_manager.replace_mode(ScenesView(ui))
+        for k in ('a', 'T', 'a', 'l', 'k', 'enter'):
+            ui.mode_manager.process_key(k)
+        assert [s.name for s in ui.project.scenes] == ["Talk"]
+    finally:
+        ui.controller.disconnect()

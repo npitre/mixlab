@@ -14,7 +14,7 @@ import pytest
 import soundfile as sf
 
 from mixlab import nama_import
-from mixlab.nama_import import Converter, NamaError, controller_points
+from mixlab.nama_import import Converter, NamaError, controller_points, controller_wave
 from mixlab.project import Project
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -231,6 +231,20 @@ def test_ecasound_controllers():
     assert controller_points("kos", [1, 0, 10, 2, 0]) is None
 
 
+def test_the_oscillators_of_ecasound():
+    assert controller_wave("kos", [1, 0, 10, 2, 0.5], {})[:5] == (0, 10, 2, 90, 0)
+    # (its triangle starts at the bottom, MixLab's in the middle)
+    triangle = [0.0, 0.0, 0.5, 1.0]
+    assert controller_wave("kf", [1, 0, 10, 2, 1, 0], {0: triangle})[:5] == (0, 10, 2, 270, 1)
+    assert controller_wave("kog", [1, 0, 10, 2, 1, 1, *triangle], {})[:5] == (0, 10, 2, 270, 1)
+    assert controller_wave("kf", [1, 0, 10, 2, 1, 1], {1: [0.0, 1.0]})[:5] == (0, 10, 2, 180, 2)
+    # (values held: a square; and one that is none of MixLab's)
+    assert controller_wave("kf", [1, 0, 10, 2, 0, 0], {0: triangle})[:5] == (0, 10, 2, 180, 4)
+    bounces = [0.5, 0.5, 0.2, 0.1, 0.3, 0.7, 0.4, 0.1, 0.5, 0.9, 0.6, 0.05, 0.8, 0.9]
+    assert controller_wave("kf", [1, 0, 10, 2, 1, 2], {2: bounces}) is None
+    assert controller_wave("kf", [1, 0, 10, 2, 1, 7], {}) is None
+
+
 def test_a_region_shifted(nama):
     nama.marks = [("a", 1.0), ("b", 2.5)]
     nama.track("sax", region_start="a", region_end="b", playat="5.0", wav="sax_1.wav")
@@ -348,6 +362,55 @@ def test_a_preset_is_the_effects_it_is_made_of(nama, tmp_path):
     assert converter.left_out == ["sax: the effect pn:wide"]
 
 
+def rendered(project, seconds=4.0):
+    """The mix MixLab makes of it"""
+    from mixlab.engine import MixEngineController
+    controller = MixEngineController(output="none", input="none")
+    controller.load_project(project)
+    out = project.filepath.parent / "mix.flac"
+    controller.render_to_file(str(out))
+    return sf.read(out, always_2d=True)[0]
+
+
+def test_a_tremolo(nama):
+    track = nama.track("sax", vol=-3, wav="sax_1.wav")
+    sf.write(nama.dir / ".wav" / "sax_1.wav", np.full(SR * 4, 0.25), SR, subtype="PCM_24")
+    nama.effect("kos", 1, -9, -1, 3, 0.25, parent=track["vol"])
+    converter, project = nama.convert()
+    assert not converter.left_out
+    slow = named(project, "sax Volume/Gain oscillator")
+    assert slow.output_nowhere and [e.effect_id for e in slow.effects[:2]] == \
+        ["oscillator", "envelope-send"]
+    t = np.arange(SR * 4) / SR
+    wanted = -5 + 4 * np.sin(2 * np.pi * 3 * t + 0.25 * np.pi) + 20 * np.log10(0.25)
+    assert np.abs(20 * np.log10(rendered(project)[:, 0]) - wanted).max() < 0.02
+
+
+def test_a_wave_on_the_second_of_two_effects(nama):
+    track = nama.track("sax", [("eadb", -1), ("eal", 80), ("eadb", -2), ("ea", 50)], wav="sax_1.wav")
+    nama.effect("kos", 1, -4, 0, 2, 0, parent=track["ops"][2])
+    nama.effect("kos", 1, 0, 150, 2, 0, parent=track["ops"][3])
+    converter, project = nama.convert()
+    sax = named(project, "sax")
+    moved = [e.moves for t in project.tracks for e in t.effects if e.effect_id == "envelope-send"]
+    assert [(m[0].effect_id, m[1]._base_value) for m in moved] == [("gain", -2), ("amplitude", 0.5)]
+    assert all(m[0] in sax.effects for m in moved) and not converter.left_out
+
+
+def test_presets_with_an_oscillator(nama, tmp_path):
+    (tmp_path / "presets").write_text(
+        "sweep = -epp:0 -kos:1,0,100,%1,5 -pd:Sweeping\nwah = -efl:0 -kf:1,500,5500,%1,1,0\n"
+        "twice = -efl:0 -kos:1,1,2,1,0 -kx -kos:4,1,2,1,0\n")
+    nama.track("sax", [("pn:sweep", 0.5), ("pn:wah", 1), ("pn:twice",)], wav="sax_1.wav")
+    converter, project = nama.convert(presets=(str(tmp_path / "presets"),))
+    assert converter.left_out == ["sax: the effect pn:twice"]
+    sends = [(t, e) for t in project.tracks for e in t.effects if e.effect_id == "envelope-send"]
+    assert [e.get_parameter("depth")._base_value for _, e in sends] == \
+        [50, pytest.approx(np.log2(11) / 2, abs=1e-4)]
+    assert [t.effects[0].get_parameter("phase")._base_value for t, _ in sends] == [180, 270]
+    assert any("by octaves" in n for n in converter.notes)
+
+
 def test_what_is_left_out_is_named(nama):
     nama.track("sax", [("etp", 1, 2, 3, 4)], send_type="soundcard", send_id="3", wav="sax_1.wav")
     nama.track("keys", **{"class": "Audio::Nama::MidiTrack"})
@@ -379,3 +442,15 @@ def test_the_command_never_writes_over_a_file(nama, tmp_path):
     again = subprocess.run(command, capture_output=True, text=True, timeout=60)
     assert again.returncode == 1 and "--force" in again.stderr
     assert sorted(p.name for p in nama.dir.rglob("*")) == before       # (only read)
+
+
+def test_an_oscillator_that_stands_still(nama):
+    """Without a frequency, or below 0: a sine stays at its highest, a drawn
+    one where it begins (as ecasound)"""
+    nama.track("sax", [("eadb", 0), ("eadb", 0)], wav="sax_1.wav")
+    ops = nama.tracks[-1]["ops"]
+    nama.effect("kos", 1, -9, -1, -2, 0, parent=ops[0])
+    nama.effect("kog", 1, -12, -2, 0, 1, 1, 0, 0, 0.5, 1, parent=ops[1])
+    converter, project = nama.convert()
+    values = [e.parameters[0]._base_value for e in project.tracks[0].effects if e.effect_id == "gain"]
+    assert values[:2] == [-1, -12] and len(project.tracks) == 1, converter.left_out

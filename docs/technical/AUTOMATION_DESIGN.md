@@ -209,7 +209,7 @@ for everybody is changed once, at any use, after one Shift+E.
 | Shift+S | Apply a scene from the current marker until a marker (choose the scene, then the end as for Shift+U) |
 | Shift+E | Cycle the edit target |
 | Shift+X | Remove the edit target's value for this parameter (an override: back to the scene's value) |
-| Shift+L | Link the parameter to others, or unlink it (see Linked parameters) |
+| Shift+L | Link the parameter to others; linked already, the list of them, to change or unlink (see Linked parameters) |
 
 Shift+A and Shift+U put back what the adjustment touched on the way (the
 base value, typically), so the value dialed in goes into the new
@@ -233,12 +233,12 @@ to a scene: set the edit target to the scene (Shift+E at one of its uses)
 and adjust, hearing it in place.
 
 `:scene-from-marker` makes a scene of a marker's point automations, the
-marker becoming a use of it; the scenes view's `n` makes an empty scene.
+marker becoming a use of it; the scenes view's `a` adds an empty scene.
 
 ## Linked parameters
 
 Groups of parameters that move together (`mixlab/links.py`, keys in
-`mixlab/link_ui.py`; for the user, USAGE.md "Linked parameters").  All
+`mixlab/link_ui.py`; for the user, the manual's chapter 6).  All
 members are equal: each shows the group's value g through its own
 formula y = a g + b, so any member stands for the group.
 
@@ -256,6 +256,11 @@ formula y = a g + b, so any member stands for the group.
   Groups never merge (a parameter in a group links only with one in
   none): merging would tie parameters not chosen and lose one group's
   values beyond recovery.
+- The screen of a group (`modes/linked.py`) lists its members, and says how
+  each follows the one it was opened from, although none is the main one:
+  only the formula between two members means something to the user.
+  Changing one's formula (`links.relate`) gives that member new values, and
+  leaves the others alone.
 - File: a top-level `links` list, each `{members: [{track_id, effect_id,
   instance?, param, a?, b?, own?}]}` (a, b omitted when 1 and 0).  The
   automations, stretch values and scene values of the members but the
@@ -299,10 +304,11 @@ own: **On**, 1 or 0 (`Effect.on_parameter`).  It is automated by point
 automations, stretches and scenes, and linked, as any parameter; while a
 ramp runs, the effect's output crossfades to its input.  The bypass
 (`b`) holds everywhere, as a mute does, and is never automated.  A
-track's own volume and pan, a fade, a send, the limiter and a plugin
-with an On parameter of its own have none.
+track's own volume and pan, a fade, a send, an envelope send, the limiter
+and a plugin with an On parameter of its own have none.
 
-The settings of a fade and of the limiter can't be automated.
+The settings of a fade and of the limiter, and how far ahead an envelope
+send moves, can't be automated.
 
 ## Later
 

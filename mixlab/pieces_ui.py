@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import pieces
+from .project import Track
 from .fades import FADE_IN, FADE_OUT
 from .interface import format_time
 
@@ -154,13 +155,13 @@ def remove_piece(interface, piece, close_gap: bool) -> bool:
     return True
 
 
-def _passage(interface):
-    """(start, end): from the current marker to the next one; None (said
-    why) without two"""
+def _passage(interface, marker=None):
+    """(start, end): from the current marker (or this one) to the next one;
+    None (said why) without two"""
     if interface.project is None:
         interface.notice("No project loaded")
         return None
-    marker = interface.current_marker()
+    marker = marker or interface.current_marker()
     later = [m for m in interface.project.markers if marker is not None and m.time > marker.time + pieces.SAME_CUT]
     if marker is None or not later:
         interface.notice("Go between two markers first: the passage is from the marker "
@@ -289,6 +290,10 @@ def copy_show(interface, track=None) -> bool:
 
     def done(text):
         target = parse(text)[0]
+        if target == "end" and interface.controller.tracks_missing():
+            interface.notice("Where the end is is not known" + interface.missing_note()
+                             + ": copy to a marker")
+            return
         if target == "end":
             # (a file that cannot be read has no end known)
             resolve = _resolve(interface)
@@ -346,11 +351,7 @@ def take_offset(interface, target, path: str) -> Optional[float]:
 
 def comp_here(interface, track) -> bool:
     """:comp: the passage from the current marker to the next played from
-    another take: chosen among the other tracks playing a file (a take
-    recorded alongside, at its own time: its offset), or another file
-    from the file browser (a take recorded for the track at its own
-    time, else at the time of the piece it replaces: the same
-    performance, recorded alongside)"""
+    another take, chosen by ear (modes/takes.py)"""
     passage = _passage(interface)
     if passage is None:
         return True
@@ -358,26 +359,10 @@ def comp_here(interface, track) -> bool:
     if target is None:
         interface.notice("Only a track playing a file can be comped")
         return True
-    project = interface.project
-    start, end = passage
-    span_text = f"{format_time(start)} to {format_time(end)}"
-    if _in_a_fade(interface, [target], start, end):
+    if _in_a_fade(interface, [target], *passage):
         return True
-
-    def comp_from(file: str, offset: Optional[float]):
-        nonlocal target
-        target = _pieced(interface, track)
-        resolve = _resolve(interface)
-        if offset is None:
-            offset = take_offset(interface, target, file)
-        if offset is None:
-            under = pieces.piece_at(project, target, start, resolve)
-            offset = under.offset if under is not None else 0.0
-        pieces.comp(project, target, start, end, file, offset, resolve)
-        _done(interface, f"{target.name}: {span_text} from {file}")
-
-    _choose_take(interface, target, f"{target.name}, {span_text}: from which take?",
-                 comp_from, "Not comped")
+    from .modes.takes import TakesMode
+    TakesMode(interface, target, *passage).open()
     return True
 
 
@@ -386,15 +371,21 @@ def _choose_take(interface, target, title: str, use, cancelled_text: str):
     (use(its file, its offset)), or another file from the file browser
     (use(the file, None))"""
     from .file_utils import is_audio_file, select_file_interactive, validate_audio_file
+    from .modes.takes import track_label
     from .modes.track import project_relative
     from .widgets.selector import GenericSelector
     project = interface.project
+
+    def picked(path):
+        file = project_relative(project, path)
+        interface.controller.file_chosen(file)
+        use(file, None)
 
     def browse():
         select_file_interactive(
             interface=interface, title=title,
             file_filter=is_audio_file, validator=validate_audio_file,
-            on_success=lambda path: use(project_relative(project, path), None),
+            on_success=picked,
             on_cancel=lambda: setattr(interface, 'status_message', cancelled_text))
 
     # The other tracks playing a file (not this one's pieces)
@@ -402,15 +393,16 @@ def _choose_take(interface, target, title: str, use, cancelled_text: str):
         if pieces.is_pieced(target) else {id(target)}
     others = [t for t in project.tracks
               if not t.is_bus and not t.is_monitor and t.file and id(t) not in mine
+              and not interface.controller.file_missing(t)
               and not pieces.is_pieced(project.folded_into(t))]
-    if not others:
+    choices = [(t.file, t.offset) for t in others]
+    if not choices:
         browse()
         return
 
     # (the selector deals in strings: the rows by their index, the last
     # one the browser)
-    labels = [f"{t.name}: {t.file}, at {format_time(t.offset)}" for t in others]
-    labels.append("Another file...")
+    labels = [track_label(interface, t) for t in others] + ["Another file..."]
 
     def items(text: str):
         words = text.lower().split()
@@ -420,10 +412,10 @@ def _choose_take(interface, target, title: str, use, cancelled_text: str):
     def chosen(value):
         interface.mode_manager.pop_mode()
         i = int(value[1:])
-        if i == len(others):
+        if i == len(choices):
             browse()
         else:
-            use(others[i].file, others[i].offset)
+            use(*choices[i])
 
     def cancelled():
         interface.mode_manager.pop_mode()
@@ -431,7 +423,7 @@ def _choose_take(interface, target, title: str, use, cancelled_text: str):
 
     interface.mode_manager.push_mode(GenericSelector(
         interface=interface, title=title,
-        get_items=items, on_select=chosen, on_cancel=cancelled, prompt="Filter: "))
+        get_items=items, on_select=chosen, on_cancel=cancelled, prompt="Selection filter: "))
 
 
 def insert_here(interface, track) -> bool:
@@ -684,5 +676,5 @@ def comp_scene(interface, track) -> bool:
 
     interface.mode_manager.push_mode(GenericSelector(
         interface=interface, title=f"{target.name}: comp where which scene is used?",
-        get_items=items, on_select=chosen, on_cancel=cancelled, prompt="Filter: "))
+        get_items=items, on_select=chosen, on_cancel=cancelled, prompt="Selection filter: "))
     return True

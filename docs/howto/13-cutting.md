@@ -66,7 +66,7 @@ You do not need to remember their names.
 
 In the list of pieces, select the piece after the join and type
 `:hear-join`: the join plays over and over, a second on each side.
-Press `r` to stop.
+Press Space to stop, and `r` to end the repeat.
 
 If the join cuts into a word or a breath, type `:tune-join` on that
 piece.  A short loop plays across the join, and:

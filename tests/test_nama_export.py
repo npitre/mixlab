@@ -151,10 +151,251 @@ def test_automations_become_controllers(song):
 
 
 def test_what_nama_has_no_equivalent_of(song):
-    song.track("Sax", gain(), pan(), fx("lv2:http://example.org/nothing"))
+    song.track("Sax", gain(), pan(), fx("lv2:http://example.org/nothing"),
+               fx("envelope-send", name="Ducking"), fx("oscillator", name="Hum"))
     song.export()
     assert song.exporter.left_out == [
-        "Sax: the effect lv2:http://example.org/nothing (lv2:http://example.org/nothing)"]
+        "Sax: the effect lv2:http://example.org/nothing (lv2:http://example.org/nothing)",
+        "Sax: the effect Hum (oscillator)"]
+
+
+# -- envelope sends ----------------------------------------------------------
+
+def moves(to, param="gain-db", kind="gain", **values):
+    """An envelope send that moves a parameter of a track"""
+    data = fx("envelope-send", name="Ducking", **values)
+    data["target"] = {"track_id": to, "effect_id": kind, "param": param}
+    return data
+
+
+def voice(song, name="voice.flac"):
+    """A voice: words of half a second at 1 s, 1.7 s and 3 s"""
+    x = np.zeros(4 * RATE)
+    for at in (1.0, 1.7, 3.0):
+        k = round(at * RATE)
+        x[k:k + RATE // 2] = 0.3 * np.sin(2 * np.pi * 300 * np.arange(RATE // 2) / RATE)
+    soundfile.write(song.dir / name, x, RATE, subtype="PCM_24")
+    return name
+
+
+def played(song, name, steady=0.25):
+    """What MixLab does to a track that plays a constant sound: its level at
+    every frame (dB), from an export of it alone"""
+    from mixlab.engine import MixEngineController
+    project = Project.load(song.dir / "song.mixlab")
+    next(t for t in project.tracks if t.name == name).output_stem = "it"
+    controller = MixEngineController(output="none", input="none")
+    controller.load_project(project)
+    controller.render_to_file(str(song.dir / "out.flac"))
+    return 20 * np.log10(np.abs(soundfile.read(song.dir / "it.flac", always_2d=True)[0][:, 0]) / steady)
+
+
+def written(song, name):
+    """What the volumes of the Nama track do, added up, at every frame"""
+    times, total = np.arange(4 * RATE) / RATE, np.zeros(4 * RATE)
+    for i in song.by_name[name]["ops"]:
+        op = song.fx[i]
+        if op["type"] != "eadb":
+            continue
+        own = [nama_import.controller_points("klg", [float(v) for v in song.fx[c]["params"]])
+               for c in op["owns"]]
+        assert all(len(p) <= nama_export.POINTS_EACH + 1 for p in own)
+        total += np.interp(times, *zip(*own[0])) if own else float(op["params"][0])
+    return times, total
+
+
+def music(song, *effects, **fields):
+    soundfile.write(song.dir / "music.flac", np.full(4 * RATE, 0.25), RATE, subtype="PCM_24")
+    return song.track("Music", *(effects or [gain(), pan()]), file="music.flac", **fields)
+
+
+@pytest.mark.parametrize("ahead", [0.0, 100.0, -50.0])
+def test_ducking_becomes_automation(song, ahead):
+    to = music(song, gain(-3), pan())
+    song.track("Voice", gain(), pan(), moves(to, depth=-6.0, ahead_ms=ahead),
+               file=voice(song))
+    song.export()
+    times, total = written(song, "music")
+    real = played(song, "Music")
+    assert real.min() < -8.9 and real.max() > -3.1
+    # (a point at most 2 ms off, on a slope of 6 dB in 20 ms)
+    assert np.abs(total - real).max() < 0.7 and np.abs(total - real).mean() < 0.04
+    assert not song.exporter.left_out
+    assert song.exporter.notes[-1:] == ["Voice: what Ducking moves is automated instead: it no longer "
+                                   "follows the sound"]
+
+
+def test_ducking_adds_to_the_automation_there_is(song):
+    to = music(song)
+    song.track("Voice", gain(), pan(), moves(to, depth=-6.0), file=voice(song))
+    song.markers = [{"number": 0, "name": "Start", "time": 0.0, "automations": []},
+                    {"number": 1, "name": "Up", "time": 2.0, "automations": [
+                        {"track_id": to, "type": "envelope", "effects": [
+                            {"effect_id": "gain", "params": {"gain-db": 6.0}}]}]}]
+    song.export()
+    _, total = written(song, "music")
+    assert np.abs(total - played(song, "Music")).mean() < 0.05
+
+
+def test_a_long_movement_is_shared_among_volumes(song):
+    # (a triangle at 8 Hz)
+    to = music(song)
+    song.track("Slow", fx("oscillator", wave=1.0, freq=8.0), moves(to, depth=4.0, follows=1.0),
+               gain(), pan(), bus=True, output="nowhere")
+    song.export()
+    assert sum(o[0] == "eadb" for o in song.ops("music")) >= 2
+    _, total = written(song, "music")
+    assert np.abs(total - played(song, "Music")).max() < 0.4
+    # (not heard: not there)
+    assert "slow" not in song.by_name and not song.exporter.left_out
+
+
+def test_a_slow_sine_stays_one(song):
+    to = music(song, gain(-2), pan())
+    song.track("Slow", fx("oscillator", freq=5.0, phase=90.0), moves(to, depth=3.0, follows=1.0),
+               gain(), pan(), bus=True, output="nowhere")
+    song.export()
+    volume = song.fx[song.by_name["music"]["vol"]]
+    controller = song.fx[volume["owns"][0]]
+    assert controller["type"] == "kos" and len(volume["owns"]) == 1
+    assert [round(float(v), 4) for v in controller["params"]] == [1, -5, 1, 5, 0.5]
+    times = np.arange(4 * RATE) / RATE
+    low, high, freq, phase = (float(v) for v in controller["params"][1:])
+    total = low + (high - low) * (np.sin(2 * np.pi * freq * times + np.pi * phase) + 1) / 2
+    assert np.abs(total - played(song, "Music")).max() < 0.02
+
+
+def test_a_slow_sine_there_and_back(song, tmp_path):
+    bus = song.track("Drums", bus=True)
+    to = music(song, gain(-2), pan(), output=bus)
+    song.track("Slow", fx("oscillator", freq=5.0, phase=90.0), moves(to, depth=3.0, follows=1.0),
+               gain(), pan(), bus=True, output="nowhere")
+    state = song.export()
+    nama = tmp_path / "nama"
+    (nama / ".wav").mkdir(parents=True)
+    soundfile.write(nama / ".wav" / "music_1.wav", np.full(4 * RATE, 0.25), RATE, subtype="PCM_24")
+    for name, data in (("State.json", state), ("Aux.json", song.aux), ("mixlab.json", song.side)):
+        (nama / name).write_text(json.dumps(data))
+    back = Project.from_data(nama_import.Converter(nama).convert(), tmp_path / "back.mixlab")
+    slow = next(t for t in back.tracks if t.output_nowhere)
+    assert {p.name: p._base_value for p in slow.effects[0].parameters if p.name in ("freq", "phase")} \
+        == {"freq": 5, "phase": pytest.approx(90, abs=0.01)}
+    assert slow.effects[1].get_parameter("depth")._base_value == 3
+    moved, param = slow.effects[1].moves
+    assert param._base_value == -2 and back.track_of(moved).name == "Music"
+
+
+def test_what_is_moved_too_fast_is_told(song):
+    to = music(song)
+    song.track("Tone", fx("oscillator", wave=1.0, freq=200.0), moves(to, depth=3.0, follows=1.0),
+               gain(), pan(), bus=True, output="nowhere")
+    song.export()
+    assert song.exporter.left_out == [
+        "Music: Volume/Gain gain-db: it is moved too fast for ecasound"]
+    assert not song.fx[song.by_name["music"]["vol"]]["owns"]
+
+
+@pytest.mark.parametrize("wave, freq", [(0, 47), (0, 440), (0, 500), (0, 1000), (1, 499), (1, 500),
+                                        (4, 1000)])
+def test_no_oscillator_too_fast_is_forgotten(song, wave, freq):
+    """Even one that is the same each time it is looked at"""
+    to = music(song)
+    song.track("Tone", fx("oscillator", wave=float(wave), freq=float(freq)),
+               moves(to, depth=3.0, follows=1.0), gain(), pan(), bus=True, output="nowhere")
+    song.export()
+    assert song.exporter.left_out == [
+        "Music: Volume/Gain gain-db: it is moved too fast for ecasound"]
+    assert not song.fx[song.by_name["music"]["vol"]]["owns"]
+
+
+def test_a_filter_moved_slowly_stays_moved(song):
+    """3 Hz: too many lines when they are to be very close"""
+    to = music(song, gain(), pan(), fx("lowpass", **{"cutoff_freq": 1000.0}))
+    song.track("Slow", fx("oscillator", freq=3.0), moves(to, "cutoff-freq", "lowpass", depth=1.0,
+                                                         follows=1.0),
+               gain(), pan(), bus=True, output="nowhere")
+    song.export()
+    assert not song.exporter.left_out
+    owns = [song.fx[i]["owns"] for i in song.by_name["music"]["ops"] if song.fx[i]["type"] == "efl"]
+    points = nama_import.controller_points("klg", [float(v) for v in song.fx[owns[0][0]]["params"]])
+    assert max(v for _, v in points) == pytest.approx(2000, rel=0.05)
+
+
+def test_ducking_stays_in_time(song):
+    """At 44.1 kHz, 2 ms are not a whole number of frames"""
+    rate, seconds = 44100, 40
+    soundfile.write(song.dir / "music.flac", np.full(seconds * rate, 0.25), rate, subtype="PCM_24")
+    x = np.zeros(seconds * rate)
+    x[38 * rate:39 * rate] = 0.3 * np.sin(2 * np.pi * 300 * np.arange(rate) / rate)
+    soundfile.write(song.dir / "voice.flac", x, rate, subtype="PCM_24")
+    to = song.track("Music", gain(), pan(), file="music.flac")
+    song.track("Voice", gain(), pan(), moves(to, depth=-6.0), file="voice.flac")
+    song.export()
+    volume = song.fx[song.by_name["music"]["vol"]]
+    points = nama_import.controller_points("klg", [float(v) for v in
+                                                   song.fx[volume["owns"][0]]["params"]])
+    assert next(t for t, v in points if v < -1) == pytest.approx(38.0, abs=0.03)
+
+
+def test_what_ducks_is_ducked_itself(song):
+    """The voice lowers the guitar, whose sound then lowers the music less"""
+    to = music(song)
+    soundfile.write(song.dir / "guitar.flac", np.full(4 * RATE, 0.02), RATE, subtype="PCM_24")
+    short = dict(hold_ms=0.0, release_ms=50.0)
+    guitar = song.track("Guitar", gain(), pan(),
+                        moves(to, depth=-9.0, low_db=-40.0, high_db=-34.0, **short), file="guitar.flac")
+    song.track("Voice", gain(), pan(), moves(guitar, depth=-12.0, **short), file=voice(song))
+    song.export()
+    _, total = written(song, "music")
+    real = played(song, "Music")
+    assert real.max() > -0.1 and real.min() < -8.9
+    assert np.abs(total - real).mean() < 0.05
+
+
+def test_a_tremolo_of_a_depth_that_moves(song):
+    to = music(song)
+    slow = song.track("Slow", fx("oscillator", freq=2.0), moves(to, depth=3.0, follows=1.0),
+                      gain(), pan(), bus=True, output="nowhere")
+    song.track("Slower", fx("oscillator", freq=0.5), moves(slow, "depth", "envelope-send",
+                                                           depth=2.0, follows=1.0),
+               gain(), pan(), bus=True, output="nowhere")
+    song.export()
+    _, total = written(song, "music")
+    real = played(song, "Music")
+    assert real.max() > 4.5 and np.abs(total - real).mean() < 0.1, song.exporter.left_out
+
+
+def test_no_room_to_measure_is_said(song, monkeypatch, capsys):
+    from mixlab.engine import MixEngineController
+    to = music(song)
+    song.track("Voice", gain(), pan(), moves(to, depth=-6.0), file=voice(song))
+    song.export()
+
+    def full(*args, **kwargs):
+        raise RuntimeError("FLAC encoding failed (disk full?)")
+    monkeypatch.setattr(MixEngineController, "render_to_file", full)
+    assert nama_export.main([str(song.dir / "song.mixlab"), str(song.dir / "nama")]) == 1
+    assert "TMPDIR" in capsys.readouterr().err
+
+
+def test_a_muted_voice_moves_nothing(song):
+    to = music(song)
+    song.track("Voice", gain(), pan(), moves(to, depth=-6.0), file=voice(song), mute=True)
+    song.export()
+    assert not song.fx[song.by_name["music"]["vol"]]["owns"]
+    assert not any("Ducking" in n for n in song.exporter.notes + song.exporter.left_out)
+
+
+def test_a_filter_moves_by_octaves(song):
+    to = music(song, gain(), pan(), fx("lowpass", **{"cutoff_freq": 1000.0}))
+    song.track("Voice", gain(), pan(), moves(to, "cutoff-freq", "lowpass", depth=-1.0),
+               file=voice(song))
+    song.export()
+    filters = [song.fx[i] for i in song.by_name["music"]["ops"] if song.fx[i]["type"] == "efl"]
+    points = nama_import.controller_points("klg", [float(v) for v in
+                                                   song.fx[filters[0]["owns"][0]]["params"]])
+    assert min(v for _, v in points) == pytest.approx(500, abs=10)
+    assert max(v for _, v in points) == pytest.approx(1000, abs=10)
 
 
 def test_one_file_on_two_tracks(song):

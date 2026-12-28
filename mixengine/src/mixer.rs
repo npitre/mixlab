@@ -24,7 +24,7 @@ use crate::heard::{Heard, HeardNow, History};
 use crate::outcache::OutCache;
 use crate::parallel::Pool;
 use crate::queue::{Consumer, Producer};
-use crate::routing::{ring_len, Input, Ring, Routing, SendRoute};
+use crate::routing::{fill_moves, ring_len, Input, Line, Ring, Routing};
 use crate::stretch::{Feed, Fed, Stretcher};
 
 /// Internal processing block, also the fade length
@@ -213,6 +213,9 @@ pub struct Status {
     /// Times those threads were refused the real-time priority so far
     /// (mixing then on the real-time one alone until they have it)
     pub rt_refused: AtomicU64,
+    /// The effect whose movement was stopped last (its latency changed as
+    /// it was moved: see Chain::check_moved), as nonfinite_at
+    pub move_stopped: AtomicU64,
     /// How far beyond a position the mixer reads, its effects' latencies as
     /// they report them now (see reads_ahead): shared with the decoders
     /// (Decoders::reads_ahead), which read that much further
@@ -286,6 +289,13 @@ impl Status {
         }
     }
 
+    /// Note an effect of node's chain whose movement was stopped
+    fn note_stopped(&self, node: usize, chain: &mut Chain) {
+        if let Some(k) = chain.stopped.take() {
+            self.move_stopped.store(pack_nonfinite_at(node, k), Ordering::Relaxed);
+        }
+    }
+
     pub fn new(tracks: usize) -> Self {
         Self::with_seek_done(tracks, Arc::new(AtomicU64::new(0)))
     }
@@ -308,6 +318,7 @@ impl Status {
             clips: AtomicU64::new(0),
             nonfinite: AtomicU64::new(0),
             nonfinite_at: AtomicU64::new(u64::MAX),
+            move_stopped: AtomicU64::new(u64::MAX),
             heard: Arc::new(Heard::default()),
             cycle_ns: AtomicU64::new(0),
             primings: AtomicU64::new(0),
@@ -361,6 +372,7 @@ struct TrackState {
 
 /// What a track's processing reads besides its own state (shared by the
 /// threads mixing the tracks)
+#[derive(Clone, Copy)]
 struct TrackCtx<'a> {
     cache: &'a Cache,
     status: &'a Status,
@@ -439,18 +451,26 @@ impl TrackState {
         let before = self.chain.nonfinite;
         let ch = self.chain.process(&mut self.bufs, segs);
         ctx.status.note_nonfinite(node, &self.chain, before);
-        let n = segs.iter().map(|s| s.1).sum();
+        ctx.status.note_stopped(node, &mut self.chain);
+        let n: usize = segs.iter().map(|s| s.1).sum();
         self.chain.rest(self.in_silent, &self.bufs, ch, n);
         ch
     }
 
+    /// Whether its last frames out are silence (its sends may sound)
+    fn gave_silence(&self) -> bool {
+        self.skipped || self.chain.gave_silence()
+    }
+
     /// process, for a bus, its buffers holding what feeds it summed: not
     /// run, its effects at rest, while that is silence (as a track's, see
-    /// render_from)
-    fn process_sum(&mut self, node: usize, segs: &[(u64, usize)], ctx: &TrackCtx) -> usize {
-        let n = segs.iter().map(|s| s.1).sum();
-        self.in_silent = dsp::silent(&self.bufs[0][..n]) && dsp::silent(&self.bufs[1][..n]);
-        if self.in_silent && self.chain.rests(segs) {
+    /// render_from).  `fed`: something was added; else it is known to be
+    fn process_sum(&mut self, node: usize, segs: &[(u64, usize)], fed: bool, ctx: &TrackCtx)
+                   -> usize {
+        let n: usize = segs.iter().map(|s| s.1).sum();
+        self.in_silent = !fed
+            || dsp::silent(&self.bufs[0][..n]) && dsp::silent(&self.bufs[1][..n]);
+        if self.in_silent && self.chain.rests(segs, self.chain.is_moved(n)) {
             self.skipped = true;
             return 1;
         }
@@ -538,15 +558,31 @@ impl TrackState {
             self.out_ch = self.process(t, &segs[..k], ctx);
             return;
         }
-        let latency = self.latency();
-        let read = advance_in(ctx.looping, pos, latency);
-        if latency > 0 && self.next_in != Some(read) {
+        if self.unready(pos, ctx) {
             // (at once: a chain replaced while playing, see prime_tracks
             // for a start)
-            self.prime(t, pos, 0, latency, 0, None, ctx);
-            self.priming = None;
+            self.make_ready(t, pos, ctx);
         }
+        let read = advance_in(ctx.looping, pos, self.latency());
         self.render_from(t, read, n, ctx);
+    }
+
+    /// Whether its chain is to be primed to give out the frames from `pos`
+    /// on: its effects delay the sound, and were last given others
+    fn unready(&self, pos: u64, ctx: &TrackCtx) -> bool {
+        let latency = self.latency();
+        latency > 0 && !self.live && !ctx.live_only
+            && self.next_in != Some(advance_in(ctx.looping, pos, latency))
+    }
+
+    /// Its chain primed at once, to give out the frames from `pos` on; what
+    /// moves it held as filled for them (to be filled again after)
+    fn make_ready(&mut self, t: usize, pos: u64, ctx: &TrackCtx) {
+        let latency = self.latency();
+        self.chain.hold_moved();
+        self.prime(t, pos, 0, latency, 0, None, ctx);
+        self.priming = None;
+        self.next_in = Some(advance_in(ctx.looping, pos, latency));
     }
 
     /// render, given where its input is (`read`: in a pre-roll, primed by
@@ -556,7 +592,7 @@ impl TrackState {
         self.next_in = Some(advance_in(ctx.looping, read, n));
         if self.chain.quiet(&tsegs[..tk])
             || (self.chain.resting() && self.silent_input(t, &tsegs[..tk], ctx)
-                && self.chain.rests(&tsegs[..tk])) {
+                && self.chain.rests(&tsegs[..tk], self.chain.is_moved(n))) {
             // (outside its window, or its effects at rest on silence:
             // silence, nothing read or processed; its sends and probe give
             // silence too)
@@ -622,10 +658,10 @@ impl Graph<'_> {
     fn gave(&mut self, node: usize, n: usize, note: bool) {
         let tracks = self.tracks.len();
         let st = if node < tracks { &self.tracks[node] } else { &self.buses[node - tracks] };
-        // (a node skipped gave silence: nothing to measure)
-        if !st.skipped {
+        // (silence: nothing to measure)
+        if !st.gave_silence() {
             let (l, r) = (&st.bufs[0][..n], &st.bufs[st.out_ch.min(2) - 1][..n]);
-            let peak = l.iter().chain(r).fold(0f32, |m, v| m.max(v.abs()));
+            let peak = dsp::peak(l).max(dsp::peak(r));
             raise(&self.ctx.status.track_peaks[node], peak);
         }
         if !note {
@@ -657,12 +693,50 @@ impl Graph<'_> {
                 None => ring.push(&zero[..n], &zero[..n]),
             }
         }
+        for i in 0..self.routing.node_followers[node].len() {
+            let f = self.routing.node_followers[node][i];
+            if let Some(line) = self.routing.lines.get_mut(f) {
+                self.routing.followers[f].note(&st.chain, skipped, st.mute, n, line);
+            }
+        }
+    }
+
+    /// A node's movements for its next n frames, what moves it done (see
+    /// routing::fill_moves)
+    fn fill_moves(&mut self, node: usize, n: usize) {
+        for i in 0..self.routing.movers[node].len() {
+            let k = self.routing.movers[node][i];
+            let from = self.routing.followers[self.routing.moves[k].from].node;
+            self.routing.moves[k].muted = self.st(from).mute;
+        }
+        let tracks = self.tracks.len();
+        let rt = &*self.routing;
+        let st = if node < tracks { &mut self.tracks[node] } else { &mut self.buses[node - tracks] };
+        fill_moves(rt, &rt.movers[node], &mut st.chain, n, |f| rt.lines.get(f), |k| rt.moves[k].muted);
+    }
+
+    /// Track t, moved: rendered once what moves it is (`read`: where its
+    /// input is, in the pre-roll; else its output is at `pos`)
+    fn render_moved(&mut self, t: usize, pos: u64, read: Option<u64>, n: usize) {
+        self.fill_moves(t, n);
+        let ctx = self.ctx;
+        match read {
+            Some(read) => self.tracks[t].render_from(t, read, n, &ctx),
+            None => {
+                if self.tracks[t].unready(pos, &ctx) {
+                    self.tracks[t].make_ready(t, pos, &ctx);
+                    self.fill_moves(t, n);
+                }
+                self.tracks[t].render(t, pos, n, &ctx);
+            }
+        }
+        self.gave(t, n, true);
     }
 
     /// Add what an input gives (its last n frames out, as late as its
     /// delay; nothing from a muted node) to l and r
-    fn add_input(&self, input: Input, n: usize, l: &mut [f32], r: &mut [f32]) {
-        add_input(self.routing, &|m| self.st(m), input, n, l, r);
+    fn add_input(&self, input: Input, n: usize, l: &mut [f32], r: &mut [f32]) -> bool {
+        add_input(self.routing, &|m| self.st(m), input, n, l, r)
     }
 
     /// Make a node's next output be the frames from `out` on (following
@@ -724,6 +798,7 @@ impl Graph<'_> {
         for i in 0..self.routing.inputs[b].len() {
             let Input::Out(c) = self.routing.inputs[b][i] else { continue };
             if c < tracks {
+                // (nothing moved: see Routing::branches)
                 self.tracks[c].render(c, pos, n, &self.ctx);
                 self.gave(c, n, true);
             } else {
@@ -744,7 +819,7 @@ impl Graph<'_> {
         let latency = self.buses[b].latency();
         let mut inputs = inputs;
         if !preroll && latency > 0 && self.buses[b].next_in != Some(read)
-            && self.routing.sends.iter().all(|t| t.node == MASTER) {
+            && !self.routing.branches() {
             // (at once: a chain or the routing changed while playing; its
             // output there, its latency before what it is given)
             let out = offset_in(self.ctx.looping, read, -(latency as i64));
@@ -765,47 +840,49 @@ impl Graph<'_> {
         let mut bufs = std::mem::take(&mut self.buses[b].bufs);
         bufs[0][..n].fill(0.0);
         bufs[1][..n].fill(0.0);
+        let mut fed = false;
         {
             let (l, r) = bufs.split_at_mut(1);
             for i in 0..self.routing.inputs[b].len() {
-                self.add_input(self.routing.inputs[b][i], n, &mut l[0][..n], &mut r[0][..n]);
+                fed |= self.add_input(self.routing.inputs[b][i], n, &mut l[0][..n], &mut r[0][..n]);
             }
         }
+        self.fill_moves(tracks + b, n);
         let bus = &mut self.buses[b];
         bus.bufs = bufs;
         let (segs, k) = segments_in(self.ctx.looping, read, n);
         bus.next_in = Some(advance_in(self.ctx.looping, read, n));
-        bus.out_ch = bus.process_sum(tracks + b, &segs[..k], &self.ctx);
+        bus.out_ch = bus.process_sum(tracks + b, &segs[..k], fed, &self.ctx);
         self.gave(tracks + b, n, note);
     }
 }
 
 /// Add what an input gives (its last n frames out, as late as its delay;
-/// nothing from a muted node) to l and r; st: a node's state
+/// nothing from a muted node) to l and r; st: a node's state.  False if it
+/// gives only silence: nothing was added
 fn add_input<'a>(rt: &Routing, st: &dyn Fn(usize) -> &'a TrackState, input: Input, n: usize,
-                 l: &mut [f32], r: &mut [f32]) {
+                 l: &mut [f32], r: &mut [f32]) -> bool {
     match input {
         Input::Out(m) => {
             let st = st(m);
             if st.mute {
-                return;
+                return false;
             }
             match rt.out_ring.get(m) {
                 Some(Some(ring)) => ring.add_delayed(rt.out_delay[m], n, l, r),
-                // (skipped: silence, nothing to add)
-                _ if st.skipped => {}
+                // (nothing to add)
+                _ if st.gave_silence() => false,
                 _ => {
-                    dsp::add_to_mix(&st.bufs, st.out_ch, n, l, r, true);
+                    dsp::add_to_mix(&st.bufs, st.out_ch, n, l, r);
+                    true
                 }
             }
         }
         Input::Send(k) => {
             if rt.sends[k].node != MASTER && st(rt.sends[k].node).mute {
-                return;
+                return false;
             }
-            if let Some(ring) = rt.send_ring.get(k) {
-                ring.add_delayed(rt.send_delay[k], n, l, r);
-            }
+            rt.send_ring.get(k).is_some_and(|ring| ring.add_delayed(rt.send_delay[k], n, l, r))
         }
     }
 }
@@ -813,8 +890,9 @@ fn add_input<'a>(rt: &Routing, st: &dyn Fn(usize) -> &'a TrackState, input: Inpu
 /// A block's nodes as they get done on the mixing threads (see
 /// Mixer::render, when nothing is soloed or probed and no bus is to be
 /// made ready first): each node noted as it is done (its level, its own
-/// delay lines: as Graph::gave), each bus ready as soon as all that feeds
-/// it is done, then processed by the real-time thread (see drain: each
+/// delay lines: as Graph::gave), each bus, and each track moved by an
+/// envelope send, ready as soon as all that feeds or moves it is done, then
+/// processed by the real-time thread (see drain: each
 /// bus on the same thread every block, its plugins' state at hand,
 /// rather than wherever its last input was done)
 struct Flow<'a> {
@@ -822,6 +900,7 @@ struct Flow<'a> {
     /// The routing's delay lines, each written by its node only
     out_rings: RingsPtr<Option<Ring>>,
     send_rings: RingsPtr<Ring>,
+    lines: RingsPtr<Line>,
     tracks: TracksPtr,
     buses: TracksPtr,
     count: usize,
@@ -855,9 +934,9 @@ impl Flow<'_> {
     /// processed here
     unsafe fn done(&self, node: usize) {
         let (st, n) = (unsafe { self.st(node) }, self.n);
-        if !st.skipped {
+        if !st.gave_silence() {
             let (l, r) = (&st.bufs[0][..n], &st.bufs[st.out_ch.min(2) - 1][..n]);
-            let peak = l.iter().chain(r).fold(0f32, |m, v| m.max(v.abs()));
+            let peak = dsp::peak(l).max(dsp::peak(r));
             raise(&self.ctx.status.track_peaks[node], peak);
         }
         if let Some(Some(ring)) = unsafe { self.out_rings.get(node) } {
@@ -872,33 +951,66 @@ impl Flow<'_> {
                 None => ring.push(&zero[..n], &zero[..n]),
             }
         }
-        for &b in &self.rt.consumers[node] {
-            if self.rt.pending[b].fetch_sub(1, Ordering::AcqRel) == 1 {
-                self.ready(b);
+        for &f in &self.rt.node_followers[node] {
+            if let Some(line) = unsafe { self.lines.get(f) } {
+                self.rt.followers[f].note(&st.chain, st.skipped, st.mute, n, line);
+            }
+        }
+        for &m in &self.rt.consumers[node] {
+            if self.rt.pending[m].fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.ready(m);
             }
         }
     }
 
-    /// Bus b ready: listed for the real-time thread
-    fn ready(&self, b: usize) {
+    /// Node m ready: listed for the real-time thread
+    fn ready(&self, m: usize) {
         let slot = self.rt.ready_end.fetch_add(1, Ordering::AcqRel);
-        self.rt.ready[slot].store(b as u32 + 1, Ordering::Release);
+        self.rt.ready[slot].store(m as u32 + 1, Ordering::Release);
     }
 
-    /// Process the buses ready from slot `next` on (the real-time thread
+    /// Process the nodes ready from slot `next` on (the real-time thread
     /// only); whether there was any
     unsafe fn drain(&self, next: &mut usize) -> bool {
         let mut any = false;
         while *next < self.rt.ready_end.load(Ordering::Acquire) {
-            let b = self.rt.ready[*next].load(Ordering::Acquire);
-            if b == 0 {
+            let m = self.rt.ready[*next].load(Ordering::Acquire);
+            if m == 0 {
                 break; // (its slot taken, not written yet)
             }
             *next += 1;
-            unsafe { self.bus(b as usize - 1) };
+            let m = m as usize - 1;
+            match m.checked_sub(self.count) {
+                Some(b) => unsafe { self.bus(b) },
+                None => unsafe { self.track(m) },
+            }
             any = true;
         }
         any
+    }
+
+    /// The movements of a node ready, for these frames
+    unsafe fn fill(&self, node: usize, chain: &mut Chain) {
+        let rt = self.rt;
+        fill_moves(rt, &rt.movers[node], chain, self.n,
+                   |f| unsafe { self.lines.get(f) }.map(|l| &*l),
+                   |k| unsafe { self.st(rt.followers[rt.moves[k].from].node) }.mute);
+    }
+
+    /// Track t, moved, all that moves it done: processed, then done
+    unsafe fn track(&self, t: usize) {
+        // Safety: as for a bus (see below)
+        let tr = unsafe { self.tracks.track(t) };
+        let at = self.ctx.status.clock();
+        let pos = advance_in(self.ctx.looping, self.pos, self.rt.lead[t]);
+        unsafe { self.fill(t, &mut tr.chain) };
+        if tr.unready(pos, self.ctx) {
+            tr.make_ready(t, pos, self.ctx);
+            unsafe { self.fill(t, &mut tr.chain) };
+        }
+        tr.render(t, pos, self.n, self.ctx);
+        self.ctx.status.lap(P_BUSES, at);
+        unsafe { self.done(t) };
     }
 
     /// Bus b, all that feeds it done: summed, processed, then done
@@ -912,17 +1024,19 @@ impl Flow<'_> {
         let mut bufs = std::mem::take(&mut bus.bufs);
         bufs[0][..n].fill(0.0);
         bufs[1][..n].fill(0.0);
+        let mut fed = false;
         {
             let (l, r) = bufs.split_at_mut(1);
             for &input in &rt.inputs[b] {
-                add_input(rt, &|m| unsafe { self.st(m) }, input, n, &mut l[0][..n],
-                          &mut r[0][..n]);
+                fed |= add_input(rt, &|m| unsafe { self.st(m) }, input, n, &mut l[0][..n],
+                                 &mut r[0][..n]);
             }
         }
         bus.bufs = bufs;
+        unsafe { self.fill(node, &mut bus.chain) };
         let (segs, k) = segments_in(self.ctx.looping, read, n);
         bus.next_in = Some(advance_in(self.ctx.looping, read, n));
-        bus.out_ch = bus.process_sum(node, &segs[..k], self.ctx);
+        bus.out_ch = bus.process_sum(node, &segs[..k], fed, self.ctx);
         self.ctx.status.lap(P_BUSES, at);
         unsafe { self.done(node) };
     }
@@ -1118,6 +1232,9 @@ pub struct Mixer {
     /// A pre-roll under way, spread over blocks (see prime_tracks): the
     /// position it is for, and how far it got (frames before it)
     starting: Option<(u64, i64)>,
+    /// The start whose envelope sends were put back to nothing (see
+    /// prime_tracks), until it is ready
+    restarted: Option<u64>,
     /// The threads mixing the tracks with this one (see render)
     pool: Pool,
     /// The live tracks' input (see engine::TrackSpec::live): its feed,
@@ -1228,6 +1345,7 @@ impl Mixer {
             feeds: Box::new(Vec::new()),
             fed: 0,
             starting: None,
+            restarted: None,
             pool: Pool::new(Some(0)),
             live: None,
             has_live: false,
@@ -1294,8 +1412,39 @@ impl Mixer {
         assert!(routing.track_out.len() == self.tracks.len() && routing.bus_out.len() == buses.len());
         self.buses = buses.into_iter().map(|c| TrackState::new(Box::new(c))).collect();
         *self.routing = routing.with_rings(effects::delay_max(self.rate));
+        self.install_moved();
         if let Some(ring) = self.routing.solo_ring.take() {
             self.solo_ring = ring;
+        }
+    }
+
+    /// The mix track's effects: before the mixer runs, and before set_graph
+    pub fn set_master(&mut self, chain: Chain) {
+        *self.master.chain = chain;
+    }
+
+    /// Each chain's parameters moved, as the routing now has them (what
+    /// they had goes to it, to free with it)
+    fn install_moved(&mut self) {
+        let nodes = self.tracks.iter_mut().chain(&mut self.buses).chain([&mut self.master]);
+        for (st, moved) in nodes.zip(&mut self.routing.moved) {
+            st.chain.set_moved(moved);
+        }
+    }
+
+    /// A node's new chain in place of the one it has
+    fn install_chain(&mut self, t: usize, mut chain: Box<Chain>) {
+        // (the probe stays where it was in the new chain)
+        chain.probe = self.probe.filter(|p| p.0 == t).map(|p| p.1);
+        if let Some(tr) = self.track_mut(t) {
+            chain.resume(&tr.chain);
+            let old = std::mem::replace(&mut tr.chain, chain);
+            // (a new chain holds nothing: primed before its input)
+            tr.next_in = None;
+            tr.priming = None;
+            self.discard(Garbage::Chain(old));
+        } else {
+            self.discard(Garbage::Chain(chain));
         }
     }
 
@@ -1355,6 +1504,7 @@ impl Mixer {
         if matches!(cmd, Command::Stop | Command::Loop(..) | Command::Unloop
                          | Command::Chain(..) | Command::Routing(..)) {
             self.starting = None;
+            self.restarted = None;
         }
         match cmd {
             Command::Play => {
@@ -1406,19 +1556,9 @@ impl Mixer {
                 self.faded = kind == LoopKind::Faded;
             }
             Command::Loop(..) | Command::Unloop => self.looping = None,
-            Command::Chain(t, mut chain) => {
+            Command::Chain(t, chain) => {
                 self.mix_changed();
-                // (the probe stays where it was in the new chain)
-                chain.probe = self.probe.filter(|p| p.0 == t).map(|p| p.1);
-                if let Some(tr) = self.track_mut(t) {
-                    let old = std::mem::replace(&mut tr.chain, chain);
-                    // (a new chain holds nothing: primed before its input)
-                    tr.next_in = None;
-                    tr.priming = None;
-                    self.discard(Garbage::Chain(old));
-                } else {
-                    self.discard(Garbage::Chain(chain));
-                }
+                self.install_chain(t, chain);
             }
             Command::Param(t, fx, i, v) => {
                 self.mix_changed();
@@ -1452,43 +1592,64 @@ impl Mixer {
                 self.mix_changed();
                 let fits = routing.track_out.len() == self.tracks.len()
                     && routing.bus_out.len() == self.buses.len();
+                // (the chains made with it)
+                for new in routing.chains.get_mut().into_iter().flatten() {
+                    if let Some((t, chain)) = new.take() {
+                        self.install_chain(t, chain);
+                    }
+                }
                 if fits {
                     // The delay lines of what stays (the same send, a
                     // node's output) carried over with what they hold:
                     // new ones would be read empty for their delay
                     let old = &mut self.routing;
-                    // (of the length needed: a deeper graph's are longer)
-                    let same = |a: &Ring, b: &Ring| a.l.len() == b.l.len();
                     for k in 0..routing.sends.len().min(routing.send_ring.len()) {
                         let s = routing.sends[k];
                         if let Some(j) = old.sends.iter().position(|o| *o == s) {
                             if let Some(ring) = old.send_ring.get_mut(j) {
-                                if same(&routing.send_ring[k], ring) {
-                                    std::mem::swap(&mut routing.send_ring[k], ring);
-                                }
+                                routing.send_ring[k].take_over(ring, old.send_delay[j] + BLOCK);
                             }
                         }
                     }
-                    for (new, ring) in routing.out_ring.iter_mut().zip(old.out_ring.iter_mut()) {
+                    for (node, (new, ring)) in routing.out_ring.iter_mut()
+                        .zip(old.out_ring.iter_mut()).enumerate() {
                         if let (Some(a), Some(b)) = (new.as_mut(), ring.as_mut()) {
-                            if same(a, b) {
-                                std::mem::swap(a, b);
-                            }
+                            a.take_over(b, old.out_delay[node] + BLOCK);
+                        }
+                    }
+                    // (an envelope send keeps its own wherever it is now)
+                    for k in 0..routing.followers.len().min(routing.lines.len()) {
+                        let (node, fx, id, side) = {
+                            let f = &routing.followers[k];
+                            (f.node, f.fx, f.id, f.side)
+                        };
+                        let was = old.followers.iter().position(|o| {
+                            o.side == side
+                                && if id != 0 { o.id == id } else { (o.node, o.fx) == (node, fx) }
+                        });
+                        if let Some((j, line)) = was.and_then(|j| Some((j, old.lines.get_mut(j)?))) {
+                            let delay = old.moves.iter().filter(|m| m.from == j).map(|m| m.delay)
+                                .max().unwrap_or(0);
+                            routing.lines[k].take_over(line, delay + BLOCK);
                         }
                     }
                     for (new, ring) in routing.out_late.iter_mut().zip(old.out_late.iter_mut()) {
                         std::mem::swap(new, ring);
                     }
                     if let Some(ring) = routing.solo_ring.as_mut() {
-                        if !same(ring, &self.solo_ring) {
+                        if self.solo_ring.l.len() < ring.l.len() {
                             std::mem::swap(ring, &mut self.solo_ring);
-                            self.solo_ring.written = 0;
+                            self.solo_ring.clear();
                         }
                     }
                 }
                 // (the nodes whose lead changes are primed again when
                 // rendered: their next input is not where the last ended)
-                let old = if fits { std::mem::replace(&mut self.routing, routing) } else { routing };
+                let mut old = routing;
+                if fits {
+                    std::mem::swap(&mut self.routing, &mut old);
+                    self.install_moved();
+                }
                 self.discard(Garbage::Routing(old));
             }
             Command::Feeds(feeds) => {
@@ -1499,7 +1660,7 @@ impl Mixer {
                 self.mix_changed();
                 if node != self.solo {
                     self.solo = node;
-                    self.solo_ring.written = 0;
+                    self.solo_ring.clear();
                 }
             }
             Command::PastEnd(on) => self.past_end = on,
@@ -1520,7 +1681,7 @@ impl Mixer {
                         }
                     }
                     self.probe = probe;
-                    self.solo_ring.written = 0;
+                    self.solo_ring.clear();
                 }
             }
             Command::Stretcher(st) => {
@@ -1676,10 +1837,10 @@ impl Mixer {
             if node < count { tracks[node].latency() } else { buses[node - count].latency() }
         };
         let master = &self.master;
-        let before = |t: &SendRoute| {
-            let st = if t.node == MASTER { master }
-                     else if t.node < count { &tracks[t.node] } else { &buses[t.node - count] };
-            st.chain.compensated_before(t.fx)
+        let before = |node: usize, fx: usize| {
+            let st = if node == MASTER { master }
+                     else if node < count { &tracks[node] } else { &buses[node - count] };
+            st.chain.compensated_before(fx)
         };
         self.routing.time(&latency, &before);
         let rt = &*self.routing;
@@ -1700,7 +1861,7 @@ impl Mixer {
             .min(self.master.chain.cap);
         if extra != self.extra {
             self.extra = extra;
-            self.extra_ring.written = 0;
+            self.extra_ring.clear();
         }
         let latency = base + extra;
         if latency != self.latency {
@@ -1756,7 +1917,7 @@ impl Mixer {
         // wraps to the loop's end, as joined() has it)
         let in_loop = matches!(self.looping, Some((s, e)) if pos >= s && pos < e);
         let behind = (0..self.tracks.len())
-            .map(|t| -(self.routing.joined(t, pos, self.looping) + self.routing.lead[t] as i64))
+            .map(|t| -self.routing.reads_from(t, pos, self.looping))
             .max().unwrap_or(0).max(0);
         let behind = if in_loop { behind } else { behind.min(pos as i64) };
         let from = offset_in(self.looping, pos, -behind);
@@ -1786,10 +1947,23 @@ impl Mixer {
         let mut at = match self.starting {
             Some((p, at)) if p == pos => at,
             _ => {
-                // The tracks primed first, to give out their start
+                // (the envelope sends begin at nothing: once for a start)
+                if self.restarted != Some(pos) {
+                    self.restarted = Some(pos);
+                    for st in self.tracks.iter_mut().chain(&mut self.buses) {
+                        st.chain.restart();
+                    }
+                    // (what the master mix still holds is heard)
+                    self.master.chain.restart_after_tail();
+                }
+                // The tracks primed first, to give out their start (one
+                // moved joins later, as a bus: see Routing::time)
                 let ctx = TrackCtx { cache: &self.cache, status: &self.status, looping,
                                      live: None, live_only: false };
                 for (t, tr) in self.tracks.iter_mut().enumerate() {
+                    if self.routing.waits[t] {
+                        continue;
+                    }
                     // (its output's start: before the project's start,
                     // silence for that much)
                     let off = self.routing.joined(t, pos, looping) + self.routing.lead[t] as i64;
@@ -1801,12 +1975,15 @@ impl Mixer {
                     }
                 }
                 // (a soloed node's output noted from its start on)
-                self.solo_ring.written = 0;
+                self.solo_ring.clear();
                 for ring in self.routing.out_ring.iter_mut().flatten() {
-                    ring.written = 0;
+                    ring.clear();
                 }
                 for ring in self.routing.send_ring.iter_mut() {
-                    ring.written = 0;
+                    ring.clear();
+                }
+                for line in self.routing.lines.iter_mut() {
+                    line.written = 0;
                 }
                 first
             }
@@ -1821,6 +1998,7 @@ impl Mixer {
             at = next;
         }
         self.starting = None;
+        self.restarted = None;
         true
     }
 
@@ -1835,7 +2013,7 @@ impl Mixer {
             let tracks = TracksPtr(self.tracks.as_mut_ptr());
             let rt = &*self.routing;
             self.pool.run(self.tracks.len(), &|t| {
-                if rt.joined(t, pos, looping) <= at {
+                if !rt.waits[t] && rt.joined(t, pos, looping) <= at {
                     // Safety: as in render
                     let tr = unsafe { tracks.track(t) };
                     // (by its input: its output may be before the start)
@@ -1846,18 +2024,22 @@ impl Mixer {
         }
         let mut graph = self.graph();
         for t in 0..graph.tracks.len() {
-            if graph.routing.joined(t, pos, looping) <= at {
+            if !graph.routing.waits[t] && graph.routing.joined(t, pos, looping) <= at {
                 graph.gave(t, n, true);
             }
         }
         let tracks = graph.tracks.len();
         for i in 0..graph.routing.order.len() {
-            let b = graph.routing.order[i];
-            if graph.routing.joined(tracks + b, pos, looping) <= at {
+            let m = graph.routing.order[i];
+            if graph.routing.joined(m, pos, looping) <= at {
                 // (its input's position: its output's may be before the
                 // project's start, what comes out then being dropped)
-                let into = at + (graph.routing.lead[tracks + b] + graph.buses[b].latency()) as i64;
-                graph.render_bus(b, offset_in(looping, pos, into), n, false, true);
+                let into = at + (graph.routing.lead[m] + graph.st(m).latency()) as i64;
+                let read = offset_in(looping, pos, into);
+                match m.checked_sub(tracks) {
+                    Some(b) => graph.render_bus(b, read, n, false, true),
+                    None => graph.render_moved(m, pos, Some(read), n),
+                }
             }
         }
     }
@@ -1879,12 +2061,11 @@ impl Mixer {
         // first be made ready (see render_bus)
         let count = self.tracks.len();
         let flowing = self.solo.is_none() && self.probe.is_none()
-            && self.routing.order.iter().all(|&b| {
-                let bus = &self.buses[b];
-                let read = advance_in(self.looping, pos, self.routing.lead[count + b] + bus.latency());
+            && (self.routing.branches() || self.routing.order.iter().all(|&m| {
+                let bus = &self.buses[m - count];
+                let read = advance_in(self.looping, pos, self.routing.lead[m] + bus.latency());
                 bus.latency() == 0 || bus.next_in == Some(read)
-                    || self.routing.sends.iter().any(|t| t.node != MASTER)
-            });
+            }));
         {
             let live = self.live_now.then_some((&self.live_l[..n], &self.live_r[..n]));
             let ctx = TrackCtx { cache: &self.cache, status: &self.status,
@@ -1893,28 +2074,33 @@ impl Mixer {
             let rt = &mut *self.routing;
             let out_rings = RingsPtr(rt.out_ring.as_mut_ptr(), rt.out_ring.len());
             let send_rings = RingsPtr(rt.send_ring.as_mut_ptr(), rt.send_ring.len());
+            let lines = RingsPtr(rt.lines.as_mut_ptr(), rt.lines.len());
             let rt: &Routing = rt;
-            for &b in &rt.order {
-                rt.pending[b].store(rt.inputs[b].len() as u32, Ordering::Relaxed);
+            for &m in &rt.order {
+                rt.pending[m].store(rt.waiting[m] as u32, Ordering::Relaxed);
             }
             for slot in &rt.ready {
                 slot.store(0, Ordering::Relaxed);
             }
             rt.ready_end.store(0, Ordering::Release);
-            let flow = Flow { rt, out_rings, send_rings, tracks: TracksPtr(self.tracks.as_mut_ptr()),
+            let flow = Flow { rt, out_rings, send_rings, lines, tracks: TracksPtr(self.tracks.as_mut_ptr()),
                               buses: TracksPtr(self.buses.as_mut_ptr()), count, ctx: &ctx, pos, n };
             let status = &*self.status;
             let profiling = began.is_some();
             // (the buses fed by nothing: ready at once)
             if flowing {
-                for &b in &rt.order {
-                    if rt.inputs[b].is_empty() {
-                        flow.ready(b);
+                for &m in &rt.order {
+                    if rt.waiting[m] == 0 {
+                        flow.ready(m);
                     }
                 }
             }
             let mut next = 0;
             self.pool.run_with(count, &|t| {
+                // (a track moved: after what moves it)
+                if rt.waits[t] {
+                    return;
+                }
                 // Safety: the pool runs each t once, on one thread, and
                 // returns once all are done; nothing else uses the tracks
                 // meanwhile
@@ -1953,23 +2139,32 @@ impl Mixer {
                                            || s < self.tracks.len() + self.buses.len() && !after(s))
                                     && self.probe.is_none());
         {
+            let live = self.live_now.then_some((&self.live_l[..n], &self.live_r[..n]));
             let mut graph = Graph {
                 tracks: &mut self.tracks, buses: &mut self.buses, routing: &mut self.routing,
                 ctx: TrackCtx { cache: &self.cache, status: &self.status, looping,
-                                live: None, live_only: false },
+                                live, live_only: self.live_only },
                 solo: self.solo, solo_ring: &mut self.solo_ring,
                 probe: self.probe.map(|p| p.0) };
             if !flowing {
                 for t in 0..graph.tracks.len() {
-                    graph.gave(t, n, true);
+                    if !graph.routing.waits[t] {
+                        graph.gave(t, n, true);
+                    }
                 }
                 lap = graph.ctx.status.lap(P_GAVE, lap);
                 // The buses, each after those feeding it
                 let tracks = graph.tracks.len();
                 for i in 0..graph.routing.order.len() {
-                    let b = graph.routing.order[i];
-                    let into = graph.routing.lead[tracks + b] + graph.buses[b].latency();
-                    graph.render_bus(b, advance_in(looping, pos, into), n, false, false);
+                    let m = graph.routing.order[i];
+                    let lead = graph.routing.lead[m];
+                    match m.checked_sub(tracks) {
+                        Some(b) => {
+                            let into = lead + graph.buses[b].latency();
+                            graph.render_bus(b, advance_in(looping, pos, into), n, false, false);
+                        }
+                        None => graph.render_moved(m, advance_in(looping, pos, lead), None, n),
+                    }
                 }
                 lap = graph.ctx.status.lap(P_BUSES, lap);
             }
@@ -1983,7 +2178,7 @@ impl Mixer {
                     }
                 }
                 Some(SOLO_NOTHING) => {}
-                Some(s) => graph.solo_ring.add_delayed(graph.routing.lead[s], n, l, r),
+                Some(s) => { graph.solo_ring.add_delayed(graph.routing.lead[s], n, l, r); }
             }
         }
         lap = self.status.lap(P_SUM, lap);
@@ -1991,9 +2186,19 @@ impl Mixer {
         self.bufs[0][..n].copy_from_slice(&self.mix_l[..n]);
         self.bufs[1][..n].copy_from_slice(&self.mix_r[..n]);
         let m = &mut self.master;
+        {
+            let (rt, tracks, buses) = (&*self.routing, &self.tracks, &self.buses);
+            let muted = |k: usize| {
+                let node = rt.followers[rt.moves[k].from].node;
+                node.checked_sub(count).map_or_else(|| tracks[node].mute, |b| buses[b].mute)
+            };
+            fill_moves(rt, &rt.movers[count + buses.len()], &mut m.chain, n, |f| rt.lines.get(f),
+                       muted);
+        }
         let before = m.chain.nonfinite;
         let ch = m.chain.process(&mut self.bufs, &segs[..k]);
         self.status.note_nonfinite(MASTER, &m.chain, before);
+        self.status.note_stopped(MASTER, &mut m.chain);
         self.mix_l[..n].copy_from_slice(&self.bufs[0][..n]);
         self.mix_r[..n].copy_from_slice(&self.bufs[ch.min(2) - 1][..n]);
         self.status.lap(P_MASTER, lap);
@@ -2124,8 +2329,8 @@ impl Mixer {
         }
         out_l.copy_from_slice(&self.mix_l[..n]);
         out_r.copy_from_slice(&self.mix_r[..n]);
-        raise(&self.status.mix_peaks[0], out_l.iter().fold(0f32, |m, v| m.max(v.abs())));
-        raise(&self.status.mix_peaks[1], out_r.iter().fold(0f32, |m, v| m.max(v.abs())));
+        raise(&self.status.mix_peaks[0], dsp::peak(out_l));
+        raise(&self.status.mix_peaks[1], dsp::peak(out_r));
         self.limiter.process(out_l, out_r);
         for (ring, out) in self.recent.iter_mut().zip([&*out_l, &*out_r]) {
             let k = (RECENT - self.recent_at).min(n);
@@ -2424,14 +2629,22 @@ impl Mixer {
             self.feed_outputs(n, Fade::None, false);
         }
         // Frames past the end are silence: reaching it simply stops (but
-        // while recording: see Command::PastEnd)
+        // while recording: see Command::PastEnd; and a project with no file,
+        // whose sound is made by an effect, has no end)
         if self.want_play && self.looping.is_none() && !self.past_end
             && self.pos >= self.cache.layout.frames
+            && !(self.cache.layout.frames == 0 && self.sounds())
         {
             self.want_play = false;
             self.audible = false;
             self.status.ended.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Whether an effect of a bus or of the master mix makes a sound of its
+    /// own (an oscillator)
+    fn sounds(&self) -> bool {
+        self.master.chain.sounds() || self.buses.iter().any(|b| b.chain.sounds())
     }
 
     /// Write the last block of the outputs of their own to their feeds,
@@ -2608,10 +2821,8 @@ impl Mixer {
         // As converting to integers will (the audio server): whatever the
         // limiter does, nothing beyond full scale
         self.clipped += dsp::clip_output(out_l, out_r);
-        let peak_l = out_l.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let peak_r = out_r.iter().fold(0f32, |m, v| m.max(v.abs()));
-        raise(&self.status.master_peaks[0], peak_l);
-        raise(&self.status.master_peaks[1], peak_r);
+        raise(&self.status.master_peaks[0], dsp::peak(out_l));
+        raise(&self.status.master_peaks[1], dsp::peak(out_r));
         raise(&self.status.reduction, 1.0 - self.limiter.min_gain);
         self.limiter.min_gain = 1.0;
         self.status.clips.store(self.limiter.clips + self.clipped, Ordering::Relaxed);
