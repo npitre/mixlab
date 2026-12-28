@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .interface import MixLabInterface
 
 from . import automation_ui
+from .keyboard import with_letters
 from .modes.base import KeyBinding
 from .modes.track import format_pan
 from .modes.top import speed_normal, speed_previous, speed_step
@@ -20,19 +21,31 @@ from .modes.top import speed_normal, speed_previous, speed_step
 MARKER_TOLERANCE = 0.001
 
 
+def just_jumped_to(interface):
+    """The marker last jumped to, if the position is still within 2 s of
+    it (going back then starts from it, not from a marker the playback
+    reached since); else None"""
+    marker = interface.last_marker_jump
+    if marker is None:
+        return None
+    since = abs(interface.controller.current_position - interface.last_marker_jump_time)
+    return marker if since < 2.0 else None
+
+
 class GlobalHotkeyHandler:
     """Handles global hotkeys that work across all modes
 
     Time: the six-key block above the arrows seeks (top row back, bottom
-    row forward: Insert/Delete 1 s, Home/End 8 s, PageUp/PageDown 1 min),
+    row forward: Insert/Delete 1 s, Home/End 8 s, PageUp/PageDown 1 min;
+    or Shift with F G H over V B N, see keyboard.py),
     Backspace plays backward, Tab/Shift+Tab go to markers, digits to the
     markers given those quick keys (b in the markers view), g to a marker
     number or a time, Ctrl+arrows change the playback speed.  The current track: volume, pan, mute, solo,
     automation at the current marker.
     """
 
-    SEEKS = {'insert': -1.0, 'delete': +1.0, 'home': -8.0, 'end': +8.0,
-             'pageup': -60.0, 'pagedown': +60.0}
+    SEEKS = with_letters({'insert': -1.0, 'delete': +1.0, 'home': -8.0, 'end': +8.0,
+                          'pageup': -60.0, 'pagedown': +60.0})
     # Repeat (r): the passage's lengths (, and .), seconds
     REPEAT_LENGTHS = [2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0]
 
@@ -253,8 +266,7 @@ class GlobalHotkeyHandler:
             return True
         interface = self.interface
         position = interface.controller.current_position
-        if (interface.last_marker_jump is not None
-                and abs(position - interface.last_marker_jump_time) < 2.0):
+        if just_jumped_to(interface) is not None:
             position = interface.last_marker_jump_time
         marker = interface.project.get_prev_marker(position)
         if not marker:

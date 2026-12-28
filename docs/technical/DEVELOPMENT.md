@@ -25,7 +25,30 @@ What it needs: make, cargo, pkg-config, a C compiler (Rust links with it, and
 it compiles a small PipeWire shim, `mixengine/pwshim.c`), libclang
 (for bindgen; Fedora: `clang-devel`), and the
 development files of libFLAC, mpg123, lilv, Rubber Band, PipeWire and
-libdbus (the shim's RealtimeKit request; `mixengine/build.rs`).
+libdbus (the shim's RealtimeKit request; `mixengine/build.rs`).  `make`
+checks that they are there before it builds, and otherwise names what is
+missing, with the command that installs it on Fedora, Debian, Ubuntu and
+Gentoo (`tools/needs.sh`, to keep in step with README.md, Install).
+`make checks` builds nothing, and reports everything: what is there, with its
+version, which Rust crates a build takes (see below), and what MixLab needs or
+can use when it runs.
+
+`make` takes the Rust crates from the first of these places that has them all
+(`tools/crates.sh`):
+
+- `mixengine/vendor`, where `make crates` downloads them ("bundled");
+- what cargo has kept in `~/.cargo` from earlier builds ("kept");
+- the distribution's packages ("system"), where these are recent enough:
+  Fedora's, and those of Debian's development version.
+
+The first two are at the versions of `mixengine/Cargo.lock`, and the system's
+at any version that `Cargo.toml` accepts.  `make RUST_CRATES=system`, `kept` or
+`bundled` takes only that one, and `make checks` says which one is taken.
+`make` never downloads crates unasked: when some are missing, it stops and
+gives the command that installs the distribution's, then the one that downloads
+them, or only the latter where the distribution's are too old.  `mixengine/vendor` is not in the repository, and
+`make clean` removes it.  A plain `cargo` command does not use it, and
+downloads what it needs.
 
 A change to what Python and the engine say to each other must raise two
 numbers, which are compared as the engine loads: `INTERFACE` in
@@ -43,8 +66,8 @@ MixLab, that is older than its sources, or that this `python3` cannot
 load (`tools/engine-interface.py` checks this).  PREFIX and DESTDIR may
 hold only letters, digits and the characters `/ . _ + -`.  It installs:
 
-- the launchers `bin/mixlab`, `bin/mixlab-ctl` and
-  `bin/mixlab-check-plugins` (which runs `python3 -P`, so that a
+- the commands `bin/mixlab-ctl` and `bin/mixlab-console-keys`, and the
+  launchers `bin/mixlab` and `bin/mixlab-check-plugins` (which runs `python3 -P`, so that a
   `mixlab` directory where it is run is not taken for the installed
   one);
 - the program and the engine, copied, in `lib/mixlab`, and compiled
@@ -66,10 +89,25 @@ what uninstall removes.
 
 `make rpm` builds Fedora's package and `make deb` builds Debian's and
 Ubuntu's, which also suits Raspberry Pi OS.  Both build from the
-tarball of `make dist`, whose Rust crates are vendored in (see Tools),
-without a network, as distributions build packages.  They then
-install with `make install PREFIX=/usr`.  The packages land in
-`dist/`.
+tarball of `make dist` (see Tools), and need the Rust crates as `make` does.
+They then install with `make install PREFIX=/usr`.
+The packages land in `dist/`.
+
+A distribution's own build uses the same files, but starts from a
+release's sources and takes the crates that the distribution packages:
+
+- `rpmbuild -ba packaging/mixlab.spec` for Fedora (`make rpm` adds
+  `--with cratesio`);
+- `dpkg-buildpackage` for Debian (`make deb` adds the build profile
+  `pkg.mixlab.cratesio`).
+
+Those builds leave `Cargo.lock` aside, since the versions are the
+distribution's.  So `mixengine/Cargo.toml` accepts a range of versions of
+each crate: from the oldest to the newest that Fedora and Debian's
+development version have, each tried.  `Cargo.lock` itself, which every
+other build follows, keeps versions that Rust 1.75 can build.  Debian 13's
+pyo3 is too old: `make deb` is the way there, as on Ubuntu 24.04.  Gentoo
+does not package crates: its package downloads those of `Cargo.lock`.
 
 - `packaging/mixlab.spec` is the RPM spec, and `debian/` holds the
   Debian packaging, at the top of the source tree where
@@ -91,7 +129,7 @@ install with `make install PREFIX=/usr`.  The packages land in
   manual pages.
 - The manual pages, in `man/`, are written by hand in man(7) markup.
   `make install` puts in them where the documents are installed, in place
-  of `@DOCDIR@`.  `tests/test_man_pages.py` checks that all three give
+  of `@DOCDIR@`, and the commands, in place of `@BINDIR@`.  `tests/test_man_pages.py` checks that all three give
   MixLab's version, and that those of `mixlab` and `mixlab-ctl` name every
   option of their command.  Their hyphenation and justification are turned
   off, because a braille display shows broken words and uneven spaces as
@@ -140,6 +178,7 @@ the end which: the Python tests that failed by name
 comes after them.  `make test-python` and `make test-engine` run one of
 the two.  `make clean` removes what the builds and tests left: the
 engine's builds (`mixengine/target`, gigabytes with the test builds),
+the crates of `make crates` (`mixengine/vendor`),
 `__pycache__`, `.pytest_cache`, `.ruff_cache`.  It also removes the audio
 that `make demos` downloaded (`demos/*/audio`, `demos/.zips`), but not the
 packages in `dist`.
@@ -231,18 +270,21 @@ plugins: run it before an update goes out.
   package (see Packages).
 - `tools/make-dist.sh`, run by `make dist`: the source tarball
   (`dist/mixlab-VERSION.tar.gz`), made from the commit checked out
-  (`git archive`), plus the engine's Rust crates as `Cargo.lock` pins
-  them, vendored in `mixengine/vendor`, and a `.cargo/config.toml` that
-  takes them from there.  The tarball then builds without a network
-  (`make CARGO="cargo --frozen"`), as distributions build packages.  The
-  same commit gives the same tarball.
+  (`git archive`), plus the engine's Rust crates if `make crates` put
+  them in `mixengine/vendor`.  The tarball then builds without a network.
+  Without them, it holds the same files as GitHub's archive.  The same
+  commit gives the same tarball.
+- `tools/needs.sh`: checks that what the engine is built with is installed;
+  with `--report`, what MixLab runs with too (see Building).
+- `tools/crates.sh`: checks that the crates are here, before `make` builds,
+  and downloads them for `make crates` (see Building).
 - `tools/failed-tests.py`: the Python tests that failed in the last
   pytest run, for the end of `make test`.
 - `tools/engine-interface.py`: checks the engine that `make install` is
   about to install (see Building).
 - `tools/compare-plugin-hosts.py`: compares MixLab's output of a plugin
   with the reference hosts' (lv2apply, applyplugin).
-- `tools/console-csi-keys.py`: on the Linux console (kernel 7.1 or
+- `tools/mixlab-console-keys` (installed as a command): on the Linux console (kernel 7.1 or
   later), Insert, Delete, Home, End, Page Up and Page Down report Shift
   and Ctrl only once rebound to the KT_CSI key type; this does it for
   the loaded keymap, until the next reboot or `loadkeys`, and makes
@@ -291,7 +333,7 @@ mixlab/
                           docstring explains the interface's design)
   hotkeys.py              Keys valid everywhere
   commands.py             The commands of the : list
-  keyboard.py             The new marker key, from the console's keymap
+  keyboard.py             The time keys, the console's keymap
   file_utils.py           The file selector
   logger.py               The log (:log)
   process_name.py         The process named "mixlab" (top, ps), not

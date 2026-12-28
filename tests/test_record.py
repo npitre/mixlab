@@ -215,7 +215,7 @@ def test_only_keys_that_leave_the_playback_alone_work_while_recording(ui):
     everywhere = ['insert', 'delete', 'home', 'end', 'pageup', 'pagedown', 'tab', 's-tab',
                   '0', '1', 'g', 'r', ',', '.', 'backspace', 'c-left', 'c-right', 'c-up',
                   'c-down', 's', 'p', 'M', 'c-z', 'c-y', 'a', 'd', 'D', 'enter', ':', 'q',
-                  's-up', 's-down', 'A', 'S', 'U', 'X', 'E', 'L']
+                  's-up', 's-down', 'A', 'S', 'U', 'X', 'E', 'L', *'FGHVBN']
     ui.select_track(0)
     refused(*everywhere)
     assert isinstance(manager.current_mode, TracksView) and len(manager.mode_stack) == 1

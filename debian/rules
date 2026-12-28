@@ -1,19 +1,57 @@
 #!/usr/bin/make -f
-# Built from the tarball of make dist, its Rust crates vendored in:
-# offline, as Debian's build systems do.  By hand, in the unpacked
-# tarball: dpkg-buildpackage -b -us -uc (or make deb from a checkout).
+# Built offline, with the Rust crates Debian packages:
+#   dpkg-buildpackage -b -us -uc
+# or, where they are missing or too old (Ubuntu 24.04), with those of
+# crates.io, at the versions of Cargo.lock.  make deb does it; by hand:
+#   make crates
+#   dpkg-buildpackage -b -us -uc -Ppkg.mixlab.cratesio
 
+ifneq (,$(filter pkg.mixlab.cratesio,$(DEB_BUILD_PROFILES)))
+# (make deb gives the user's, where cargo keeps the crates it downloaded)
+export CARGO_HOME ?= $(CURDIR)/debian/cargo-home
+else
 # (cargo's own files in the build tree, not in a home directory)
 export CARGO_HOME = $(CURDIR)/debian/cargo-home
+endif
 
 %:
-	dh $@
+	dh $@ --with python3
 
+ifneq (,$(filter pkg.mixlab.cratesio,$(DEB_BUILD_PROFILES)))
 override_dh_auto_build:
-	$(MAKE) CARGO="cargo --frozen"
+	$(MAKE)
+else
+CRATES = /usr/share/cargo/registry
+
+# (the versions are Debian's: no Cargo.lock, put back by clean)
+override_dh_auto_build:
+	mkdir -p $(CARGO_HOME)
+	printf '[source.crates-io]\nreplace-with = "debian"\n[source.debian]\ndirectory = "%s"\n' \
+	    $(CRATES) > $(CARGO_HOME)/config.toml
+	[ ! -e mixengine/Cargo.lock ] || mv mixengine/Cargo.lock debian/Cargo.lock.saved
+	$(MAKE) CARGO="cargo --offline"
+
+# The crates linked in, for Static-Built-Using
+override_dh_gencontrol:
+	CARGO_REGISTRY=$(CRATES) CARGO_BUILT_USING_SRC_DIR=$(CURDIR)/mixengine \
+	    CARGO_BUILT_USING_TARGET_DIR=mixengine/target/python/release \
+	    /usr/share/cargo/bin/dh-cargo-built-using mixlab
+	dh_gencontrol
+endif
 
 override_dh_auto_install:
 	$(MAKE) install PREFIX=/usr DESTDIR=$(CURDIR)/debian/mixlab
+
+# (Debian compiles the Python files as the package is installed)
+execute_after_dh_auto_install:
+	find debian/mixlab -name __pycache__ -type d -prune -exec rm -rf {} +
+
+override_dh_python3:
+	dh_python3 /usr/lib/mixlab
+	@# (the engine works with the Python it was built for only)
+	python3 -c 'import sys; a, b = sys.version_info[:2]; \
+	    print(f"mixlab:Python=python3 (>= {a}.{b}), python3 (<< {a}.{b + 1})")' \
+	    >> debian/mixlab.substvars
 
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
@@ -22,13 +60,14 @@ endif
 
 override_dh_auto_clean:
 	rm -rf mixengine/target debian/cargo-home
+	[ ! -e debian/Cargo.lock.saved ] || mv debian/Cargo.lock.saved mixengine/Cargo.lock
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +
 
 # (the documents link to each other by their names: not compressed)
 override_dh_compress:
 	dh_compress -X.md -XCOPYING -XNOTICES
 
-# (the vendored crates' Cargo.toml.orig are in their checksums: not
+# (the Cargo.toml.orig of the crates in mixengine/vendor are in their checksums: not
 # leftovers of a patch, which dh_clean removes)
 override_dh_clean:
 	dh_clean -XCargo.toml.orig

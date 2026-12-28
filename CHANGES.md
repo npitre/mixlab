@@ -2,6 +2,19 @@
 
 Newest first.
 
+## 1.4.1
+
+- **Laptop keyboards:** Shift with F, G or H goes back in time, and Shift
+  with V, B or N goes forward.  They do the same as Insert, Home, PageUp,
+  Delete, End and PageDown.
+- **Text console:** `mixlab-console-keys` makes Shift and Ctrl work with the
+  arrows on kernels older than 7.1.
+- **Building:** `make` says what it needs and how to install it, and `make
+  checks` only checks.  The Rust crates come from your distribution, or are
+  downloaded: they are no longer in the repository.
+- Muting a track can be undone.
+- [Lesson 22](docs/howto/22-small-glitch.md): removing a small glitch.
+
 ## 1.4
 
 - **Punch-in:** Shift+P records a passage of a track again, in place,

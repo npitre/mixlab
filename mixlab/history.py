@@ -6,11 +6,10 @@
 Every change to the project, the person's (any key) and remote control's,
 is a step: the project as its file would hold it before and after
 (Project.to_data, and the identity of its effects and markers, see
-history_data).  The tracks' mutes are there, but changing them makes no
-step (muting is a listening tool, not undone): a track deleted comes back
-as it was.  One step is a mute, undone as any (Step.mutes): the
-monitor track muted as the project opens.  Undo and redo restore one or the other; the history screen
-goes back to any step.
+history_data).  A mute is a step as any other (it is saved, and heard in
+an export); the solo, only for listening, is not in them.  A project may
+open with a first step: its monitor track muted (opened_muted).  Undo and
+redo restore one or the other; the history screen goes back to any step.
 
 A copy of the project is taken only when it changed: what changes it marks
 it dirty, which counts a change (Project.generation).  The person's steps
@@ -79,17 +78,6 @@ def history_data(project) -> dict:
     return data
 
 
-def _without_mutes(data: dict) -> dict:
-    """data as compared: the mutes left out"""
-    return dict(data, tracks=[{k: v for k, v in t.items() if k != 'mute'}
-                              for t in data.get('tracks', [])])
-
-
-def same_state(a: dict, b: dict) -> bool:
-    """Whether a and b differ by mutes at most"""
-    return a == b or _without_mutes(a) == _without_mutes(b)
-
-
 class Step:
     """One change: the project before and after, who made it, what it was"""
 
@@ -103,8 +91,6 @@ class Step:
         # Going back: to the state after this many steps (counted from
         # the first ever, trimmed ones included)
         self.back_to = back_to
-        # Whether the mutes it changed are undone and redone with it
-        self.mutes = False
 
     @property
     def say(self) -> str:
@@ -125,7 +111,7 @@ class History:
         # file's writer: recovery.py)
         self.on_change = None
         self.current: Optional[dict] = None  # the project as the last step left it
-        self.saved: Optional[dict] = None    # as last saved (to_data: mutes too)
+        self.saved: Optional[dict] = None    # as last saved (to_data)
         self.generation = None
         self.trimmed = 0                     # steps dropped at the start (DEPTH)
         self.mover = YOU                     # who undid, redid or went back last
@@ -155,9 +141,7 @@ class History:
         uid = uid_of(track)
         before = dict(self.current, tracks=[
             dict(t, mute=False) if t.get('uid') == uid else t for t in self.current['tracks']])
-        step = Step(YOU, before, self.current, f"{track.name} muted at start")
-        step.mutes = True
-        self._append(step)
+        self._append(Step(YOU, before, self.current, f"{track.name} muted at start"))
         self.saved = dict(self.saved, tracks=[
             dict(t, mute=False) if t.get('track_id') == track.track_id else t
             for t in self.saved['tracks']])
@@ -205,10 +189,8 @@ class History:
             return None
         self.generation = project.generation
         now = history_data(project)
-        if same_state(now, self.current):
-            # (a mute: no step, but what a track deleted comes back as;
-            # a solo, not saved, or a mute put back: unsaved only if the
-            # file would differ)
+        if now == self.current:
+            # (a solo, not saved: unsaved only if the file would differ)
             # (unsaved or not first: what on_change is told goes with it)
             project.dirty = project.to_data() != self.saved
             self.current = now
@@ -225,7 +207,7 @@ class History:
                 and time.time() - top.when < MERGE_SECONDS):
             top.after = now
             top.when = time.time()
-            if same_state(top.before, top.after):
+            if top.before == top.after:
                 # (back where it started: no step, and unsaved only if
                 # it was before)
                 self.steps.pop()
@@ -287,25 +269,11 @@ class History:
             self.steps[self.position - 1].when = 0.0
 
 
-def _mutes_between(steps: List[Step], back: bool) -> Dict[int, bool]:
-    """The mutes that undoing (back) or redoing steps gives, by track
-    identity: those changed by the steps that undo them (Step.mutes)"""
-    out = {}
-    for step in reversed(steps) if back else steps:
-        if step.mutes:
-            was = {t.get('uid'): t.get('mute', False) for t in step.before['tracks']}
-            now = {t.get('uid'): t.get('mute', False) for t in step.after['tracks']}
-            out.update({uid: (was if back else now)[uid] for uid in was.keys() & now.keys()
-                        if uid is not None and was[uid] != now[uid]})
-    return out
-
-
-def restore(ui, data: dict, mutes: Optional[Dict[int, bool]] = None):
+def restore(ui, data: dict):
     """The project becomes data, in place (see the module's docstring).
     Raises ValueError, the project untouched, if data cannot be loaded or
     the engine refuses it (a track's file gone since): the project is put
-    back as it was, and the engine with it.  mutes: those that change too,
-    by track identity (_mutes_between)."""
+    back as it was, and the engine with it."""
     from .project import Project
     project = ui.project
     # (a project never saved: relative paths from the current directory,
@@ -323,16 +291,11 @@ def restore(ui, data: dict, mutes: Optional[Dict[int, bool]] = None):
     _rebuild(ui, data, path)
     # (a file gone since: its track silent, rather than that state lost)
     ui.controller.note_missing([t.file for t in project.file_tracks], opened)
-    muted = [(t, t.mute) for t in project.tracks if t.__dict__.get('_uid') in (mutes or {})]
-    for track, _ in muted:
-        track.mute = mutes[track._uid]
     try:
         sync_engine(ui, engine)
     except Exception as e:
         engine = engine_state(ui)
         _rebuild(ui, was, path)
-        for track, mute in muted:
-            track.mute = mute
         ui.current_track_idx = track_idx
         sync_engine(ui, engine)
         raise ValueError(f"the engine refused that state: {e}") from e
@@ -375,7 +338,7 @@ def undo(ui, who: str = YOU) -> Optional[Step]:
     if not history.position:
         return None
     step = history.steps[history.position - 1]
-    restore(ui, step.before, _mutes_between([step], back=True))
+    restore(ui, step.before)
     history.position -= 1
     history.mover = who
     history.seal()
@@ -387,7 +350,7 @@ def redo(ui, who: str = YOU) -> Optional[Step]:
     if history.position >= len(history.steps):
         return None
     step = history.steps[history.position]
-    restore(ui, step.after, _mutes_between([step], back=False))
+    restore(ui, step.after)
     history.position += 1
     history.mover = who
     history.seal()
@@ -402,8 +365,7 @@ def go_to(ui, position: int, who: str = YOU) -> int:
     moved = position - history.position
     if moved:
         data = history.steps[position - 1].after if position else history.steps[0].before
-        crossed = history.steps[min(position, history.position):max(position, history.position)]
-        restore(ui, data, _mutes_between(crossed, back=moved < 0))
+        restore(ui, data)
         history.position = position
         history.mover = who
         history.seal()
@@ -462,7 +424,7 @@ def changed_paths(before: dict, after: dict) -> List[Tuple]:
     ('moves', track id, effect index), ('effects', track id),
     ('track', id, field), ('tracks',), ('marker', index, field),
     ('markers',), ('scene', name), ('scenes',), ('links',),
-    ('project', key).  Mutes are not changes."""
+    ('project', key)."""
     paths = []
     tb, ta = _tracks(before), _tracks(after)
     if [(k, t.get('uid')) for k, t in tb.items()] != [(k, t.get('uid')) for k, t in ta.items()]:
@@ -472,7 +434,7 @@ def changed_paths(before: dict, after: dict) -> List[Tuple]:
             continue
         b, a = tb[tid], ta[tid]
         for key in sorted(set(b) | set(a)):
-            if key in ('effects', 'mute') or b.get(key) == a.get(key):
+            if key == 'effects' or b.get(key) == a.get(key):
                 continue
             paths.append(('track', tid, key))
         eb, ea = _effects(b), _effects(a)
@@ -622,6 +584,8 @@ def describe(before: dict, after: dict) -> str:
                 words.append(f"{name}: renamed {new}")
             elif field == 'file':
                 words.append(f"{name}: file {old} -> {new}")
+            elif field == 'mute':
+                words.append(f"{name} {'muted' if new else 'unmuted'}")
             elif field == 'offset':
                 words.append(f"{name}: offset {old or 0:+.3f} -> {new or 0:+.3f} s")
             else:

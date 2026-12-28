@@ -11,8 +11,8 @@ How the interface works:
   selectors, prompts.  Up/Down move in a list, Enter goes deeper, Left goes back to
   the mode below; ESC goes back too but puts back what was changed on
   the screen left (where there is something to put back).
-- Time is the six-key block (Insert/Delete, Home/End, PageUp/PageDown):
-  global keys, so the arrows are free for the interface.
+- Time is the six-key block (Insert/Delete, Home/End, PageUp/PageDown),
+  or six letters with Shift (keyboard.py): global keys, so the arrows are free for the interface.
 - Key dispatch: the current mode gets a key first; a key it does not use
   goes to the global keys (hotkeys.py: play, mute, solo, volume, pan...),
   which therefore work everywhere unless a mode takes the key.  Modes

@@ -1,1 +1,4 @@
 /target
+# (make crates)
+/vendor
+/vendor.new

@@ -32,6 +32,9 @@ fn main() {
         shim.flag(f);
     }
     shim.compile("pwshim");
+    // (for Debian's dh-cargo-built-using, which lists what is linked in: this
+    // library's source is ours)
+    println!("dh-cargo:deb-built-using=pwshim=0={}", env!("CARGO_MANIFEST_DIR"));
     // (after the shim, which uses it: linked in that order, or the shim's
     // calls are left undefined where the linker drops what nothing used
     // yet, as in the unit tests' build)

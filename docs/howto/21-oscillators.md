@@ -216,4 +216,4 @@ eight times.
   make a sound go around: one moves the pan, the other the volume.
 - The Moves line chooses another value to move; check the depth then.
 
-Next: [Lesson 22: When things go wrong](22-trouble.md).
+Next: [Lesson 22: Removing a small glitch](22-small-glitch.md).

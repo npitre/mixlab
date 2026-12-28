@@ -37,9 +37,9 @@ to their legacy keysyms wherever this tool's bindings are, and BackTab
 stays.  Either way, a modifier table made by an earlier version (holding
 nothing but this tool's strings) is removed.
 
-    sudo tools/console-csi-keys.py            # rebind
-    sudo tools/console-csi-keys.py --restore  # the keymap as it was
-    tools/console-csi-keys.py --show          # current bindings
+    sudo mixlab-console-keys            # rebind
+    sudo mixlab-console-keys --restore  # the keymap as it was
+    mixlab-console-keys --show          # current bindings
 
 Changing the keymap needs root.  Reading it works for anyone from a
 console; elsewhere (a terminal emulator, ssh) it needs root too, to

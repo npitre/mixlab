@@ -8,6 +8,7 @@ import threading
 from typing import List
 
 from .base import Mode, KeyBinding
+from ..keyboard import TIME_LETTERS
 from ..project import Moment
 from ..screen import Page
 
@@ -15,7 +16,7 @@ from ..screen import Page
 # (it renders a copy of the mix), so they pass to the global keys
 LISTENING_KEYS = (' ', 'backspace', 'insert', 'delete', 'home', 'end', 'pageup',
                   'pagedown', 'tab', 's-tab', 'r', ',', '.', 'c-left', 'c-right', 'c-up',
-                  'c-down') + tuple(str(n) for n in range(10))
+                  'c-down') + tuple(TIME_LETTERS) + tuple(str(n) for n in range(10))
 
 
 class ExportMode(Mode):

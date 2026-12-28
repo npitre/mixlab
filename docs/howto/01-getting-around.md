@@ -70,6 +70,16 @@ Six keys move in time: the block of six keys above the arrows.
 The top row goes back, the bottom row goes forward, and the steps grow
 from left to right.  They work while playing or paused.
 
+If these keys are missing or hard to reach, as on many laptops, use Shift
+with these letters instead.  They have the same shape:
+
+|              | 1 second | 8 seconds | 1 minute |
+|--------------|:--------:|:---------:|:--------:|
+| **Backward** | Shift+F  |  Shift+G  | Shift+H  |
+| **Forward**  | Shift+V  |  Shift+B  | Shift+N  |
+
+The other lessons name the six keys only, but the letters work there too.
+
 Try it: play the song, press End a few times to skip ahead, then Home
 to come back.
 
@@ -112,7 +122,8 @@ work: lesson 3 shows how to save.  To leave without saving, type
 
 - Space plays and pauses.
 - The Left and Right arrow keys go from one view to the next.
-- The six keys above the arrows move in time.
+- The six keys above the arrows move in time, and so do their six
+  letter substitutes, Shift with F, G, H, V, B and N.
 - `g`, Tab and the digits go straight to a place.
 - `?` and `:` remind you of the rest.
 

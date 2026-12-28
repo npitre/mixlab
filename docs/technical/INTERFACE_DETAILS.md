@@ -260,8 +260,8 @@ folder makes the history's track paths follow, as the file's do.  How:
 
 While a value is adjusted or typed, or a marker or an offset is tuned,
 undo and redo ask to finish that first (Enter keeps it, ESC puts it
-back).  They are refused during a take.  Mute, solo, the position, the
-speed and repeat are not steps of the history.
+back).  They are refused during a take.  Solo, the position, the speed
+and repeat are not steps of the history.
 
 ## The sample rate
 
@@ -407,20 +407,26 @@ keyboard, `\` on a US one.  On the Linux console MixLab asks the console's keyma
 which character that key gives; elsewhere (a terminal window) it is
 `\`.
 
+Shift with F, G, H, V, B and N does what the six keys above the arrows do in
+time, for keyboards without them (`with_letters` in `mixlab/keyboard.py`).
+They are letters because every console and terminal reports them, and these
+are at the same places on QWERTY, QWERTZ and AZERTY keyboards.
+
 Of the arrows and the six keys above them, the essential functions use
 Shift and Ctrl with the arrows only, which terminal windows report.  The
 Linux console reports them with the arrows from kernel 7.1 on, and with
 Insert, Delete, Home, End, PageUp and PageDown only with these keys
-rebound (`sudo tools/console-csi-keys.py`).  On older kernels, the same
+rebound (`sudo mixlab-console-keys`).  On older kernels, the same
 command binds the arrows and the six keys with Shift, Ctrl and Alt to
-function key strings giving what a terminal window sends.  Either way
+function key strings giving what a terminal window sends.  MixLab tells
+the user so in its log, once (`warn_about_console_keys`).  Either way
 Shift+PageUp/PageDown keep scrolling the console.  Alt combinations are
 recognized so that they do not act as ESC, but the Linux console uses
 Alt+Left/Right to switch consoles, so no function relies on Alt.  Many
 Linux console keymaps send Shift+Tab as Alt+Tab (Meta_Tab); it is
-understood as Shift+Tab, and `tools/console-csi-keys.py` makes it send
+understood as Shift+Tab, and `mixlab-console-keys` makes it send
 BackTab, as terminal windows do.
-`sudo tools/console-csi-keys.py --restore` puts the keymap back as it was.
+`sudo mixlab-console-keys --restore` puts the keymap back as it was.
 
 ## Remote control
 

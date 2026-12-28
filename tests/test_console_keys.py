@@ -1,21 +1,23 @@
 # SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""tools/console-csi-keys.py, on a keymap kept in memory (the console's
+"""tools/mixlab-console-keys, on a keymap kept in memory (the console's
 ioctls simulated: no console needed)"""
 
 import copy
+import importlib.machinery
 import importlib.util
 import struct
 from pathlib import Path
 
 import pytest
 
-TOOL = Path(__file__).parent.parent / "tools" / "console-csi-keys.py"
+TOOL = Path(__file__).parent.parent / "tools" / "mixlab-console-keys"
 
 
 def load_tool():
-    spec = importlib.util.spec_from_file_location("console_csi_keys", TOOL)
+    loader = importlib.machinery.SourceFileLoader("mixlab_console_keys", str(TOOL))
+    spec = importlib.util.spec_from_loader("mixlab_console_keys", loader)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -98,7 +100,7 @@ def keymap(monkeypatch, tmp_path):
 
 
 def run(monkeypatch, capsys, *args):
-    monkeypatch.setattr("sys.argv", ["console-csi-keys.py", *args])
+    monkeypatch.setattr("sys.argv", ["mixlab-console-keys", *args])
     tool.main()
     return capsys.readouterr().out.strip()
 
@@ -197,3 +199,49 @@ def test_a_kernel_refusing_says_why_and_what_was_done_can_be_restored(keymap, mo
     assert keymap.maps != maps            # (some done before)
     run(monkeypatch, capsys, "--restore")
     assert keymap.maps == maps and keymap.strings == strings
+
+
+@pytest.mark.parametrize("release, shift_up, missing", [
+    ("6.12.1", K(tool.KT_CUR, 3), True),        # (the usual keymaps)
+    ("6.12.1", HOLE, True),
+    ("6.12.1", K(tool.KT_FN, 240), False),      # (bound to a string, by the tool)
+    ("7.1.0", K(tool.KT_CUR, 3), False),        # (the kernel reports them)
+])
+def test_mixlab_sees_a_console_without_shifted_arrows(monkeypatch, release, shift_up, missing):
+    import fcntl
+
+    from mixlab import keyboard
+
+    def ioctl(fd, request, arg):
+        assert request == keyboard.KDGKBENT
+        table, code, _ = struct.unpack("BBH", arg)
+        assert (table, code) == (1, 103)
+        return struct.pack("BBH", table, code, shift_up)
+    monkeypatch.setattr(fcntl, "ioctl", ioctl)
+    assert keyboard.arrows_lack_modifiers(fd=0, release=release) is missing
+
+
+def test_a_terminal_window_is_not_such_a_console():
+    import os
+
+    from mixlab import keyboard
+    master, slave = os.openpty()
+    try:
+        assert not keyboard.arrows_lack_modifiers(fd=slave, release="6.12.1")
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_the_log_says_it_the_first_time_only(monkeypatch, tmp_path):
+    from mixlab import interface
+    said = []
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(interface.get_logger(), "warning", said.append)
+    monkeypatch.setattr(interface, "arrows_lack_modifiers", lambda: False)
+    interface.warn_about_console_keys()
+    assert not said
+    monkeypatch.setattr(interface, "arrows_lack_modifiers", lambda: True)
+    interface.warn_about_console_keys()
+    interface.warn_about_console_keys()
+    assert len(said) == 1 and "mixlab-console-keys" in said[0]

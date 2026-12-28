@@ -44,6 +44,9 @@ record, only a few keys work: see
 | Insert / Delete | Back / forward by 1 second | [2](02-listening.md#moving-in-time) |
 | Home / End | Back / forward by 8 seconds | [2](02-listening.md#moving-in-time) |
 | PageUp / PageDown | Back / forward by 1 minute | [2](02-listening.md#moving-in-time) |
+| Shift+F / Shift+V | The same as Insert / Delete | [2](02-listening.md#moving-in-time) |
+| Shift+G / Shift+B | The same as Home / End | [2](02-listening.md#moving-in-time) |
+| Shift+H / Shift+N | The same as PageUp / PageDown | [2](02-listening.md#moving-in-time) |
 | Tab / Shift+Tab | Next / previous marker | [5](05-markers-and-automation.md#going-to-a-marker) |
 | 0 to 9 | The marker with that quick key | [5](05-markers-and-automation.md#going-to-a-marker) |
 | g | Go to a marker or to a time, typed or chosen in the list | [2](02-listening.md#moving-in-time) |
@@ -387,7 +390,8 @@ See [chapter 11](11-undo-and-trouble.md#the-log).
 
 See [chapter 5](05-markers-and-automation.md#placing-a-marker-by-ear).  On
 all the "by ear" screens, Backspace plays the loop backward, and Ctrl+Left
-and Ctrl+Right change its speed.
+and Ctrl+Right change its speed.  Shift with F, G, H, V, B and N does the
+same as Insert, Home, PageUp, Delete, End and PageDown there too.
 
 | Key | Action |
 |-----|--------|
@@ -422,7 +426,8 @@ See [chapter 3](03-tracks-buses-outputs.md#the-offset).
 
 `:comp` opens this list.  See
 [chapter 8](08-pieces.md#comping-the-best-of-several-takes).  `s`, `m`,
-Backspace and the speed keys work as everywhere.
+Backspace and the speed keys work as everywhere, and Shift with F, G, H, V, B
+and N does the same as Insert, Home, PageUp, Delete, End and PageDown.
 
 | Key | Action |
 |-----|--------|

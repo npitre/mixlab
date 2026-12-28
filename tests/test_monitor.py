@@ -306,12 +306,12 @@ def test_a_monitor_track_saved_on_loads_on_and_muted_ctrl_z_unmutes_it(ui, proje
     # The history screen's way
     from mixlab import history
     assert history.go_to(ui, 0) == -1 and not mon.mute
-    # Any other mute is left alone by undo
+    # Another track's mute is a step of its own
     manager.process_key('c-y')
     ui.select_track(0)
     manager.process_key('m')
     manager.process_key('c-z')
-    assert project.tracks[0].mute and not mon.mute
+    assert not project.tracks[0].mute and mon.mute
 
 
 def test_a_monitor_track_saved_muted_or_off_loads_as_saved(ui, project_dir):

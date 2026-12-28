@@ -98,7 +98,9 @@ Going to a marker does not stop the playback: it plays on from there.
 From the tracks view, press Right.  The view lists the markers in the
 order of time, then a last row for the end of the project.  The marker
 selected is always the current one: the selection follows the playback,
-and moving the selection moves the playback.
+and moving the selection moves the playback.  Up does as Shift+Tab: while
+playing, within 2 seconds after going to a marker, it goes to the one
+before that marker, even if the playback has reached another since.
 
 Each row shows the marker's number, its quick key, its name, its time,
 how many automations it holds, and the stretches that start there.
@@ -143,7 +145,8 @@ place, so you hear at once if the passage starts where it should.
 - **ESC** puts every marker back, not only the last one.
 
 What is tied to the marker follows as it moves, so you also hear a
-change of volume at its new place.
+change of volume at its new place.  [Lesson 22](../howto/22-small-glitch.md)
+uses this to remove a small glitch, shorter than a beat.
 
 ### Moving and deleting markers
 

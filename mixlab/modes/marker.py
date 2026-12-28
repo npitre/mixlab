@@ -152,12 +152,20 @@ class MarkersView(TopView):
     # -- actions ----------------------------------------------------------
 
     def _navigate(self, delta: int) -> bool:
+        from ..hotkeys import just_jumped_to
         from ..interface import format_time
         markers = self._markers()
         if not markers:
             self.interface.notice("No markers")
             return True
-        row = self._selected_row() + delta
+        row = self._selected_row()
+        if delta < 0 and row < len(markers) and self.interface.controller.is_playing:
+            # (up from the marker just chosen, as Shift+Tab: the playback
+            # may have reached the next one already)
+            jumped = just_jumped_to(self.interface)
+            if jumped in markers:
+                row = markers.index(jumped)
+        row += delta
         if row < 0:
             self.interface.notice("Already at top")
             return True

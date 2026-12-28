@@ -142,12 +142,12 @@ class HelpMode(Mode):
                 page.blank()
                 page.line(f'  {category}:', style='class:category')
                 for key_display, help_text in grouped[category]:
-                    if len(key_display) < 18:
-                        page.line(f'    {key_display:<18} {help_text}')
+                    if len(key_display) < 20:
+                        page.line(f'    {key_display:<20} {help_text}')
                     else:
                         # (keys too long for the column: the action under them)
                         page.line(f'    {key_display}')
-                        page.line(f'    {"":<18} {help_text}')
+                        page.line(f'    {"":<20} {help_text}')
             page.blank()
         page.line('=' * 70)
         page.line('Every action is also in the : list: with its key, or by its name (:rename).', style='class:info')

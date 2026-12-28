@@ -1,0 +1,99 @@
+.TH MIXLAB\-CONSOLE\-KEYS 1 2026-12-28 "MixLab 1.4.1" "User Commands"
+.\" No hyphenation, no justification: easier on a braille display
+.nh
+.ds AD l
+.ad l
+.SH NAME
+mixlab\-console\-keys \- make Shift and Ctrl work with the arrows on the Linux console
+.SH SYNOPSIS
+.B sudo mixlab\-console\-keys
+.RB [ \-\-strings ]
+.br
+.B sudo mixlab\-console\-keys \-\-restore
+.br
+.B mixlab\-console\-keys \-\-show
+.SH DESCRIPTION
+On the Linux text console, before Linux 7.1, an arrow key sends the same
+thing with Shift or Ctrl as without.
+In
+.BR mixlab (1),
+the keys that change the speed (Ctrl with the arrows), go to another view
+(Shift+Left and Shift+Right) or change a value by larger or smaller steps
+(Shift and Ctrl with Up and Down) then act as plain arrows.
+.PP
+.B mixlab\-console\-keys
+changes the keymap of the console so that these keys work.
+They then send the standard sequences, those of
+.BR xterm (1)
+and most terminal windows.
+Nothing in them is specific to MixLab: other programs that know these
+sequences, such as text editors, benefit too.
+It does the same for Insert, Delete, Home, End, PageUp and PageDown, and
+makes Shift+Tab a key of its own.
+From Linux 7.1 on, the arrows need nothing, and it only changes these other
+keys.
+.PP
+Terminal windows already send these keys properly, so this command is only for
+the text console.
+When you use
+.BR mixlab (1)
+on another computer through
+.BR ssh (1),
+what matters is the computer whose keyboard you use: if you type on its text
+console, run this command there.
+.PP
+Only keys that do nothing of their own with Shift, Ctrl or Alt are changed:
+Shift+PageUp and Shift+PageDown still scroll the console, and Alt+Left and
+Alt+Right still go to another console.
+.PP
+The change applies to all the consoles, until the computer restarts or another
+keymap is loaded.
+Changing the keymap requires root.
+.SH OPTIONS
+.TP
+.B \-\-restore
+Put the keymap back as it was.
+.TP
+.B \-\-show
+Show what the keys send now, and change nothing.
+Run it from a console, or as root.
+.TP
+.B \-\-strings
+On Linux 7.1 or later, use the method of the older kernels.
+.TP
+.BR \-h ", " \-\-help
+List the options.
+.SH FILES
+.TP
+.I /run/console\-csi\-keys.json
+What was changed, for
+.BR \-\-restore .
+.SH EXAMPLES
+To change the keys each time the computer starts, on a system that uses
+.BR systemd (1),
+create the file
+.I /etc/systemd/system/mixlab\-console\-keys.service
+with these lines:
+.PP
+.nf
+[Unit]
+Description=Shift and Ctrl with the arrows on the console
+After=systemd\-vconsole\-setup.service console\-setup.service
+ConditionPathExists=/dev/tty0
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/mixlab\-console\-keys
+
+[Install]
+WantedBy=multi\-user.target
+.fi
+.PP
+Then run:
+.PP
+.nf
+sudo systemctl enable \-\-now mixlab\-console\-keys.service
+.fi
+.SH SEE ALSO
+.BR mixlab (1),
+.BR loadkeys (1)

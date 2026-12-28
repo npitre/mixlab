@@ -4,12 +4,11 @@
 
 # The source tarball the packages are built from: dist/mixlab-VERSION.tar.gz
 # (make dist).  What is committed (git archive of HEAD: uncommitted
-# changes are left out, and said), plus the engine's Rust crates
-# vendored in mixengine/vendor, with a cargo configuration that takes
-# them from there: the tarball builds offline (`make CARGO="cargo
-# --frozen"`), as distributions' build systems do.
+# changes are left out, and said), plus the engine's Rust crates when
+# `make crates` put them in mixengine/vendor: the tarball then builds
+# without a network.
 #
-# The same commit gives the same tarball: files in name order, owned by
+# The same commit (and crates or not) gives the same tarball: files in name order, owned by
 # root, dated as the commit.
 #
 #   tools/make-dist.sh            # dist/mixlab-VERSION.tar.gz
@@ -33,37 +32,21 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git archive --format=tar --prefix="$name/" HEAD | tar -x -C "$work"
 
-# The crates, as Cargo.lock pins them
-# (cargo's messages only if it fails: its hint about a configuration is
-# what follows)
-if ! (cd "$work/$name/mixengine" && $CARGO vendor --locked --versioned-dirs vendor \
-          >/dev/null 2>"$work/vendor.log"); then
-    cat "$work/vendor.log" >&2
-    exit 1
+with="without the Rust crates: make crates first puts them in"
+if [ -e mixengine/vendor/config.toml ]; then
+    cp -r mixengine/vendor "$work/$name/mixengine/vendor"
+    # (every crate of the committed Cargo.lock, whatever the platform)
+    if ! (cd "$work/$name/mixengine" && $CARGO --config vendor/config.toml tree --frozen \
+              -e all --target all >/dev/null 2>"$work/tree.log"); then
+        cat "$work/tree.log" >&2
+        echo "The crates in mixengine/vendor are not those of the committed Cargo.lock: make crates" >&2
+        exit 1
+    fi
+    with="with the Rust crates"
 fi
-# Cargo 1.75 (Ubuntu 24.04's, the baseline) reads every vendored
-# manifest, even of crates for other platforms (from the crates.io index
-# it does not): one of the 2024 edition stops it.  Pin an older version
-# of that crate in Cargo.lock (cargo update -p CRATE --precise VERSION).
-newer=$(grep -l '^edition = "2024"' "$work/$name"/mixengine/vendor/*/Cargo.toml || true)
-if [ -n "$newer" ]; then
-    echo "Crates of the 2024 edition, which cargo 1.75 cannot read:" >&2
-    for m in $newer; do echo "  $(basename "$(dirname "$m")")" >&2; done
-    exit 1
-fi
-mkdir -p "$work/$name/.cargo"
-cat > "$work/$name/.cargo/config.toml" <<'EOF'
-# The engine's crates, vendored (tools/make-dist.sh): no network needed
-# (paths are from this directory's parent: the source tree's top)
-[source.crates-io]
-replace-with = "vendored-sources"
-
-[source.vendored-sources]
-directory = "mixengine/vendor"
-EOF
 
 stamp=$(git log -1 --format=%ct HEAD)
 tar -C "$work" --sort=name --mtime="@$stamp" --owner=0 --group=0 --numeric-owner \
     -cf - "$name" | gzip -9n > "$out/$name.tar.gz.new"
 mv -f "$out/$name.tar.gz.new" "$out/$name.tar.gz"
-echo "$out/$name.tar.gz ($(du -h "$out/$name.tar.gz" | cut -f1))"
+echo "$out/$name.tar.gz ($(du -h "$out/$name.tar.gz" | cut -f1), $with)"

@@ -41,7 +41,7 @@ def test_every_key_action_is_in_the_command_list():
     assert actions["New marker here"] == ("\\", "\\")
     assert actions["The track's screen: its details, meter, effects"] == ("Enter", "enter")
     assert actions["Previous view (tracks, markers, scenes, devices)"] == ("Left or Shift+Left", "left")
-    assert actions["Forward 8 s"] == ("End", "end")
+    assert actions["Forward 8 s"] == ("End or Shift+B", "end")
     assert actions["Mute/unmute current track"] == ("m", "m")
     assert actions["Volume up (+1 dB)"] == ("= or +", "=")
     # Filtering matches words of the description or the key
@@ -51,7 +51,7 @@ def test_every_key_action_is_in_the_command_list():
     mode.key_actions = key_actions(interface)
     interface.command_registry = type("R", (), {"get_filtered_commands": lambda self, t: []})()
     assert mode._get_commands("mute") == [("Mute/unmute current track [m]", KEY_PREFIX + "m")]
-    assert ("Back 1 minute [PageUp]", KEY_PREFIX + "pageup") in mode._get_commands("minute")
+    assert ("Back 1 minute [PageUp or Shift+H]", KEY_PREFIX + "pageup") in mode._get_commands("minute")
 
 
 def test_key_sequences():
@@ -386,7 +386,7 @@ def test_seeking_keys_leave_the_cursor_where_it_is(project_dir):
             if mode:
                 manager.replace_mode(mode)
             ui._seen_seq = ui._status_seq
-            for key in ('end', 'delete', 'pagedown', 'insert', 'home', 'pageup'):
+            for key in ('end', 'delete', 'pagedown', 'insert', 'home', 'pageup', *'BVNFGH'):
                 manager.process_key(key)
                 assert ui.status_message.startswith("Seeked to ")
                 assert ui._status_seq == ui._seen_seq
@@ -669,3 +669,27 @@ def test_solo_and_the_probe_replace_each_other(project_dir):
         assert ui.status_message == "Probe off: the mix again"
     finally:
         ui.controller.disconnect()
+
+
+def test_the_letters_do_what_the_six_keys_do_wherever_these_move():
+    from mixlab.hotkeys import GlobalHotkeyHandler
+    from mixlab.keyboard import TIME_LETTERS
+    from mixlab.modes.export import LISTENING_KEYS
+    from mixlab.modes.takes import TakesMode
+    from mixlab.modes.tuning import LoopTuning
+    for moves in (GlobalHotkeyHandler.SEEKS, LoopTuning.MOVES, TakesMode.MOVES):
+        assert len(moves) == 12
+        for letter, key in TIME_LETTERS.items():
+            assert moves[letter] == moves[key]
+    assert set(TIME_LETTERS) <= set(LISTENING_KEYS)
+
+
+def test_no_screen_takes_a_time_letter_for_something_else():
+    import re
+    from pathlib import Path
+
+    import mixlab
+    from mixlab.keyboard import TIME_LETTERS
+    for path in Path(mixlab.__file__).parent.rglob("*.py"):
+        taken = set(re.findall(r"KeyBinding\('(\w)'", path.read_text(encoding="utf-8")))
+        assert not taken & set(TIME_LETTERS), path

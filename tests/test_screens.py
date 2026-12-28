@@ -548,6 +548,10 @@ def test_a_tracks_offset_is_saved_typed_tuned_and_undone(project_dir):
         manager.process_key('delete')
         manager.process_key('insert')
         assert track.offset == pytest.approx(1.501)
+        manager.process_key('N')                    # (as PageDown, PageUp)
+        assert track.offset == pytest.approx(1.601)
+        manager.process_key('H')
+        assert track.offset == pytest.approx(1.501)
         manager.process_key('escape')
         assert track.offset == 1.5 and manager.current_mode is screen
         manager.process_key('f')

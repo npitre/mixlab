@@ -20,6 +20,7 @@ COMMANDS = {
     "mixlab.1": [sys.executable, str(ROOT / "mixlab.py"), "--help"],
     "mixlab-ctl.1": [sys.executable, str(ROOT / "tools" / "mixlab-ctl"), "--help"],
     "mixlab-check-plugins.1": None,    # (no --help: its options are -j and WORDs)
+    "mixlab-console-keys.1": [sys.executable, str(ROOT / "tools" / "mixlab-console-keys"), "--help"],
     "nama2mixlab.1": [sys.executable, str(ROOT / "tools" / "nama2mixlab"), "--help"],
     "mixlab2nama.1": [sys.executable, str(ROOT / "tools" / "mixlab2nama"), "--help"],
 }
@@ -51,6 +52,6 @@ def test_the_page_names_every_option(name):
 
 def test_every_installed_command_has_a_page():
     makefile = (ROOT / "Makefile").read_text()
-    pages = re.search(r"^MAN_PAGES = (.*)$", makefile, re.M).group(1).split()
+    pages = re.search(r"^MAN_PAGES = ((?:.*\\\n)*.*)$", makefile, re.M).group(1).replace("\\", "").split()
     assert sorted(pages) == sorted(COMMANDS)
     assert sorted(p.name for p in (ROOT / "man").iterdir()) == sorted(COMMANDS)

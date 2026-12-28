@@ -58,10 +58,12 @@ these lessons show how they work together.
     stroke of the kick, the music under a voice.
 21. [Playing with oscillators](21-oscillators.md): tones, a vibrato, a
     tremolo and a turning organ.
+22. [Removing a small glitch](22-small-glitch.md): find the tracks that
+    make it together, and lower them for an instant.
 
 ## Safety and help
 
-22. [When things go wrong](22-trouble.md): stop everything, undo,
+23. [When things go wrong](23-trouble.md): stop everything, undo,
     recover.
-23. [Mixing with an assistant](23-assistant.md): let an AI assistant
+24. [Mixing with an assistant](24-assistant.md): let an AI assistant
     work in your session.

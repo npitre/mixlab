@@ -970,11 +970,13 @@ def _xruns_more(n: int, seconds: float, why: Optional[str]) -> str:
 class MixEngineController:
     """Plays and exports a project with the mixengine module.
 
-    on_tick(): called about 10 times a second while playing (from the
+    on_tick(): called about 8 times a second while playing (from the
     ticker thread).  on_event(kind): when the engine stopped or turned by
     itself (ENDED, EXHAUSTED, FORWARD; from the ticker thread)."""
 
-    TICK = 0.1
+    # Seconds (not 0.1: the hundredths of the position shown would then stay
+    # nearly the same from one time to the next)
+    TICK = 0.125
 
     def __init__(self, output: Optional[str] = None,
                  on_tick: Optional[Callable[[], None]] = None,

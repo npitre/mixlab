@@ -100,13 +100,32 @@ def test_an_effect_added_is_removed_by_undo_and_back_by_redo(ui):
     assert ui.controller.engine.param_value(i, len(track.effects) - 1, 0, 0.0) == pytest.approx(0.5)
 
 
-def test_mute_and_solo_are_not_undone(ui):
+def test_a_mute_is_undone_a_solo_is_not(ui):
+    ctl, (a, b) = ui.controller, ui.project.tracks[:2]
     ui.select_track(0)
-    press(ui, '=')
-    press(ui, 'm')                        # mute: not a step
-    assert len(ui.history.steps) == 1
-    ui.undo()
-    assert gain(ui)[2]._base_value == 0.0 and ui.project.tracks[0].mute
+    press(ui, '=', 'm')
+    ui.select_track(1)
+    press(ui, 'm', 's')                   # the solo: not a step
+    assert [s.say for s in ui.history.steps[1:]] == ["Tone A muted", "Tone B muted"]
+    press(ui, 'c-z')
+    assert ui.status_message == "Undone: Tone B muted"
+    assert a.mute and not b.mute and b.solo
+    assert ctl._mutes()[:2] == [True, False]
+    press(ui, 'c-z')
+    assert not a.mute and gain(ui)[2]._base_value == 1.0
+    press(ui, 'c-y', 'c-y')
+    assert a.mute and b.mute and b.solo and ctl._mutes()[:2] == [True, True]
+    # Unmuted later (not at once, which is no change at all)
+    ui.history.seal()
+    press(ui, 's')
+    ui.select_track(0)
+    press(ui, 'm')
+    assert ui.history.steps[-1].say == "Tone A unmuted"
+    # Muting a soloed track removes its solo: undone, it is heard, not soloed
+    press(ui, 's', 'm')
+    assert a.mute and not a.solo
+    history.go_to(ui, 0)
+    assert not a.mute and not a.solo and not ui.project.dirty
 
 
 def test_undoing_back_to_what_was_saved_clears_the_unsaved_mark(ui):
@@ -333,7 +352,6 @@ def test_a_muted_track_deleted_comes_back_muted(ui):
     track = project.tracks[1]
     ui.controller.toggle_mute(track)
     ui.after_key()
-    assert ui.history.steps == []
     project.remove_track(track)
     ui.controller.remove_track(track)
     ui.after_key()
@@ -461,7 +479,7 @@ def test_a_track_given_a_deleted_ones_id_is_another_track_going_back(ui, project
     from mixlab.project import Track
     project = ui.project
     b = project.tracks[1]
-    ui.controller.toggle_mute(b)          # (muted: not a step, kept)
+    ui.controller.toggle_mute(b)
     ui.after_key()
     project.remove_track(b)
     ui.controller.remove_track(b)
@@ -473,11 +491,11 @@ def test_a_track_given_a_deleted_ones_id_is_another_track_going_back(ui, project
     ui.after_key()
     assert c.track_id == b.track_id
     assert ui.history.steps[-1].say == "track Tone C added"
-    history.go_to(ui, 0)
+    history.go_to(ui, 1)
     back = project.tracks[1]
     assert back is not c and c.name == "Tone C"
     assert back.name == "Tone B" and back.mute
-    history.go_to(ui, 2)
+    history.go_to(ui, 3)
     assert project.tracks[1] is not back and back.name == "Tone B"
     assert project.tracks[1].name == "Tone C" and not project.tracks[1].mute
 

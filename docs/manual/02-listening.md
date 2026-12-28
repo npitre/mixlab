@@ -48,6 +48,19 @@ the keyboard:
 They work playing or paused, and playing goes on from the new place.  The
 header shows the new time.
 
+Many laptops do not have these six keys, or hide them behind an Fn key.  Six
+letters do the same with Shift, and they are arranged in the same way:
+
+|              | 1 second | 8 seconds | 1 minute |
+|--------------|:--------:|:---------:|:--------:|
+| **Backward** | Shift+F  |  Shift+G  | Shift+H  |
+| **Forward**  | Shift+V  |  Shift+B  | Shift+N  |
+
+F is the key with a small bump, under the left index finger.  These letters
+work wherever this manual gives the six keys to move in time or to tune
+something by ear.  They do not replace Home, End, PageUp and PageDown in
+lists, in the help, in the log or while you type.
+
 **`g`** asks where to go, and lists the markers:
 
 - Type a time.  It has a colon or a decimal point: `2:10` is 2 minutes
@@ -202,6 +215,9 @@ They work everywhere, unless noted.
 | Insert / Delete | Back / forward by 1 second |
 | Home / End | Back / forward by 8 seconds |
 | PageUp / PageDown | Back / forward by 1 minute |
+| Shift+F / Shift+V | The same as Insert / Delete |
+| Shift+G / Shift+B | The same as Home / End |
+| Shift+H / Shift+N | The same as PageUp / PageDown |
 | g | Go to a marker or to a time |
 | r | Repeat what was just heard, or stop repeating |
 | , / . | Repeat a shorter / longer passage |

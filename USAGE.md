@@ -37,6 +37,7 @@ the project.  The last one says what just happened.
 | Insert / Delete | Back / forward by 1 second |
 | Home / End | Back / forward by 8 seconds |
 | PageUp / PageDown | Back / forward by 1 minute |
+| Shift+F, G, H / Shift+V, B, N | The same as those six keys, for laptop keyboards |
 | = / - | Volume of the current track up / down |
 | m / s | Mute / solo the current track |
 | a | In the list of tracks: add one.  On a track's screen: add an effect |

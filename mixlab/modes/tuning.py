@@ -7,6 +7,7 @@ change so that it is heard at once (marker positions, a track's offset)"""
 from typing import List
 
 from .base import Mode, KeyBinding
+from ..keyboard import with_letters
 
 
 class LoopTuning(Mode):
@@ -16,8 +17,8 @@ class LoopTuning(Mode):
     time keys (MOVES: Insert/Delete 1 ms, Home/End 10 ms, PageUp/PageDown
     100 ms) and calls _restart_loop afterwards."""
 
-    MOVES = {'insert': -0.001, 'delete': +0.001, 'home': -0.01, 'end': +0.01,
-             'pageup': -0.1, 'pagedown': +0.1}
+    MOVES = with_letters({'insert': -0.001, 'delete': +0.001, 'home': -0.01, 'end': +0.01,
+                          'pageup': -0.1, 'pagedown': +0.1})
     LENGTHS = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0]
     ORDER = ['before', 'across', 'after']
     # What the loop is placed around, as its placements say it

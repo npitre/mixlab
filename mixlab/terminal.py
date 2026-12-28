@@ -11,7 +11,7 @@ needs, and decoded some keys wrongly).  Three parts:
   "c-up" (Ctrl), "s-up" (Shift), "c-s-up", "a-x" (Alt), "c-z", "f5"...
   It knows xterm's sequences (and those of terminals like it) and the
   Linux console's, including the modified editing keys in the tilde
-  form, ESC [ N ; M ~, that tools/console-csi-keys.py gives the console.
+  form, ESC [ N ; M ~, that mixlab-console-keys gives the console.
   Alt+key arrives as Escape then the key: a lone Escape is only known
   as one once nothing follows it for ESCAPE_DELAY seconds.
 

@@ -132,6 +132,7 @@ def test_markers_view_follows_the_position(project_dir):
 
     class Controller:
         current_position = 0.0
+        is_playing = False
 
         def get_length(self):
             return 6.0
@@ -173,6 +174,47 @@ def test_markers_view_follows_the_position(project_dir):
     assert view._selected() is end
     view.handle_key('up')
     assert ui.controller.current_position == 4.0
+
+
+def test_up_goes_back_across_close_markers_while_playing(project_dir):
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.marker import MarkersView
+
+    class Controller:
+        current_position = 0.0
+        is_playing = True
+
+        def get_length(self):
+            return 6.0
+
+        def seek(self, position):
+            self.current_position = position
+
+    project = load(project_dir)                # markers at 0, 2 and 4 s
+    ui = StubInterface(project)
+    ctl = ui.controller = Controller()
+    ui.last_marker_jump, ui.last_marker_jump_time = None, 0.0
+    ui.current_marker = lambda: MixLabInterface.current_marker(ui)
+    ui._jump_to_marker = lambda m: MixLabInterface._jump_to_marker(ui, m)
+    view = MarkersView(ui)
+    project.add_marker("Glitch", 3.0)
+    project.add_marker("Glitch end", 3.06)
+    ctl.current_position = 3.5
+    view.handle_key('up')
+    assert ctl.current_position == 3.0
+    ctl.current_position = 3.2                 # past Glitch end already
+    assert view._selected().name == "Glitch end"
+    view.handle_key('up')
+    assert ctl.current_position == 2.0
+    # Later than 2 s after, or paused: from the marker selected
+    view.handle_key('down')
+    ctl.current_position = 5.1
+    view.handle_key('up')
+    assert ctl.current_position == 3.06
+    view.handle_key('up')
+    ctl.current_position, ctl.is_playing = 3.2, False
+    view.handle_key('up')
+    assert ctl.current_position == 3.0
 
 
 def test_tab_follows_markers_at_the_same_time_across_renumbering(project_dir):

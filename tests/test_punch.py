@@ -363,10 +363,15 @@ def peak(ui, name, at=1.2):
     """A track's level heard in the passage"""
     ctl = ui.controller
     wait_for(lambda: ctl.current_position >= at)
-    ctl.peaks()                         # (from here on)
-    time.sleep(0.15)
-    assert ctl.current_position < 1.59
-    return next(v for t, v in ctl.peaks().items() if t.name == name)
+    # (reading a level resets it: the screen's meters do not, meanwhile)
+    tick, ctl.on_tick = ctl.on_tick, None
+    try:
+        ctl.peaks()                     # (from here on)
+        time.sleep(0.15)
+        assert ctl.current_position < 1.59
+        return next(v for t, v in ctl.peaks().items() if t.name == name)
+    finally:
+        ctl.on_tick = tick
 
 
 def test_no_old_sound_by_a_piece_s_own_send(ui):

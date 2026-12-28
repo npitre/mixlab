@@ -16,7 +16,9 @@ from .project import UNTITLED, Project, Track, Marker, new_take
 from .services import ParameterService
 from .engine import MixEngineController
 from .widgets import VUMeter
+from .keyboard import arrows_lack_modifiers
 from .mode_manager import ModeManager
+from .recovery import state_dir
 from .modes.track import TracksView
 from .modes.top import speed_text
 
@@ -30,6 +32,24 @@ def format_time(seconds: float) -> str:
     minutes = int(seconds // 60)
     secs = seconds % 60
     return f"{minutes}:{secs:06.3f}"
+
+
+def warn_about_console_keys():
+    """Once for each user: on a console where Shift and Ctrl with the
+    arrows do nothing, what makes them work"""
+    if not arrows_lack_modifiers():
+        return
+    said = state_dir() / "console-keys-said"
+    try:
+        if said.exists():
+            return
+        said.parent.mkdir(parents=True, exist_ok=True)
+        said.touch()
+    except OSError:
+        pass
+    get_logger().warning("This console does not report Shift and Ctrl with the arrows: "
+                         "\"sudo mixlab-console-keys\" makes them work (said once; the "
+                         "manual's chapter 11, Usual troubles, has more)")
 
 
 class MixLabInterface:
@@ -1828,6 +1848,7 @@ class MixLabInterface:
         welcome), where a braille display shows it"""
         self._status_forced = True
         self.capture_stderr()
+        warn_about_console_keys()
         saved_stderr, self._saved_stderr = self._saved_stderr, None
         try:
             self.terminal.run(self.on_key, self._render, self._on_error)

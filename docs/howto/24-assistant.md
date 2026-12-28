@@ -1,4 +1,4 @@
-# Lesson 23: Mixing with an assistant
+# Lesson 24: Mixing with an assistant
 
 An AI assistant that can run commands on your computer, such as Claude
 Code, can work in your MixLab session while you do: you ask in plain

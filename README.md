@@ -90,8 +90,9 @@ be learned by heart:
 - `?` lists the keys of the screen you are in.
 - `:` lists every action and command; type a few letters to find one.
 - Space plays and pauses. The six keys above the arrows (Insert, Home,
-  Page Up, Delete, End, Page Down) move back and forward in time. The
-  arrows move through the lists and screens.
+  Page Up, Delete, End, Page Down) move back and forward in time
+  (key substitutes exist for laptop keyboards). The arrows move through
+  the lists and screens.
 
 The cursor always sits on what just changed, so a screen reader or a
 braille display reads the right thing.
@@ -167,8 +168,10 @@ On other distributions, install the same libraries' development
 packages, and Python's modules from the distribution too, or with
 `pip install -r requirements.txt`.
 
-`make` builds the audio engine. You can then try MixLab right away from
-its source directory, without installing it:
+`make` builds the audio engine. If something it needs is missing, it stops
+and says what to do (`make checks` lists all it needs, and builds nothing). You can
+then try MixLab right away from its source directory, without installing
+it:
 
 ```bash
 ./mixlab.py
@@ -189,13 +192,13 @@ To install it as a package instead, `make rpm` (Fedora) or `make deb`
 (Ubuntu, Debian, Raspberry Pi OS) builds one in `dist/`, and `sudo dnf
 install dist/mixlab-*.rpm` or `sudo apt install ./dist/mixlab_*.deb`
 installs it.  This needs the packaging tools: `rpm-build` on Fedora,
-`dpkg-dev` and `debhelper` on the others.  On Gentoo, `make gpkg` builds
+`dpkg-dev`, `debhelper` and `dh-python` on the others.  On Gentoo, `make gpkg` builds
 one, and says how to install it.
 
 After updating MixLab, run `make` again, then `make install` as before
 (with `sudo` for an install in /usr/local). `make uninstall` removes the
-installed MixLab. `make clean` deletes the build files, and the demos'
-audio if you downloaded it.
+installed MixLab. `make clean` deletes the build files, and the Rust
+libraries and demos' audio you downloaded.
 
 Plugins are not required, but highly recommended: without them, MixLab
 has only its built-in effects. See

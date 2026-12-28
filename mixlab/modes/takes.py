@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .. import pieces
+from ..keyboard import with_letters
 from ..interface import format_time
 from ..project import Track
 from ..screen import Page
@@ -170,8 +171,8 @@ class TakesMode(Mode):
     # One step for undo, as it is left (MixLabInterface.after_key)
     one_step = True
 
-    MOVES = {'insert': -1.0, 'delete': +1.0, 'home': -8.0, 'end': +8.0,
-             'pageup': -60.0, 'pagedown': +60.0}
+    MOVES = with_letters({'insert': -1.0, 'delete': +1.0, 'home': -8.0, 'end': +8.0,
+                          'pageup': -60.0, 'pagedown': +60.0})
     # Seconds heard before the passage and after it
     AROUND = [0.0, 0.5, 1.0, 2.0, 4.0, 8.0]
     # The global keys that work here: they only change how it is heard

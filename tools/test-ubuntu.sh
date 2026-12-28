@@ -51,7 +51,7 @@ fi
 # builds
 git ls-files -z -co --exclude-standard | tar --null -T - -c | \
     podman run --rm -i -v mixlab-ubuntu-cargo:/root/.cargo/registry "$IMAGE" \
-               bash -c 'mkdir /src && tar -x -C /src && cd /src && make && make test &&
+               bash -c 'mkdir /src && tar -x -C /src && cd /src && make crates && make && make test &&
                         make install PREFIX=/opt/mixlab && /opt/mixlab/bin/mixlab --help >/dev/null &&
                         /opt/mixlab/bin/mixlab-ctl --help >/dev/null &&
                         python3 -c "import sys; sys.path.insert(0, \"/opt/mixlab/lib/mixlab\")

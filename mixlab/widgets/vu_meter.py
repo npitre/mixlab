@@ -24,11 +24,11 @@ class VUMeter:
     """VU Meter with peak hold, smooth display, and caching
 
     Maintains a rolling history of peak values for smoother display.
-    With a 200ms refresh rate, keeping 10 samples provides a 2-second peak hold time.
+    Updated 8 times a second (MixEngineController.TICK), 8 samples hold a peak for 1 second.
     Caches formatted display to avoid recomputation.
     """
 
-    def __init__(self, history_size: int = 10):
+    def __init__(self, history_size: int = 8):
         """history_size: the recent peaks kept (the dB shown is their highest)"""
         self.history: deque = deque(maxlen=history_size)
         self.current_track_idx: Optional[int] = None

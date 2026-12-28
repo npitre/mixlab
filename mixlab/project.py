@@ -2018,8 +2018,8 @@ def _take_uid(obj, data):
 
 
 # What an object keeps that its file does not hold: the selection in it,
-# and the listening states (undo does not change them)
-_KEPT = {'Track': ('current_effect_idx', 'mute', 'solo'),
+# and the solo (undo does not change them)
+_KEPT = {'Track': ('current_effect_idx', 'solo'),
          'Effect': ('current_param_idx',)}
 
 

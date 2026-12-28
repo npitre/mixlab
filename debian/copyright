@@ -6,13 +6,9 @@ Source: https://github.com/npitre/mixlab
 Files: *
 Copyright: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
 License: GPL-3+
-
-Files: mixengine/vendor/*
-Copyright: The authors of each crate (see its Cargo.toml)
-License: MIT or Apache-2.0, and others
- The source tarball (make dist) holds the Rust crates the engine is
- built with, each with its own license, in its Cargo.toml and license
- files.  Those linked into the engine, and so in this package, are
+Comment:
+ The engine is built with Rust crates, which the source does not hold.
+ Those linked into the engine, and so in this package, are
  libc, once_cell, pyo3, pyo3-ffi and unindent (MIT or Apache-2.0, at
  your option) and memoffset (MIT).  The others are used only to build
  it.  The engine also holds parts of Rust's standard library and of

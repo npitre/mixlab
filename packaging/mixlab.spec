@@ -1,10 +1,15 @@
-# Fedora's package of MixLab, built from the tarball of make dist (its
-# Rust crates vendored in: built offline).  make rpm builds it; by hand:
-#   make dist
-#   rpmbuild -bb packaging/mixlab.spec --define "_sourcedir $PWD/dist"
+# Fedora's package of MixLab, built from a release's sources on GitHub with
+# the Rust crates Fedora packages.
+#
+# --with cratesio: with the crates of crates.io instead, at the versions of
+# Cargo.lock.  make rpm does it; by hand:
+#   make crates dist
+#   rpmbuild -bb packaging/mixlab.spec --with cratesio \
+#       --define "_sourcedir $PWD/dist"
+%bcond cratesio 0
 
 Name:           mixlab
-Version:        1.4
+Version:        1.4.1
 Release:        1%{?dist}
 Summary:        Accessible digital audio workstation for the terminal
 
@@ -12,11 +17,15 @@ Summary:        Accessible digital audio workstation for the terminal
 # once_cell, pyo3, pyo3-ffi, unindent (MIT OR Apache-2.0)
 License:        GPL-3.0-or-later AND MIT AND (MIT OR Apache-2.0) AND Unicode-3.0
 URL:            https://github.com/npitre/mixlab
-Source0:        mixlab-%{version}.tar.gz
+Source0:        %{url}/archive/v%{version}/mixlab-%{version}.tar.gz
 
 BuildRequires:  make
+%if %{with cratesio}
 BuildRequires:  cargo >= 1.75
 BuildRequires:  rust >= 1.75
+%else
+BuildRequires:  cargo-rpm-macros >= 24
+%endif
 BuildRequires:  gcc
 BuildRequires:  clang-devel
 BuildRequires:  pkgconf-pkg-config
@@ -27,10 +36,12 @@ BuildRequires:  rubberband-devel
 BuildRequires:  pipewire-devel
 BuildRequires:  dbus-devel
 BuildRequires:  python3
-# (%check runs mixlab --version, which reads PyYAML's module)
+BuildRequires:  python3-rpm-macros
+# (%%check runs mixlab --version, which reads PyYAML's module)
 BuildRequires:  python3-pyyaml
 
-Requires:       python3
+# (the engine works with the Python it was built for only)
+Requires:       python(abi) = %{python3_version}
 Requires:       python3-pyyaml
 Requires:       python3-soundfile
 Requires:       python3-numpy
@@ -62,11 +73,23 @@ plays through PipeWire.
 
 %prep
 %autosetup
+%if %{without cratesio}
+%cargo_prep
+# (the versions are Fedora's)
+rm mixengine/Cargo.lock
+
+%generate_buildrequires
+cd mixengine
+%cargo_generate_buildrequires -f python
+%endif
 
 %build
-# (cargo's own files in the build tree, not in a home directory)
-export CARGO_HOME=$PWD/.cargo-home
-%make_build CARGO="cargo --frozen"
+%if %{with cratesio}
+%make_build
+%else
+# (as %%cargo_build does: without the crates of the tests)
+%make_build CARGO="%{__cargo} -Z avoid-dev-deps"
+%endif
 
 %install
 make install PREFIX=%{_prefix} DESTDIR=%{buildroot}
@@ -79,6 +102,7 @@ python3 mixlab.py --version
 %{_bindir}/mixlab
 %{_bindir}/mixlab-ctl
 %{_bindir}/mixlab-check-plugins
+%{_bindir}/mixlab-console-keys
 %{_bindir}/nama2mixlab
 %{_bindir}/mixlab2nama
 %{_prefix}/lib/mixlab/
@@ -86,10 +110,14 @@ python3 mixlab.py --version
 %{_mandir}/man1/mixlab.1*
 %{_mandir}/man1/mixlab-ctl.1*
 %{_mandir}/man1/mixlab-check-plugins.1*
+%{_mandir}/man1/mixlab-console-keys.1*
 %{_mandir}/man1/nama2mixlab.1*
 %{_mandir}/man1/mixlab2nama.1*
 
 %changelog
+* Mon Dec 28 2026 Nicolas Pitre <nico@fluxnic.net> - 1.4.1-1
+- MixLab 1.4.1: see CHANGES.md
+
 * Sun Dec 27 2026 Nicolas Pitre <nico@fluxnic.net> - 1.4-1
 - MixLab 1.4: see CHANGES.md
 

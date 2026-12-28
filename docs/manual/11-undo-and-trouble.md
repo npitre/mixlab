@@ -14,8 +14,8 @@ in your session.
 - [Remote control](#remote-control)
 
 To learn by doing, see the lessons on
-[when things go wrong](../howto/22-trouble.md) and
-[mixing with an assistant](../howto/23-assistant.md).
+[when things go wrong](../howto/23-trouble.md) and
+[mixing with an assistant](../howto/24-assistant.md).
 
 ## Undo and redo
 
@@ -24,13 +24,13 @@ line says what it was: "Undone: Bass: Volume/Gain 10.2 dB -> 12.2 dB".  You
 can undo while playing.
 
 Every change to the project can be undone: values, effects, markers,
-automation, scenes, links, tracks, cuts and takes.
+automation, scenes, links, tracks, mutes, cuts and takes.
 
 - **Several changes in a row to the same value count as one.**  Press `=` five
   times, and one Ctrl+Z undoes them all.  A pause of 5 seconds, another
   change or a save starts a new one.
 - **What only changes the way you listen is not undone**: the position, the
-  speed, a repeat, solo.  Mute is not undone either.
+  speed, a repeat, solo.
 - **While you adjust a value or type**, finish first with Enter or ESC.
 - **While you record**, undo is refused: stop the take first.
 - **A value put back where it was** is not a change.
@@ -162,6 +162,23 @@ Start PipeWire to hear them.
 you have already, change its [offset](03-tracks-buses-outputs.md#the-offset).
 
 **A microphone howls.**  Press Ctrl+Space, then use headphones.
+
+**Shift or Ctrl does nothing with the arrows.**  This happens on a Linux text
+console, outside of any window, when the kernel is older than 7.1: `uname -r`
+gives its version.  The speed keys, Shift+Left and Shift+Right between the
+views, and the larger and smaller steps of a value then act as plain arrows.
+MixLab says so in its log, the first time.  Type this in the shell:
+
+```
+sudo mixlab-console-keys
+```
+
+Over ssh, run it on the computer whose keyboard you use.
+
+The keys then work on every console until the computer restarts.  They send
+the same standard sequences as in most terminal windows, so other programs can
+use them too.  `man mixlab-console-keys` shows how to do it at each start, and
+how to put the keys back as they were.
 
 **The screen is garbled.**  Another program wrote on it.  Press Ctrl+L.
 
