@@ -1,4 +1,4 @@
-# Lesson 20: Making room for a sound
+# Lesson 21: Making room for a sound
 
 When two sounds play at once, one can hide the other: the guitars cover
 the words, the bass covers the kick.  You could lower the guitars for
@@ -79,10 +79,10 @@ This needs a voice recorded apart from the music.  The Lead vocal of
 this song would not do: the band played in the same room, and its
 microphone hears the drums as loud as the voice.  The music would stay
 down all the time.  Your own voice, recorded with headphones on as in
-[lesson 15](15-overdubs.md), has nothing else in it.
+[lesson 16](16-overdubs.md), has nothing else in it.
 
 If your concert has the voice twice, as in
-[lesson 18](18-two-versions.md), duck with the cleaned-up track.
+[lesson 19](19-two-versions.md), duck with the cleaned-up track.
 
 ## Only in some places
 
@@ -106,4 +106,4 @@ a depth of 0: set it to say how far the value goes, up or down.
 - A kick needs a quick movement, a voice a slow one.
 - `:envelope-send` moves any other value the same way.
 
-Next: [Lesson 21: Playing with oscillators](21-oscillators.md).
+Next: [Lesson 22: Playing with oscillators](22-oscillators.md).

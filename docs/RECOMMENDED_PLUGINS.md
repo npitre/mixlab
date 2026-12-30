@@ -217,7 +217,7 @@ parameters, on or off.
 Settings in a live show: the corrector on each singer's track with
 Correction at 0, switched on with the song's scale for a few seconds at
 a time where a note goes off (see the lesson
-[Fixing a few seconds](howto/19-fixing.md)); in one passage, gentler,
+[Fixing a few seconds](howto/20-fixing.md)); in one passage, gentler,
 Correction 0.5 and Filter 0.4.  A second one, renamed "Pitch shift",
 kept at Correction 0 and moved by its Offset only: +0.25 semitones for
 a song where a singer was a little flat.

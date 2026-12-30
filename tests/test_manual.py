@@ -95,7 +95,7 @@ def test_the_reference_has_every_key_of_every_screen():
 
 def test_every_screen_with_keys_is_in_the_reference():
     known = {c for classes in SCREENS.values() for c in classes}
-    known |= {"help.HelpMode", "marker.QuickKeyMode",
+    known |= {"help.HelpMode", "marker.QuickKeyMode", "marker.MarkerKeyMode",
               "export.ExportMode"}             # (said where they are opened)
     missing = []
     for path in (ROOT / "mixlab" / "modes").glob("*.py"):
@@ -117,3 +117,16 @@ def test_the_reference_has_every_key_that_works_everywhere():
 def test_the_reference_has_every_command():
     real = {f":{name}" for name in CommandRegistry(None).commands}
     assert sections()["Commands"] == real
+
+
+def test_the_reference_has_every_key_of_the_list_of_places():
+    """(a list, with the text field's keys: asked from the screen itself)"""
+    from types import SimpleNamespace as Fake
+    from mixlab.widgets.place import PlaceListener
+    ctl = Fake(current_position=1.0, is_playing=False, is_reversing=False, repeating=None, get_length=lambda: 9.0)
+    screen = PlaceListener(Fake(controller=ctl, project=Fake(markers=[]), last_marker_jump=None,
+                                last_marker_jump_time=0.0), "The start", None, None)
+    real = {format_key(b.key) for b in screen.get_key_bindings()
+            if b.category != "Internal" and (len(b.key) > 1 and b.key not in ("<printable>", "c-i")
+                                             or b.key == " ")}
+    assert sections()["Choosing a place by ear"] == real

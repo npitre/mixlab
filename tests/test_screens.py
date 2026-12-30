@@ -515,6 +515,9 @@ def test_a_tracks_offset_is_saved_typed_tuned_and_undone(project_dir):
     from helpers import details
     assert parse_offset("0.25") == 0.25 and parse_offset("-12 ms") == -0.012
     assert parse_offset("+1.5s") == 1.5 and parse_offset("soon") is None
+    assert parse_offset("44:06.5") == 2646.5 and parse_offset("-1:30") == -90
+    assert parse_offset("1:02:03") == 3723 and parse_offset("--1:30") is None
+    assert parse_offset("1:") is None and parse_offset("25:00:00") is None
     assert file_details(str(project_dir / "a.wav")) == "WAV, 24-bit, 48000 Hz, mono, 0:06.000"
     ui = MixLabInterface(output="none")
     try:
@@ -655,10 +658,12 @@ def test_the_export_screen_sets_the_projects_export_and_it_is_saved(project_dir)
             manager.process_key('enter')
             selector = manager.current_mode
             assert isinstance(selector, GenericSelector)
-            selector.on_select_callback(value)
+            for key in value:
+                manager.process_key(key)
+            manager.process_key('enter')
             assert manager.current_mode is screen
-        choose("start", "1")
-        choose("end", "2")
+        for row, number in (("start", 1), ("end", 2)):
+            choose(row, str(number))
         choose("format", "wav")
         choose("bits", "16")
         assert screen.rows() == ["start", "end", "format", "rate", "bits", "dither", "file", "export"]
@@ -694,6 +699,49 @@ def test_the_export_screen_sets_the_projects_export_and_it_is_saved(project_dir)
         assert again.export.start is None and again.export.end.number == 1
         # A project never exported has no export section
         assert 'export' not in Project.load(project_dir / "test.mixlab").to_data()['project']
+    finally:
+        ui.controller.disconnect()
+
+
+def test_the_export_screen_says_that_its_file_exists(project_dir):
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.export import ExportSettingsMode
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        manager = ui.mode_manager
+        screen = ExportSettingsMode(ui)
+        manager.push_mode(screen)
+        note = "this file exists, and will be overwritten"
+
+        def below():
+            """The line under the File line"""
+            lines = shown(screen)[0]
+            return lines[next(i for i, l in enumerate(lines) if "File: " in l) + 1].strip()
+        assert below() == "" and "exists" not in ui.status_message
+        (project_dir / "test.flac").write_bytes(b"")
+        assert below() == f"({note})"
+        # Said when the screen opens, on its line, and when the name is typed
+        screen.on_enter()
+        assert ui.status_message.startswith(f"Export: test.flac ({note}) - ")
+        manager.process_key('up')
+        assert ui.status_message == f"File: test.flac ({note}) - Enter types its name"
+
+        def name(text):
+            manager.process_key('enter')
+            manager.process_key('c-u')
+            for c in text:
+                manager.process_key(c)
+            manager.process_key('enter')
+        name("other")
+        assert ui.status_message == "File: other.flac" and below() == ""
+        name("test")
+        assert ui.status_message == f"File: test.flac - {note}"
+        # A track's own file: the export would be refused
+        ui.project.export.format = "wav"
+        name("a")
+        assert ui.status_message == "File: a.wav - a track plays this file: choose another name"
+        assert below() == "(a track plays this file: choose another name)"
     finally:
         ui.controller.disconnect()
 

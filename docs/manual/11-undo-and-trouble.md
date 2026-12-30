@@ -14,8 +14,8 @@ in your session.
 - [Remote control](#remote-control)
 
 To learn by doing, see the lessons on
-[when things go wrong](../howto/23-trouble.md) and
-[mixing with an assistant](../howto/24-assistant.md).
+[when things go wrong](../howto/24-trouble.md) and
+[mixing with an assistant](../howto/25-assistant.md).
 
 ## Undo and redo
 

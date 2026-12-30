@@ -243,6 +243,23 @@ class ExportSettingsMode(Mode):
         except ValueError:
             return str(path)
 
+    def _file_note(self) -> str:
+        """What there is to know of the file's name: a file has it already"""
+        path = self.interface.export_path()
+        try:
+            if not path.is_file():
+                return ""
+        except OSError as e:        # (before Python 3.14: a folder it may not read, a long name)
+            return f"cannot be written: {e.strerror}"
+        resolve = self.interface.controller._resolve_file
+        for track in self.interface.project.all_tracks():
+            try:
+                if track.file and path.samefile(resolve(track)):
+                    return "a track plays this file: choose another name"
+            except OSError:         # (a track's file missing)
+                continue
+        return "this file exists, and will be overwritten"
+
     # ------------------------------------------------------------------
 
     def get_key_bindings(self) -> List[KeyBinding]:
@@ -264,13 +281,16 @@ class ExportSettingsMode(Mode):
             self.interface.notice("Already at top" if delta < 0 else "Already at bottom")
             return True
         self.selected = rows[i + delta]
-        self.interface.status_message = (f"{self.describe(self.selected)} - "
+        note = self._file_note() if self.selected == "file" else ""
+        self.interface.status_message = (f"{self.describe(self.selected)}"
+                                         f"{f' ({note})' if note else ''} - "
                                          f"{self.HINTS[self.selected]}")
         return True
 
     def _changed(self, row: str):
         self.interface.project.dirty = True
-        self.interface.status_message = self.describe(row)
+        note = self._file_note() if row in ("file", "format") else ""
+        self.interface.status_message = self.describe(row) + (f" - {note}" if note else "")
         if self.selected not in self.rows():
             self.selected = row if row in self.rows() else "export"
 
@@ -333,23 +353,11 @@ class ExportSettingsMode(Mode):
 
     def _list(self, title, items, current, chosen):
         """A list to choose from (the current choice selected and said)"""
-        from ..widgets.selector import GenericSelector
-        manager = self.interface.mode_manager
-        items = [(d + (" (current)" if v == current else ""), v) for d, v in items]
-
-        def select(value):
-            manager.pop_mode()
-            chosen(value)
-
-        def cancel():
-            manager.pop_mode()
-            self.interface.status_message = "Unchanged"
-
-        manager.push_mode(GenericSelector(
-            interface=self.interface, title=title,
-            get_items=lambda text: [(d, v) for d, v in items
-                                    if all(w in d.lower() for w in text.lower().split())],
-            on_select=select, on_cancel=cancel, prompt="Selection filter: ", selected=current))
+        from ..widgets.selector import choose
+        choose(self.interface, title,
+               [(d + (" (current)" if v == current else ""), v) for d, v in items],
+               chosen, "Unchanged",
+               selected=next((i for i, (_, v) in enumerate(items) if v == current), None))
         return True
 
     def _choose(self, row, title, items, current, apply) -> bool:
@@ -360,12 +368,14 @@ class ExportSettingsMode(Mode):
 
     def _choose_place(self, row: str) -> bool:
         """The start or the end: a marker, a time, or the project's own"""
-        from ..widgets.place import PlaceSelector
+        from ..widgets.place import PlaceListener
         ui, s = self.interface, self.settings
-        at = clock(0.0 if row == "start" else ui.controller.get_length())
+        length = ui.controller.get_length()
+        at = clock(0.0 if row == "start" else length)
 
         def done(place):
-            setattr(s, row, place)
+            # (undone meanwhile, by remote control: these settings are others)
+            setattr(self.settings, row, place)
             start, end = self._range()
             self._changed(row)
             if end <= start:
@@ -374,11 +384,12 @@ class ExportSettingsMode(Mode):
         def cancelled():
             ui.status_message = "Unchanged"
         # (a marker 0 at the start: the project's start, already there)
-        ui.mode_manager.push_mode(PlaceSelector(
+        ui.mode_manager.push_mode(PlaceListener(
             ui, f"The export's {row}", done, cancelled, current=getattr(s, row),
-            own=f"The {row} of the project, at {at}",
-            markers=[m for m in ui.project.markers if m.number != 0 or m.time != 0.0
-                     or m is getattr(s, row)]))
+            own=f"The {row} of the project, at {at}", own_end=row == "end", beyond=True,
+            after=self._range()[0] if row == "end" else None, mark_current=True,
+            markers=lambda: [m for m in ui.project.markers if m.number != 0 or m.time != 0.0
+                             or m is getattr(s, row)]))
         return True
 
     def _type_file(self) -> bool:
@@ -420,6 +431,10 @@ class ExportSettingsMode(Mode):
             if row == "end":
                 page.line(f"  Duration: {clock(end - start)}"
                           + ("  (the end must come after the start)" if end <= start else ""))
+            if row == "file":
+                note = self._file_note()
+                if note:
+                    page.line(f"        ({note})")
         page.blank()
         page.foot()
         page.line("Keys: Up/Down a line | Enter on a line: change it; on Export: export | "
@@ -427,5 +442,7 @@ class ExportSettingsMode(Mode):
         return page.view(wrap=True)
 
     def on_enter(self):
-        self.interface.status_message = (f"Export: {self._file_text()} - Up/Down a line, "
+        note = self._file_note()
+        self.interface.status_message = (f"Export: {self._file_text()}"
+                                         f"{f' ({note})' if note else ''} - Up/Down a line, "
                                          "Enter changes it or exports")

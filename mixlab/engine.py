@@ -269,24 +269,43 @@ PEAK_OVER_NEXT = 2.0
 REACH = 24000
 
 
+def _correlated(got, sound, lead: int, reach: int, whiten: bool = False):
+    """(first, c): how well what was recorded matches `sound` from each of
+    its frames first + k, those within `reach` of `lead`; None if nothing
+    was recorded, or nothing is there.  whiten: every frequency of what
+    was recorded counts the same."""
+    import numpy as np
+    got, sound = _one_channel(got), np.asarray(sound, dtype=np.float64)
+    if not len(got) or np.abs(got).max() == 0:
+        return None
+    size = 1 << int(np.ceil(np.log2(len(got) + len(sound))))
+    spectrum = np.fft.rfft(got, size)
+    if whiten:
+        spectrum /= np.abs(spectrum) + 1e-12
+        f = np.arange(len(spectrum)) / size     # (of the rate: 240 Hz to 12 kHz at 48 kHz)
+        spectrum[(f < 0.005) | (f > 0.25)] = 0
+    first, last = max(lead - reach, 0), min(lead + reach, len(sound) - 1)
+    if first > last:
+        return None
+    c = np.fft.irfft(np.fft.rfft(sound, size) * np.conj(spectrum), size)
+    return first, c[first:last + 1]
+
+
+def _one_channel(got):
+    import numpy as np
+    got = np.asarray(got, dtype=np.float64)
+    return got[:, 0] if got.ndim > 1 else got
+
+
 def find_offset(got, mix, lead: int, reach: int = REACH):
     """Where a recording of the mix lies in it: `got` should be mix[lead
     + j], it is mix[lead + j + shift]; the shift (frames, within `reach`
     either way), None if nothing matches"""
     import numpy as np
-    got = np.asarray(got, dtype=np.float64)
-    if got.ndim > 1:
-        got = got[:, 0]
-    if not len(got) or np.abs(got).max() == 0:
+    found = _correlated(got, mix, lead, reach)
+    if found is None:
         return None
-    mix = np.asarray(mix, dtype=np.float64)
-    n = len(got)
-    size = 1 << int(np.ceil(np.log2(n + len(mix))))
-    corr = np.fft.irfft(np.fft.rfft(mix, size) * np.conj(np.fft.rfft(got, size)), size)
-    first, last = max(lead - reach, 0), min(lead + reach, len(mix) - 1)
-    if first > last:
-        return None
-    c = corr[first:last + 1]
+    first, c = found
     # (either polarity: a path may invert it, a microphone often does)
     k = int(np.argmax(np.abs(c)))
     at = first + k
@@ -295,9 +314,10 @@ def find_offset(got, mix, lead: int, reach: int = REACH):
     # correlated 0.1 to 0.4 where a cable gives near 1, but its peak is
     # still tens of times the next; unrelated sound gives about 1.2), and
     # somewhat correlated, whatever the level it came back at
-    window = mix[at:at + n]
+    got = _one_channel(got)
+    window = np.asarray(mix, dtype=np.float64)[at:at + len(got)]
     energy = float(np.dot(got, got)) * float(np.dot(window, window))
-    if energy <= 0 or abs(corr[at]) < 0.05 * np.sqrt(energy):
+    if energy <= 0 or abs(c[k]) < 0.05 * np.sqrt(energy):
         return None
     others = np.abs(c)
     others[max(k - PEAK_WIDTH, 0):k + PEAK_WIDTH] = 0.0
@@ -317,22 +337,10 @@ def find_noise(got, noise, lead: int, reach: int = REACH):
     same (whitened), so that the room, the devices' own response and a
     louder output matter less.  `got` should be noise[lead + j]."""
     import numpy as np
-    got = np.asarray(got, dtype=np.float64)
-    if got.ndim > 1:
-        got = got[:, 0]
-    if not len(got) or np.abs(got).max() == 0:
+    found = _correlated(got, noise, lead, reach, whiten=True)
+    if found is None:
         return None
-    noise = np.asarray(noise, dtype=np.float64)
-    size = 1 << int(np.ceil(np.log2(len(got) + len(noise))))
-    spectrum = np.fft.rfft(got, size)
-    spectrum /= np.abs(spectrum) + 1e-12
-    f = np.arange(len(spectrum)) / size         # (of the rate: 240 Hz to 12 kHz at 48 kHz)
-    spectrum[(f < 0.005) | (f > 0.25)] = 0
-    corr = np.abs(np.fft.irfft(np.fft.rfft(noise, size) * np.conj(spectrum), size))
-    first, last = max(lead - reach, 0), min(lead + reach, len(noise) - 1)
-    if first > last:
-        return None
-    c = corr[first:last + 1]
+    first, c = found[0], np.abs(found[1])
     k = int(np.argmax(c))
     others = np.concatenate([c[:max(k - PEAK_WIDTH, 0)], c[k + PEAK_WIDTH:]])
     if not len(others) or c[k] < NOISE_PEAK * np.sqrt(np.mean(others ** 2)):
@@ -390,6 +398,20 @@ def measure_together(outputs: List[str], input: str, rate: int = 48000,
 
 def _together_once(levels: Dict[str, float], input: str, rate: int, progress):
     """({output: the shift it settled at}, those found but never settled)"""
+    shifts = _play_noises(levels, input, rate, find_noise, TOGETHER_PIECES, progress)
+    at = {o: settled(s, TOGETHER_PIECES) for o, s in shifts.items()}
+    return ({o: x for o, x in at.items() if x is not None},
+            [o for o, x in at.items()
+             if x is None and any(y is not None for y in shifts[o])])
+
+
+def _play_noises(levels: Dict[str, float], input: str, rate: int, find, pieces: int,
+                 progress) -> Dict[str, List[Optional[int]]]:
+    """A noise of its own played through each output, at its level (dB),
+    while the input is recorded, a piece at a time: where each was found
+    in each piece (`find`: find_offset, find_noise), until those heard are
+    settled over that many pieces.  progress(seconds, {output: its last
+    shift or None}) after each piece."""
     global last_heard_db
     import time as _time
     import numpy as np
@@ -411,13 +433,21 @@ def _together_once(levels: Dict[str, float], input: str, rate: int, progress):
         e = mixengine.Engine(rate, 64, 2.0, 2, 64)
         try:
             e.set_tracks(files, outputs=[None] + [("device", o) for o in outputs[1:]])
-            # (the input first, as in _measure_once)
-            e.start_input(input, one_clock(input, outputs))
+            # The input first, running before the output joins it, as a
+            # take has them (see MixEngineController._take_input): an
+            # output opened first and joined by the input plays later,
+            # by 28 ms on USB speakers, unseen in what PipeWire reports
+            # (on its own clock when a take would be: see _apart)
+            if input == "none":
+                e.start_input(None)
+            else:
+                e.start_input(input, one_clock(input, outputs))
             _time.sleep(INPUT_FIRST_SECONDS)
-            # (where the devices land in this start is followed, as when a
-            # project plays: only what stays at each start is measured)
-            cards = output_cards()
-            e.set_cards(cards.get(outputs[0]), cards)
+            if len(outputs) > 1:
+                # (where the devices land in this start is followed, as when
+                # a project plays: only what stays at each start is measured)
+                cards = output_cards()
+                e.set_cards(cards.get(outputs[0]), cards)
             e.start_output("mixlab-latency", outputs[0])
             e.play()
             _time.sleep(WAKE_SECONDS)
@@ -432,31 +462,30 @@ def _together_once(levels: Dict[str, float], input: str, rate: int, progress):
                 if len(got):
                     peak = max(peak, float(np.abs(got).max()))
                     last_heard_db = 20 * np.log10(peak) if peak > 0 else -float("inf")
+                # (the noise around where it should be: the whole of it
+                # would take seconds a piece)
                 lead = round(take["start"] * rate)
                 first = max(lead - REACH, 0)
                 for o in outputs:
-                    shifts[o].append(find_noise(got, noises[o][first:lead + len(got) + REACH],
-                                                lead - first))
+                    shifts[o].append(find(got, noises[o][first:lead + len(got) + REACH],
+                                          lead - first))
                 n = len(shifts[outputs[0]])
                 if progress is not None:
                     progress(n, {o: s[-1] for o, s in shifts.items()})
                 # (one never heard is not waited for)
                 heard = [o for o in outputs if any(x is not None for x in shifts[o])]
                 if (len(heard) == len(outputs) or n >= NOT_THERE_PIECES) \
-                        and all(settled(shifts[o], TOGETHER_PIECES) is not None for o in heard):
+                        and all(settled(shifts[o], pieces) is not None for o in heard):
                     break
             e.stop()
         finally:
             e.stop_input()
             e.stop_output()
-        at = {o: settled(s, TOGETHER_PIECES) for o, s in shifts.items()}
-        if take and None in at.values():
+        if take and any(settled(s, pieces) is None for s in shifts.values()):
             _keep_failed(work / "take.wav", max(levels.values()), dict(
                 outputs=dict(levels), input=input, rate=rate, shifts=shifts,
                 take={k: v for k, v in take.items() if k != "path"}))
-        return ({o: x for o, x in at.items() if x is not None},
-                [o for o, x in at.items()
-                 if x is None and any(y is not None for y in shifts[o])])
+    return shifts
 
 
 def measure_input_offset(output: Optional[str], input: str, rate: int = 48000,
@@ -580,71 +609,15 @@ def _keep_failed(take: Path, level_db: float, info: dict):
 def _measure_once(output, input, rate, level_db, progress=None):
     """(the shift it settled at or None, whether the noise was found at
     all): see measure_input_offset"""
-    global last_heard_db, last_drifting
-    import time as _time
-    import numpy as np
-    import soundfile as sf
-    from . import mixengine
-    last_heard_db, last_drifting = None, False
-    shifts: List[Optional[int]] = []
-    peak = 0.0
-    take = None
-    with _work_folder() as work:
-        noise = (np.random.default_rng(7).standard_normal(
-            int(rate * (WAKE_SECONDS + MAX_SECONDS + PIECE_SECONDS + 3)))
-            * 10 ** (level_db / 20) / 3).clip(-0.99, 0.99).astype(np.float32)
-        sf.write(str(work / "noise.wav"), noise, rate, subtype="FLOAT")
-        e = mixengine.Engine(rate, 64, 2.0, 2, 64)
-        try:
-            e.set_tracks([str(work / "noise.wav")])
-            # The input first, running before the output joins it, as a
-            # take has them (see MixEngineController._take_input): an
-            # output opened first and joined by the input plays later,
-            # by 28 ms on USB speakers, unseen in what PipeWire reports
-            # (on its own clock when a take would be: see _apart)
-            if input == "none":
-                e.start_input(None)
-            else:
-                e.start_input(input, one_clock(input, [output or ""]))
-            _time.sleep(INPUT_FIRST_SECONDS)
-            e.start_output("mixlab-latency", output or "")
-            e.play()
-            _time.sleep(WAKE_SECONDS)
-            began = _time.monotonic()
-            while _time.monotonic() - began < MAX_SECONDS:
-                e.record(str(work / "take.wav"), True)
-                _time.sleep(PIECE_SECONDS)
-                take = e.stop_recording()
-                if not take:
-                    break
-                got, _ = sf.read(str(take["path"]), dtype="float32")
-                if len(got):
-                    peak = max(peak, float(np.abs(got).max()))
-                    last_heard_db = 20 * np.log10(peak) if peak > 0 else -float("inf")
-                # (the noise around where it should be: the whole of it
-                # would take seconds a piece)
-                lead = round(take["start"] * rate)
-                first = max(lead - REACH, 0)
-                shifts.append(find_offset(got, noise[first:lead + len(got) + REACH],
-                                          lead - first))
-                if progress is not None:
-                    progress(len(shifts), shifts[-1])
-                offset = settled(shifts)
-                if offset is not None:
-                    return offset, True
-                if len(shifts) >= NOT_THERE_PIECES and all(x is None for x in shifts):
-                    break
-            e.stop()
-        finally:
-            e.stop_input()
-            e.stop_output()
-        found = any(x is not None for x in shifts)
-        last_drifting = found
-        if take:
-            _keep_failed(work / "take.wav", level_db, dict(
-                output=output, input=input, rate=rate, level_db=level_db,
-                shifts=shifts, take={k: v for k, v in take.items() if k != "path"}))
-        return None, found
+    global last_drifting
+    last_drifting = False
+    output = output or ""
+    shifts = _play_noises({output: level_db}, input, rate, find_offset, SETTLED_PIECES,
+                          progress and (lambda n, found: progress(n, found[output])))[output]
+    offset = settled(shifts)
+    found = any(x is not None for x in shifts)
+    last_drifting = found and offset is None
+    return offset, found
 
 
 def config_dir() -> Path:
@@ -1069,6 +1042,7 @@ class MixEngineController:
         self._given_ends: dict = {}
         # The passage repeated (r): (start, end), see repeat_play
         self._repeat: Optional[tuple] = None
+        self._repeat_backward = False
         # The limiter's gain reductions over the last second ((time, dB)),
         # and the engine's clip count when playback last started
         self._reductions: List = []
@@ -2218,7 +2192,10 @@ class MixEngineController:
             self._next_seek = None
             self.engine.seek(0.0)
         self._clips_base = self.engine.clips()
-        self.engine.play()
+        if self.repeats_backward:
+            self.engine.set_reverse(True)       # (it forgets, once paused)
+        else:
+            self.engine.play()
         self._started()
         return True
 
@@ -2277,6 +2254,7 @@ class MixEngineController:
     def set_forward(self):
         """Stopped: play forward at the next play (a stop leaves the
         direction as it was)"""
+        self._repeat_backward = False
         if self.engine is not None and self._has_tracks():
             self.engine.set_reverse(False)
             self._seen = self.engine.state()
@@ -2293,6 +2271,7 @@ class MixEngineController:
         reverse = not self.is_reversing
         if self.repeating:
             # (backward: rendered, to stay so when the mix changes)
+            self._repeat_backward = reverse
             self.engine.set_loop(*self._repeat, rendered=reverse, faded=not reverse)
             self._prime_loop()
         self.engine.set_reverse(reverse)
@@ -2398,6 +2377,12 @@ class MixEngineController:
         s = self._state()
         return self._repeat if s and s.looping else None
 
+    @property
+    def repeats_backward(self) -> bool:
+        """Whether the passage repeated plays backward, or will once it is
+        no longer paused"""
+        return bool(self.repeating and self._repeat_backward)
+
     def repeat_play(self, start: float, end: float, backward: bool = False,
                     play: bool = True, at: Optional[float] = None) -> Optional[tuple]:
         """Play [start, end) over and over, from its start (backward: from
@@ -2425,10 +2410,10 @@ class MixEngineController:
             short = min(0.05, span / 2)
             first = max(start + short, min(at, end)) if backward else max(start, min(at, end - short))
         self.engine.seek(first)
-        self.engine.set_reverse(backward)
+        self.engine.set_reverse(backward and play)      # (True plays)
         if play:
             self.engine.play()
-        self._repeat = (start, end)
+        self._repeat, self._repeat_backward = (start, end), backward
         self._prime_loop()
         self._started()
         return self._repeat

@@ -15,7 +15,7 @@ from mixlab.interface import MixLabInterface
 from mixlab.modes.takes import TakesMode, recorded_at, when_text
 from mixlab.project import Project, Track, new_take
 
-from helpers import SR, details, shown, wait_for
+from helpers import SR, details, enter, shown, wait_for
 
 
 @pytest.fixture
@@ -44,7 +44,7 @@ def ui(project_dir):
 def opened(ui) -> TakesMode:
     for k in ":comp":
         ui.mode_manager.process_key(k)
-    ui.mode_manager.process_key('enter')
+    enter(ui, 3)
     mode = ui.mode_manager.current_mode
     assert isinstance(mode, TakesMode), ui.status_message
     return mode

@@ -11,8 +11,8 @@ This chapter documents the ways one thing can move another:
   track.
 
 To learn by doing, see the lessons on [linking](../howto/10-linking.md),
-[ducking](../howto/20-ducking.md) and
-[oscillators](../howto/21-oscillators.md).
+[ducking](../howto/21-ducking.md) and
+[oscillators](../howto/22-oscillators.md).
 
 ## Linked parameters
 
@@ -68,13 +68,23 @@ say how they follow it.
 - **`d`** twice unlinks the selected one.  It keeps its values, and the others
   stay linked.
 
-### Linking two tracks
+### Linking whole tracks
 
 When one voice is on two tracks, all their effects should match.  In the
-tracks view, **`:link-track`** links the current track with another: every
+tracks view, **`:link-track`** links the current track with others: every
 parameter of the effects they have in common, in order, with the same
-value.  If any value differs, it asks once, for all of them, which track's
-to keep.
+value.  It lists the other tracks, each with a box: **Space** ticks the one
+selected, **`*`** ticks them all but the Master, and **Enter** links all those ticked (see
+[Choosing several in a list](01-screens-and-projects.md#choosing-several-in-a-list)).
+If any value differs, it asks once, for all of them, which track's to keep.
+
+The pieces of a track are not listed: link the track, and all its pieces are
+heard through it.
+
+The tracks already linked are ticked when the list opens.  Untick one to
+unlink it: it keeps its values.  If only some parameters are linked, such as
+a pan linked with Shift+L, the track is not ticked, and its row says how
+many are.  Tick it to link the others too.
 
 The Amplitude effect is left out, because it is what tells the two tracks
 apart: it chooses which of them is heard.  Parameters that are linked with
@@ -237,7 +247,7 @@ For simple ducking, `:duck` is easier, and needs no plugin.
 | Key or command | Where | Action |
 |----------------|-------|--------|
 | Shift+L | Everywhere | Link the parameter with another, or list those linked with it |
-| `:link-track` | Tracks view | Link the current track's parameters with another track's |
+| `:link-track` | Tracks view | Link the current track's parameters with those of other tracks |
 | `:duck` | Tracks view, a track's screen | Lower something else while this is heard |
 | `:envelope-send` | A track's screen | Move any parameter with the sound of this track |
 | `:send` | A track's screen | Send to a bus, or to a sidechain input |

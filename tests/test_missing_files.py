@@ -11,7 +11,7 @@ import soundfile as sf
 from mixlab import pieces, pieces_ui
 from mixlab.interface import MixLabInterface
 
-from helpers import details, shown
+from helpers import details, enter, shown
 
 
 @pytest.fixture
@@ -170,9 +170,10 @@ def test_what_is_said_and_offered(ui, gone, project_dir):
     assert ctl._solo_node() is None
     # :comp does not offer it
     ui.select_track(0)
-    ui.add_marker("End", 4.0)
+    ui.add_marker("Far", 4.0)
     ctl.seek(2.0)
     pieces_ui.comp_here(ui, ui.project.tracks[0])
+    enter(ui)
     mode = ui.mode_manager.current_mode
     if isinstance(mode, GenericSelector):
         assert not any("Tone B" in d for d, _ in mode.filtered_items)
@@ -180,10 +181,10 @@ def test_what_is_said_and_offered(ui, gone, project_dir):
     # Where the end is is not known
     ctl.seek(2.0)
     pieces_ui.copy_show(ui)
-    key("c-u")
+    enter(ui)
     for ch in ("e", "n", "d", "enter"):
         key(ch)
-    assert "copy to a marker" in ui.status_message and len(ui.project.tracks) == 2
+    assert "choose a marker or a time" in ui.status_message and len(ui.project.tracks) == 2
 
 
 def test_every_file_missing(ui, project_dir):

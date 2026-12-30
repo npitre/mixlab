@@ -18,7 +18,9 @@ scrolling (see MixLabInterface._follow_cursor for where it goes).
 Scrolling, as a terminal list does: a region keeps where it was
 scrolled to (Scroll, kept by the screen) and moves only as much as the
 cursor needs to stay in sight; it never shows empty rows below its end
-while it has rows above.  A region without a cursor stays where it was.
+while it has rows above.  Drawn for the first time, its cursor's row is in
+the middle, what is around it in sight.  A region without a cursor stays
+where it was.
 A region cut off says so: "↑ More" on its first row when rows are
 above, "↓ More" on its last when rows are below.
 
@@ -361,7 +363,8 @@ def render(view: View, width: int, height: int, scroll: Scroll
         up = down = False
         for _ in range(3):
             room = size - up - down
-            top = _scrolled(scroll.tops.get(k, 0), room, len(rows), at, through)
+            first = at[0] - room // 2 if at is not None else 0
+            top = _scrolled(scroll.tops.get(k, first), room, len(rows), at, through)
             cut = len(rows) > size and size >= 3
             if (up, down) == (cut and top > 0, cut and top + room < len(rows)):
                 break

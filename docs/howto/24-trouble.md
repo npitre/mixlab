@@ -1,4 +1,4 @@
-# Lesson 23: When things go wrong
+# Lesson 24: When things go wrong
 
 Mistakes happen, and so do crashes.  MixLab is made so that you lose
 as little as possible.  This lesson shows the ways back.
@@ -56,4 +56,4 @@ remedies.
 - Every save keeps the previous file; a crash keeps your changes.
 - `:log` says what went wrong.
 
-Next: [Lesson 24: Mixing with an assistant](24-assistant.md).
+Next: [Lesson 25: Mixing with an assistant](25-assistant.md).

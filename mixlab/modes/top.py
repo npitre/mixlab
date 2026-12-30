@@ -22,8 +22,8 @@ def speed_text(speed: float) -> str:
 def marker_binding(interface) -> KeyBinding:
     """The new marker key: a marker where the music is heard (the top
     views, a track's screen, its pieces)"""
-    from ..keyboard import key_above_enter
-    return KeyBinding(key_above_enter(), lambda k: new_marker(interface),
+    from ..keyboard import marker_key
+    return KeyBinding(marker_key(), lambda k: new_marker(interface),
                       "New marker here", "Markers")
 
 
@@ -48,8 +48,8 @@ class TopView(Mode):
     move; Shift+Left/Right do it from any screen), stopping at either end
     as a list does; Enter opens the
     selection (its view binds 'enter'), ESC comes back out; the new
-    marker key (keyboard.key_above_enter: < on a Canadian French console, \\ on
-    a US keyboard) drops a marker here."""
+    marker key (keyboard.marker_key: the one chosen, else the key above
+    Enter) drops a marker here."""
 
     def view_bindings(self) -> List[KeyBinding]:
         """The view's own keys"""

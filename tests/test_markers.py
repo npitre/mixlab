@@ -92,6 +92,30 @@ def test_marker_tune_moves_loops_and_reverts(project_dir):
     assert not controller.is_playing
 
 
+def test_markers_put_back_past_each_other(project_dir):
+    """The ends of a stretch both moved beyond where the other was: ESC
+    puts them back, whichever was moved first"""
+    from mixlab.layers import Stretch
+    from mixlab.modes.marker import MarkerTuneMode
+    for delta in (1.0, -1.0):
+        controller = FakeLoopController()
+        project = load(project_dir, controller)
+        ui = StubInterface(project)
+        ui.controller, ui.mode_manager = controller, FakeModeManager()
+        a, c = project.get_marker(1), project.get_marker(2)
+        project.move_marker(c, 2.5)
+        project.add_stretch(Stretch(a, c))
+        first, then = (c, a) if delta > 0 else (a, c)
+        mode = MarkerTuneMode(ui, first)
+        mode._move(delta)
+        mode._switch(-1 if delta > 0 else +1)
+        mode._move(delta)
+        assert (a.time, c.time) == (2.0 + delta, 2.5 + delta)
+        mode._finish(keep=False)
+        assert (a.time, c.time) == (2.0, 2.5)
+        assert controller.current_position == ui.last_marker_jump_time == then.time
+
+
 def test_marker_tune_loops_at_once_when_playing(project_dir):
     from mixlab.modes.marker import MarkerTuneMode
     controller = FakeLoopController()

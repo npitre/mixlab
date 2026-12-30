@@ -106,7 +106,7 @@ it backward:
 - `:tune-join` tunes where two pieces of a track meet ([lesson
   13](13-cutting.md)).
 - `:tune-show-join` tunes a cut or a copy of the whole song ([lesson
-  16](16-rearranging.md)).
+  17](17-rearranging.md)).
 
 ## What you learned
 

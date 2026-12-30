@@ -1,4 +1,4 @@
-# Lesson 21: Playing with oscillators
+# Lesson 22: Playing with oscillators
 
 An oscillator makes a sound of its own: a steady tone, like a tuning
 fork.  By itself it is a toy.  But a very slow one can also turn a knob
@@ -59,7 +59,7 @@ second it is far too low to be heard, but it can move a value.
 2. Set its freq to 5, then go back to the bus's effects with the Left
    arrow key.
 3. With the Oscillator selected, type `:envelope-send` and Enter.  This
-   is the effect of [lesson 20](20-ducking.md) that moves any value.
+   is the effect of [lesson 21](21-ducking.md) that moves any value.
    Choose Tone, then Oscillator, then freq.
 4. Press Enter on the new Envelope send.  Set **follows** to Wave: it
    then follows each wave up and down, instead of the loudness.
@@ -167,9 +167,9 @@ the verse, fast when the music lifts.  You can too, with what
 
 1. Set freq back to 0.8, and press `r` to stop repeating: the song plays
    on.
-2. Press Left to leave the Oscillator's parameters: the new marker key
-   does not work there.  Press that key where the organ should speed up.
-   Pause, and go to that marker.
+2. Press Left to leave the Oscillator's parameters: the [new marker
+   key](04-markers.md#the-new-marker-key) does not work there.  Press that key
+   where the organ should speed up.  Pause, and go to that marker.
 3. Press Enter on the Oscillator again.  On its freq, press Shift+A, then
    set it to 6.5.
 
@@ -216,4 +216,4 @@ eight times.
   make a sound go around: one moves the pan, the other the volume.
 - The Moves line chooses another value to move; check the depth then.
 
-Next: [Lesson 22: Removing a small glitch](22-small-glitch.md).
+Next: [Lesson 23: Removing a small glitch](23-small-glitch.md).

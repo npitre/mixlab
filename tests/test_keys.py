@@ -351,14 +351,95 @@ def test_the_key_above_enter_from_the_console_keymap(monkeypatch):
     def ioctl(fd, request, arg):
         assert request == keyboard.KDGKBENT
         table, code, _ = struct.unpack('BBH', arg)
-        value = {43: ord('<'), 26: 0x402}[code]     # cf: <; a dead key
+        # (cf: <; a dead key; ca: à as a character, a letter, in Unicode)
+        value = {43: ord('<'), 26: 0x402, 1: 0x0e0, 2: 0xbe0, 3: 0xf0e0}[code]
         return struct.pack('BBH', table, code, value)
     monkeypatch.setattr(fcntl, 'ioctl', ioctl)
     assert keyboard.console_char(43, fd=0) == '<'
     assert keyboard.console_char(26, fd=0) is None
+    assert [keyboard.console_char(code, fd=0) for code in (1, 2, 3)] == ['à'] * 3
     # '<' is a key like another (only '<numbers>' and the like are not)
     assert not is_special('<') and is_special('<numbers>')
     assert format_key('<') == '<'
+
+
+def test_the_new_marker_key_chosen(project_dir, monkeypatch):
+    """:set-marker-key: any key but those that are the same everywhere or
+    already used; saved, and in force in the screens open"""
+    from mixlab import keyboard
+    from mixlab.engine import config_dir
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.marker import MarkerKeyMode
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        manager, usual = ui.mode_manager, keyboard.key_above_enter()
+
+        def choose(*keys):
+            ui.command_registry.execute("set-marker-key")
+            for key in keys:
+                assert isinstance(manager.current_mode, MarkerKeyMode)
+                manager.process_key(key)
+
+        from mixlab.modes.command import CommandMode
+        CommandMode(ui)                             # (makes the registry)
+        choose()
+        assert f"now {usual}:" in ui.status_message
+        for key in (' ', 'enter', 'up', 's-left', 'insert', 'end', 'pageup', 'tab', 's-tab',
+                    'backspace', 'delete', 'c-z', 'f1', 'a', 'R', '5', *keyboard.USED):
+            manager.process_key(key)
+            assert isinstance(manager.current_mode, MarkerKeyMode), key
+            assert ui.status_message.endswith("press another key, or ESC"), key
+        manager.process_key('escape')
+        assert ui.status_message == "New marker key unchanged"
+        assert keyboard.marker_key() == usual
+        before = len(ui.project.markers)
+        choose('ù')
+        assert ui.status_message == "New marker key: ù (saved)"
+        manager.process_key(usual)                  # (no longer)
+        assert len(ui.project.markers) == before
+        ui.controller.seek(1.0)
+        manager.process_key('ù')
+        assert len(ui.project.markers) == before + 1
+        said = "".join(t for region in manager.current_mode.view().regions
+                       for line in region.lines for _, t in line)
+        assert "ù new marker" in said
+        # Read again at the next start; what cannot be is left aside
+        keyboard._chosen_marker_key.cache_clear()
+        assert keyboard.marker_key() == 'ù'
+        (config_dir() / "keys.yaml").write_text("new_marker: q\n")
+        keyboard._chosen_marker_key.cache_clear()
+        assert keyboard.marker_key() == usual
+        # The usual one chosen again: kept too, for a console where the key
+        # above Enter types something else
+        choose('#')
+        choose(usual)
+        assert keyboard.marker_key() == usual
+        monkeypatch.setattr(keyboard, "key_above_enter", lambda: "<")
+        keyboard._chosen_marker_key.cache_clear()
+        assert keyboard.marker_key() == usual
+    finally:
+        ui.controller.disconnect()
+
+
+def test_the_characters_used_are_not_offered_as_the_marker_key(project_dir):
+    """keyboard.USED: those bound where the new marker key works"""
+    from mixlab import keyboard
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.effect import EffectListMode
+    from mixlab.modes.piece_list import PieceListMode
+    from mixlab.modes.top import TopView
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        screens = [view(ui) for view in TopView.views()]
+        screens += [EffectListMode(ui, 0), PieceListMode(ui, ui.project.tracks[0]),
+                    ui.mode_manager.global_hotkeys]
+        keys = {b.key for screen in screens for b in screen.get_key_bindings()} | {'?'}
+        used = {k for k in keys if len(k) == 1 and not k.isalnum() and k != ' '}
+        assert used - {keyboard.marker_key()} == set(keyboard.USED)
+    finally:
+        ui.controller.disconnect()
 
 
 def test_enter_in_the_effect_list_opens_the_parameters(project_dir):

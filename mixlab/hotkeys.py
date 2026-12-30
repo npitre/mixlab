@@ -174,7 +174,7 @@ class GlobalHotkeyHandler:
         # made longer stays paused)
         repeating = controller.repeating
         passage = controller.repeat_play(start, end,
-                                         backward=bool(repeating and controller.is_reversing),
+                                         backward=controller.repeats_backward,
                                          play=not repeating or controller.is_playing)
         if passage is None:
             self.interface.notice(self.interface.controller.cannot_play())

@@ -63,10 +63,9 @@ refused too, but for reading and for `panic`.
 A passage of a track recorded again, in place, pass after pass
 (`mixlab/punch.py`):
 
-1. A marker where the passage starts and one where it ends, as for
-   `:comp`.
+1. A marker where the passage starts and one where it ends.
 2. The track selected, at the first marker, Shift+P.  The passage is the
-   one `:comp` would take: from the marker reached to the next.  The
+   one `:comp` offers at first: from the marker reached to the next.  The
    playback goes back 4 seconds (or to the project's start) and records
    from there.
 3. The old sound is heard up to the first marker, silence to the second,

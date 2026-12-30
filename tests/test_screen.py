@@ -82,6 +82,20 @@ def test_a_long_list_scrolls_only_as_much_as_the_cursor_needs():
     assert rows == ["↑ More", "  item 26", "  item 27", "  item 28", "> item 29"] and cursor == (4, 0)
 
 
+def test_a_list_opens_with_its_selected_row_in_the_middle():
+    def opened(count, selected, height=7):
+        rows, cursor = render(text_view(items(count, selected), (selected, 0)), 20, height, Scroll())
+        assert texts(rows)[cursor[0]] == f"> item {selected}"
+        return texts(rows)
+    assert opened(30, 20) == ["↑ More", "  item 18", "  item 19", "> item 20", "  item 21",
+                              "  item 22", "↓ More"]
+    # Near an end: no empty rows
+    assert opened(30, 1)[0] == "  item 0" and opened(30, 28)[-1] == "  item 29"
+    # It fits: all of it, from the top
+    for selected in range(7):
+        assert [r[2:] for r in opened(7, selected)] == [f"item {i}" for i in range(7)]
+
+
 def test_a_list_shortened_shows_no_empty_rows_below_its_end():
     scroll = Scroll()
     render(text_view(items(30, 29), (29, 0)), 20, 5, scroll)
@@ -211,7 +225,7 @@ def test_a_pages_head_and_foot_stay_while_its_list_scrolls():
     rows, cursor = render(page.view(), 30, 9, Scroll())
     rows = texts(rows)
     assert rows[:2] == ["Things (30)", "  # Name"] and rows[2] == "↑ More"
-    assert rows[cursor[0]] == "> item 20" and rows[cursor[0] + 1] == "↓ More"
+    assert rows[cursor[0]] == "> item 20" and rows[cursor[0] + 1] == "  item 21"
     # (the keys wrapped at the bottom)
     assert [r.rstrip() for r in rows[-2:]] == ["Enter opens it, d d deletes", "it, Left/Right the other views"]
     # A short list: the keys right under it

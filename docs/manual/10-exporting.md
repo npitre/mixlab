@@ -22,9 +22,10 @@ Enter on Export.
 
 - **Start** and **End**: the whole project at first.  Set them to export only
   a part: one song of a concert, for instance.  Type a marker's number, a part
-  of its name or a time, or choose a marker in the list, as with
-  [`g`](02-listening.md#moving-in-time).  If you move a marker, the export
-  follows it, but a time stays the same.  The duration is shown under them.
+  of its name or a time, or choose a place in the list, [by
+  ear](02-listening.md#choosing-a-place-by-ear).  If you move a marker, the
+  export follows it, but a time stays the same.  The duration is shown under
+  them.
 - **Format**: see [below](#which-format-to-choose).
 - **Sample rate**: that of the project at first, or another from 44.1 to
   192 kHz.  MP3 has 32, 44.1 and 48 kHz, and Opus only 48.
@@ -44,9 +45,9 @@ Enter on Export.
   elsewhere.  It is that of the project's file at first, and the extension
   follows the format.
 
-If a file of that name exists already, it is replaced once the export is
-complete.  MixLab refuses to replace a file that a track of the project
-plays.
+If a file of that name exists already, a note under the File line says so.  It
+is overwritten once the export is complete, and not if you cancel it.  MixLab
+refuses to overwrite a file that a track of the project plays.
 
 ## Which format to choose
 
@@ -85,7 +86,7 @@ Most reverbs make stereo.  To make a mono file from any mix, add
 effects.
 
 If the sound of a project has no end, such as that of an oscillator alone,
-set the export's End.
+set the export's End: type a time, which may be after the end of the project.
 
 ## While it exports, and after
 

@@ -36,6 +36,13 @@ class LinkMember:
         self.b = b
         # Its values when the group was last in step (see signature)
         self.seen = None
+        # The member for the other side of its join (pieces.note_joins)
+        self.pair = None
+
+    @property
+    def parameter(self):
+        """(as an automation or a stretch's value names it)"""
+        return self.param
 
     def to_group(self, value: float) -> float:
         return (value - self.b) / self.a
@@ -209,8 +216,33 @@ def sync(project, param, push: Callable) -> List[LinkMember]:
 def sync_all(project):
     """Bring every group in step (after changes not refreshed one by one:
     remote control's scripts); the caller rebuilds and sends"""
-    for group in list(project.links):
-        sync(project, group.members[0].param, lambda *_: None)
+    from .fades import LENGTH, is_fade
+    from .pieces import keep_cut
+    # (the pieces' fades first: their times follow their lengths, those
+    # changed, then those linked with them; as refresh does)
+    for track in project.file_tracks:
+        for effect in track.effects:
+            if is_fade(effect.effect_id):
+                keep_cut(project, track, effect)
+    # (the times, then the lengths: a time given with a new length has it
+    # counted in)
+    for group in sorted(project.links, key=lambda g: g.members[0].param.name == LENGTH):
+        length = group.members[0].param.name == LENGTH
+        sync(project, group.members[0].param,
+             lambda track, effect, param: keep_cut(project, track, effect) if length else None)
+
+
+def all_in_step(project):
+    """After a change made to every member of each group alike, each from
+    its own values (the show cut or copied: passages.py): they are
+    in step as they are.  Copied from one of them, a member kept at the end
+    of its range would give the others its own values, or be given other
+    ones than were heard.  Not the fades', which follow their times."""
+    from .fades import is_fade
+    prune(project)
+    for group in project.links:
+        if not is_fade(group.members[0].effect.effect_id):
+            mark_in_step(project, group)
 
 
 def automatable(effect, param) -> bool:
@@ -258,7 +290,17 @@ def link(project, here: Tuple, there: Tuple, a: float, b: float, keep_here: bool
         copy_values(project, source, m)
     mark_in_step(project, group)
     project.dirty = True
+    _note_joins(project, here[2])
     return group
+
+
+def _note_joins(project, param):
+    """A fade's time linked, or unlinked, by itself: which sides of a join
+    are linked now"""
+    from .fades import TIME
+    if param.name in TIME.values():
+        from .pieces import note_joins
+        note_joins(project)
 
 
 def relate(project, here, there, a: float, b: float):
@@ -277,6 +319,15 @@ def relate(project, here, there, a: float, b: float):
 def unlink(project, param) -> Optional[LinkGroup]:
     """Take a parameter out of its group (it keeps its values); returns
     the group it was in"""
+    group = take_out(project, param)
+    if group is not None:
+        _note_joins(project, param)
+    return group
+
+
+def take_out(project, param) -> Optional[LinkGroup]:
+    """The same, for a fade no longer where it was: the other side of its
+    join is to leave too (pieces.unlink_moved)"""
     group = group_of(project, param)
     if group is None:
         return None
@@ -324,17 +375,14 @@ def followers(project) -> frozenset:
 
 
 def to_data(project) -> list:
+    from .envelope_sends import to_dict
     prune(project)
     data = []
     skipped = followers(project)
     for group in project.links:
         members = []
         for k, m in enumerate(group.members):
-            entry = {'track_id': m.track.track_id, 'effect_id': m.effect.effect_id}
-            inst = m.track.instance_of(m.effect)
-            if inst is not None:
-                entry['instance'] = inst
-            entry['param'] = m.param.name
+            entry = to_dict(m)
             if (m.a, m.b) != (1.0, 0.0):
                 entry['a'], entry['b'] = m.a, m.b
             if k > 0 and m.param not in skipped:
@@ -347,20 +395,17 @@ def to_data(project) -> list:
 def from_data(project, data):
     """Load the groups (after the tracks and every value), giving the
     members their first one's values; unknown parameters are skipped"""
-    from .project import parameter_name
+    from .envelope_sends import from_dict
     project.links = []
     for entry in data or []:
         members, own = [], set()
         for md in (entry or {}).get('members') or []:
-            track = project.get_track_by_id(md.get('track_id'))
-            effect = track.get_effect(md.get('effect_id'), md.get('instance')) if track else None
-            param = effect.get_parameter(parameter_name(md.get('param'))) if effect else None
-            if param is None or any(m.param is param for m in members):
+            found = from_dict(project, md)
+            if found is None or any(m.param is found.param for m in members):
                 continue
-            members.append(LinkMember(track, effect, param, float(md.get('a', 1.0)),
-                                      float(md.get('b', 0.0))))
+            members.append(LinkMember(*found, float(md.get('a', 1.0)), float(md.get('b', 0.0))))
             if md.get('own'):
-                own.add(param)
+                own.add(found.param)
         if len(members) >= 2 and all(m.a != 0 for m in members):
             group = LinkGroup(members)
             project.links.append(group)
@@ -370,3 +415,5 @@ def from_data(project, data):
                 if m.param not in own:
                     copy_values(project, members[0], m)
             mark_in_step(project, group)
+    from .pieces import note_joins
+    note_joins(project)

@@ -14,9 +14,8 @@ the tracks again and says what it did; each is one step for undo.
 from pathlib import Path
 from typing import Optional
 
-from . import pieces
-from .project import Track
-from .fades import FADE_IN, FADE_OUT
+from . import links, pieces
+from .fades import FADE_IN, FADE_OUT, TIME
 from .interface import format_time
 
 
@@ -41,11 +40,19 @@ def _resolve(interface):
     return interface.controller._resolve_file
 
 
+def no_longer_linked(interface) -> str:
+    """After pieces changed: the linked joins which are no longer the same
+    taken out of their groups, and that said"""
+    left = pieces.unlink_moved(interface.project)
+    return f"; no longer linked: {', '.join(t.name for t in left)}" if left else ""
+
+
 def _done(interface, text: str):
     """After a change to pieces: the engine given the tracks again, the
     screens following their tracks (pieces added before them move them;
     the change may come after the screen's key, from a selector)"""
     interface.project.dirty = True
+    text += no_longer_linked(interface)
     interface.controller.reload_tracks()
     manager = interface.mode_manager
     manager.drop_gone(announce=False)
@@ -125,11 +132,27 @@ def trim_here(interface, track, end: bool) -> bool:
     target = _pieced(interface, track)
     if target is None:
         return True
+    kind = FADE_OUT if end else FADE_IN
+    heard = pieces.piece_at(interface.project, target, time, _resolve(interface))
+    effect = pieces.fade(heard, kind) if heard is not None else None
+    if effect is not None:
+        gone = pieces.none_left(interface.project, [effect],
+                                time - pieces.span(heard, _resolve(interface))[end],
+                                _resolve(interface), linked_only=True)
+        if gone is not None:
+            interface.notice(f"Nothing would be left of {gone.name}, linked with this one: "
+                             "unlink their joins first (:link-join)")
+            return True
     piece = pieces.trim(interface.project, target, time, _resolve(interface), end)
     if piece is None:
         interface.notice(f"{target.name}: nothing would be left of the piece at {format_time(time)}")
         return True
-    _done(interface, f"{piece.name} {'ends' if end else 'starts'} at {format_time(time)}")
+    # (the fades linked with the one moved: with it)
+    effect = pieces.fade(piece, kind)
+    links.sync(interface.project, effect.get_parameter(TIME[effect.effect_id]), lambda *_: None)
+    linked = pieces.linked_fades(interface.project, [effect])
+    also = f", linked {pieces.owners_text(interface.project, linked)} too" if linked else ""
+    _done(interface, f"{piece.name} {'ends' if end else 'starts'} at {format_time(time)}{also}")
     return True
 
 
@@ -170,63 +193,126 @@ def _passage(interface, marker=None):
     return marker.time, min(m.time for m in later)
 
 
-def splice_out(interface, track) -> bool:
-    """:splice-out: the passage from the current marker to the next taken
-    out of the track, what follows played earlier"""
-    passage = _passage(interface)
-    if passage is None:
+def _sound_end(interface) -> float:
+    """Where the last file played ends (0: none that can be read).  The
+    project's length is a second more with pieces: what is read beyond
+    their fades."""
+    resolve = _resolve(interface)
+    ends = [pieces.span(t, resolve)[1] for t in interface.project.file_tracks if t.file]
+    return max((e for e in ends if e != float("inf")), default=0.0)
+
+
+def _known_end(interface) -> float:
+    """The same, 0 if a file is missing: where the project ends is not
+    known"""
+    return 0.0 if interface.controller.tracks_missing() else _sound_end(interface)
+
+
+def choose_passage(interface, what: str, done) -> bool:
+    """A passage chosen by ear (widgets/place.py): where it starts, at first
+    the marker reached, then where it ends, at first the next marker.
+    done(start, end, listening), in seconds; listening.put_back() goes back
+    to where the playback was.  what: "cut", "play again"..."""
+    from .widgets.place import Listening, PlaceListener
+    ui, project = interface, interface.project
+    if project is None:
+        ui.notice("No project loaded")
         return True
-    start, end = passage
-    if _in_a_fade(interface, [owner(interface, track)], start, end):
-        return True
-    target = _pieced(interface, track)
-    if target is None:
-        return True
-    pieces.splice(interface.project, target, start, end, _resolve(interface))
-    _done(interface, f"{target.name}: {format_time(start)} to {format_time(end)} taken out, "
-                     f"what follows plays {end - start:.3f} s earlier")
+    length = _known_end(ui)
+    listening = Listening(ui)
+
+    def cancelled():
+        ui.status_message = "Cancelled: nothing changed"
+
+    def past_the_end(time):
+        if length and time >= length - pieces.SAME_CUT:
+            return f"The project ends at {format_time(length)}"
+
+    def started(place):
+        start = place.time
+        following = [m for m in project.markers if m.time > start + pieces.SAME_CUT]
+        own = f"The end of the project, at {format_time(length)}" if length else None
+        if not following and own is None:
+            listening.put_back()
+            ui.notice("Make a marker where the passage ends first")
+            return
+        ui.mode_manager.push_mode(PlaceListener(
+            ui, f"The end of the passage to {what}, from {format_time(start)}",
+            lambda end: done(start, length if end is None else end.time, listening), cancelled,
+            current=min(following, key=lambda m: (m.time, m.number), default=None),
+            after=start, own=own, own_end=True, end=length, listening=listening))
+
+    ui.mode_manager.push_mode(PlaceListener(
+        ui, f"The start of the passage to {what}", started, cancelled,
+        current=ui.current_marker(), refuse=past_the_end, listening=listening))
     return True
 
 
+def splice_out(interface, track) -> bool:
+    """:splice-out: a passage taken out of the track, what follows played
+    earlier"""
+    if owner(interface, track) is None:
+        return _pieced(interface, track) is None    # (said why)
+
+    def done(start, end, listening):
+        if interface.index_of_track(track) is None:
+            interface.notice("This track is gone")
+            return
+        if _in_a_fade(interface, [owner(interface, track)], start, end):
+            listening.put_back()
+            return
+        target = _pieced(interface, track)
+        pieces.splice(interface.project, target, start, end, _resolve(interface))
+        if listening.moved or listening.paused:
+            interface.controller.seek(start)
+        _done(interface, f"{target.name}: {format_time(start)} to {format_time(end)} taken out, "
+                         f"what follows plays {end - start:.3f} s earlier")
+    return choose_passage(interface, "take out", done)
+
+
 def cut_show(interface, track=None) -> bool:
-    """:cut-show: the passage from the current marker to the next taken
-    out of the whole show: of every track playing a file (each made of
-    pieces), the markers from the next one on earlier with it (the next
-    one then where the passage started, beside the one reached)"""
-    passage = _passage(interface)
-    if passage is None:
-        return True
-    start, end = passage
+    """:cut-show: a passage taken out of the whole show: of every track
+    playing a file (each made of pieces), the markers from its end on
+    earlier with it (one there then where the passage started, beside the
+    one there)"""
+    def done(start, end, listening):
+        if _in_a_fade(interface, interface.project.tracks, start, end):
+            listening.put_back()
+            return
+        _cut_show(interface, start, end)
+    return choose_passage(interface, "cut", done)
+
+
+def _cut_show(interface, start: float, end: float):
+    from . import passages
     project, resolve = interface.project, _resolve(interface)
-    if _in_a_fade(interface, project.tracks, start, end):
-        return True
-    # The stretches lying within the passage go with it (the markers they
-    # are between come together: nothing left for them to cover)
-    refresh = []
-    gone = [s for s in project.stretches if s.end is not None
-            and s.start.time >= start - 1e-6 and s.end.time <= end + 1e-6]
-    for stretch in gone:
-        refresh += project.remove_stretch(stretch)
+    ctl = interface.controller
+    position = ctl.current_position
+    to_end = 0.0 < _known_end(interface) <= end + pieces.SAME_CUT
     targets = _show_tracks(interface)
     for bus in targets:
         pieces.splice(project, bus, start, end, resolve)
     for track in _others(interface, targets):
         pieces.close_fades(track, start, end)
-    # The markers from the next one on: earlier, their automation with them
-    # (those at its end exactly where it started: a hair before, they would
-    # pass the marker there)
-    for marker in sorted((m for m in project.markers if m.time >= end - 1e-6),
-                         key=lambda m: m.time):
-        refresh += project.move_marker(marker, start if marker.time <= end + 1e-6
-                                       else marker.time - (end - start))
+    # The markers, the automation and the stretches
+    inside, gone, refresh = passages.cut(project, start, end, to_end)
+    links.all_in_step(project)
     interface.param_service.refresh_automations(refresh)
     fitted = pieces.fit_show_join(project, targets, start, resolve)
+    # (what was heard is still, or if it is gone, what follows)
+    if position > start:
+        ctl.seek(max(start, position - (end - start)))
     _done(interface, f"The show: {format_time(start)} to {format_time(end)} taken out of "
                      f"{len(targets)} tracks, what follows {end - start:.3f} s earlier"
-                     + (f", {len(gone)} stretch{'es' if len(gone) > 1 else ''} there with it"
-                        if gone else "")
+                     + _also(inside, gone, "there with it")
                      + _fitted_text(fitted))
-    return True
+
+
+def _also(markers: int, stretches: int, how: str) -> str:
+    """The markers and stretches of a passage, for the status line"""
+    also = [f"{n} {what}{'' if n == 1 else plural}" for n, what, plural in
+            ((markers, "marker", "s"), (stretches, "stretch", "es")) if n]
+    return f", {' and '.join(also)} {how}" if also else ""
 
 
 def _show_tracks(interface) -> list:
@@ -260,81 +346,76 @@ def _fitted_text(fitted: Optional[float]) -> str:
 
 
 def copy_show(interface, track=None) -> bool:
-    """:copy-show: the passage from the current marker to the next played
-    again at another marker (asked; "end": after everything), in every
-    track playing a file: what was from there on plays later, the markers
-    with it, a marker named after the passage's at the copy's start; both
-    joins fitted"""
-    passage = _passage(interface)
-    if passage is None:
-        return True
-    start, end = passage
+    """:copy-show: a passage played again at another place (chosen too, at
+    first right after it), in every track playing a file: what was from
+    there on plays later, the markers with it, a marker named after the
+    passage's at the copy's start, those inside copied with what they
+    automate; both joins fitted"""
+    from .project import Moment
+    from .widgets.place import PlaceListener
     project = interface.project
-    name = interface.current_marker().name
-    following = [m for m in project.markers if m.time > start]
-    initial = str(min(following, key=lambda m: m.time).number)
 
-    def parse(text):
-        text = text.strip().lower()
-        if text in ("end", "e"):
-            return "end", None
-        try:
-            marker = project.get_marker(int(text.lstrip("m")))
-        except ValueError:
-            return None, "A marker number, or end"
-        if marker is None:
-            return None, f"No marker {text}"
-        if start + 1e-6 < marker.time < end - 1e-6:
-            return None, "Not inside the passage copied"
-        return marker.time, None
+    def passage(start, end, listening):
+        reached = [m for m in project.markers if m.time <= start + pieces.SAME_CUT]
+        name = max(reached, key=lambda m: (m.time, m.number)).name
 
-    def done(text):
-        target = parse(text)[0]
-        if target == "end" and interface.controller.tracks_missing():
-            interface.notice("Where the end is is not known" + interface.missing_note()
-                             + ": copy to a marker")
-            return
-        if target == "end":
-            # (a file that cannot be read has no end known)
-            resolve = _resolve(interface)
-            ends = [pieces.span(t, resolve)[1] for t in project.file_tracks if t.file]
-            target = max((e for e in ends if e != float("inf")), default=None)
+        def inside(time):
+            if start + pieces.SAME_CUT < time < end - pieces.SAME_CUT:
+                return f"{format_time(time)} is inside the passage to play again"
+
+        def chosen(place):
+            target = place.time if place is not None else None
             if target is None:
-                interface.notice("No track's file can be read: where the end is is not known")
+                # (a passage may go on after the sound, to a marker there)
+                target = _sound_end(interface)
+                if not target:
+                    interface.notice("No track's file can be read: where the end is is not known")
+                    return
+                target = target if end < target else end
+            if _in_a_fade(interface, project.tracks, start, end, target):
+                listening.put_back()
                 return
-        if _in_a_fade(interface, project.tracks, start, end, target):
-            return
-        targets = _show_tracks(interface)
-        _copy_show_to(interface, targets, start, end, target, name)
+            _copy_show_to(interface, _show_tracks(interface), start, end, target, name)
 
-    interface.prompt_text(f"Copy {format_time(start)} to {format_time(end)} to marker "
-                          "(number, or end)", done, initial=initial, prompt="To: ",
-                          validate=lambda text: parse(text)[1], value=True)
-    return True
+        def cancelled():
+            interface.status_message = "Cancelled: nothing changed"
+        length = _known_end(interface)
+        length = max(length, end) if length else length
+        after_all = length and end >= length - pieces.SAME_CUT
+        here = min((m for m in project.markers if abs(m.time - end) <= pieces.SAME_CUT),
+                   key=lambda m: m.number, default=Moment(end))
+        interface.mode_manager.push_mode(PlaceListener(
+            interface, f"Where to play {format_time(start)} to {format_time(end)} again",
+            chosen, cancelled, current=None if after_all else here, refuse=inside,
+            own=f"After everything, at {format_time(length)}" if length else None,
+            own_end=True, end=length, listening=listening))
+    return choose_passage(interface, "play again", passage)
 
 
 def _copy_show_to(interface, targets: list, start: float, end: float, target: float,
                   name: str):
+    from . import passages
     project, resolve = interface.project, _resolve(interface)
     length = end - start
+    at_the_end = 0.0 < _known_end(interface) <= target + pieces.SAME_CUT
     for bus in targets:
         pieces.copy_passage(project, bus, start, end, target, resolve)
     for track in _others(interface, targets):
         pieces.open_fades(track, target, length)
-    # The markers from the target on: later, their automation with them
-    # (the latest first: none passes another; marker 0, the start, stays)
-    refresh = []
-    for marker in sorted((m for m in project.markers if m.time >= target - 1e-6 and m.number != 0),
-                         key=lambda m: -m.time):
-        refresh += project.move_marker(marker, marker.time + length)
+    # The markers from the target on: later, their automation with them;
+    # those of the passage copied (marker 0, the start, stays)
+    top, inside, stretches, refresh = passages.copy(project, start, end, target, name, resolve,
+                                                    at_the_end)
+    interface.last_marker_jump, interface.last_marker_jump_time = top, target
+    links.all_in_step(project)
     interface.param_service.refresh_automations(refresh)
-    interface.add_marker(f"{name} copy", target)
     fitted = [pieces.fit_show_join(project, targets, time, resolve)
               for time in (target, target + length)]
     text = "; ".join(_fitted_text(f)[2:].replace("the join", f"join {i + 1}")
                      for i, f in enumerate(fitted) if f)
     _done(interface, f"The show: {format_time(start)} to {format_time(end)} played again at "
                      f"{format_time(target)}, what follows {length:.3f} s later"
+                     + _also(inside, stretches, "copied with it")
                      + (f"; {text}" if text else ""))
     return True
 
@@ -350,30 +431,49 @@ def take_offset(interface, target, path: str) -> Optional[float]:
 
 
 def comp_here(interface, track) -> bool:
-    """:comp: the passage from the current marker to the next played from
-    another take, chosen by ear (modes/takes.py)"""
-    passage = _passage(interface)
-    if passage is None:
-        return True
-    target = owner(interface, track)
-    if target is None:
+    """:comp: a passage played from another take, chosen by ear
+    (modes/takes.py)"""
+    if owner(interface, track) is None:
         interface.notice("Only a track playing a file can be comped")
         return True
-    if _in_a_fade(interface, [target], *passage):
-        return True
-    from .modes.takes import TakesMode
-    TakesMode(interface, target, *passage).open()
-    return True
+
+    def done(start, end, listening):
+        target = owner(interface, track) if interface.index_of_track(track) is not None else None
+        if target is None:
+            interface.notice("This track is gone")
+            return
+        if _in_a_fade(interface, [target], start, end):
+            listening.put_back()
+            return
+        from .modes.takes import TakesMode
+        TakesMode(interface, target, start, end).open()
+    return choose_passage(interface, "play from another take", done)
 
 
-def _choose_take(interface, target, title: str, use, cancelled_text: str):
+def recording_folder(interface, target, time: float) -> Optional[str]:
+    """Where the file browser starts for a track: the folder of the
+    recording it plays at a time, or if none plays there, of its first
+    one; the project's folder if that one is gone"""
+    project, resolve = interface.project, _resolve(interface)
+    playing = target
+    if pieces.is_pieced(target):
+        playing = pieces.piece_at(project, target, time, resolve) \
+            or next(iter(pieces.pieces(project, target, resolve)), None)
+    folder = Path(resolve(playing)).parent if playing is not None else None
+    if folder is None or not folder.is_dir():
+        folder = project.filepath.parent if project.filepath else None
+    return str(folder) if folder is not None else None
+
+
+def _choose_take(interface, target, title: str, use, cancelled_text: str, time: float):
     """A take chosen for a track: one of the other tracks playing a file
     (use(its file, its offset)), or another file from the file browser
-    (use(the file, None))"""
+    (use(the file, None)), from the folder of what the track plays at a
+    time"""
     from .file_utils import is_audio_file, select_file_interactive, validate_audio_file
     from .modes.takes import track_label
     from .modes.track import project_relative
-    from .widgets.selector import GenericSelector
+    from .widgets.selector import choose
     project = interface.project
 
     def picked(path):
@@ -385,7 +485,7 @@ def _choose_take(interface, target, title: str, use, cancelled_text: str):
         select_file_interactive(
             interface=interface, title=title,
             file_filter=is_audio_file, validator=validate_audio_file,
-            on_success=picked,
+            initial_dir=recording_folder(interface, target, time), on_success=picked,
             on_cancel=lambda: setattr(interface, 'status_message', cancelled_text))
 
     # The other tracks playing a file (not this one's pieces)
@@ -395,35 +495,12 @@ def _choose_take(interface, target, title: str, use, cancelled_text: str):
               if not t.is_bus and not t.is_monitor and t.file and id(t) not in mine
               and not interface.controller.file_missing(t)
               and not pieces.is_pieced(project.folded_into(t))]
-    choices = [(t.file, t.offset) for t in others]
-    if not choices:
+    if not others:
         browse()
         return
-
-    # (the selector deals in strings: the rows by their index, the last
-    # one the browser)
-    labels = [track_label(interface, t) for t in others] + ["Another file..."]
-
-    def items(text: str):
-        words = text.lower().split()
-        return [(label, f"\x00{i}") for i, label in enumerate(labels)
-                if all(w in label.lower() for w in words)]
-
-    def chosen(value):
-        interface.mode_manager.pop_mode()
-        i = int(value[1:])
-        if i == len(choices):
-            browse()
-        else:
-            use(*choices[i])
-
-    def cancelled():
-        interface.mode_manager.pop_mode()
-        interface.status_message = cancelled_text
-
-    interface.mode_manager.push_mode(GenericSelector(
-        interface=interface, title=title,
-        get_items=items, on_select=chosen, on_cancel=cancelled, prompt="Selection filter: "))
+    choose(interface, title, [(track_label(interface, t), (t.file, t.offset)) for t in others]
+           + [("Another file...", None)],
+           lambda take: use(*take) if take is not None else browse(), cancelled_text)
 
 
 def insert_here(interface, track) -> bool:
@@ -454,7 +531,7 @@ def insert_here(interface, track) -> bool:
                          f"what follows {length:.3f} s later")
 
     _choose_take(interface, target, f"Insert into {target.name} at {format_time(time)}: "
-                 "which take?", insert_from, "Nothing inserted")
+                 "which take?", insert_from, "Nothing inserted", time)
     return True
 
 
@@ -471,8 +548,9 @@ def fades_text(piece) -> str:
 
 def fit_join(interface, piece) -> bool:
     """:fit-join: the piece's audio slid, within 20 ms, to where it best
-    continues the piece before it at their join (its fades kept: the join
-    stays); once, changed afterwards as its offset is"""
+    continues the piece before it at their join (the join stays where it
+    is); once, changed afterwards as its offset is.  The same sound on both
+    sides: fades that keep its level (pieces.even_join)"""
     bus = interface.project.folded_into(piece)
     if not pieces.is_pieced(bus):
         return True
@@ -480,8 +558,10 @@ def fit_join(interface, piece) -> bool:
     if moved is None:
         interface.notice(f"{piece.name}: no piece before it to fit to, or no match")
         return True
+    evened = pieces.even_join(interface.project, bus, piece, _resolve(interface))
     _done(interface, f"{piece.name}: its sound moved {moved * 1000:+.1f} ms to continue the "
-                     "piece before it (its offset: f tunes it by ear)")
+                     "piece before it (its offset: f tunes it by ear)"
+                     + ("; the same sound on both sides: S-curve fades" if evened else ""))
     return True
 
 
@@ -517,7 +597,6 @@ def link_fades(interface, track) -> bool:
     piece's for all: one length for its joins, a track's default (Shift+L
     on one unlinks it: a join of its own).  Again: the fades made since
     join them."""
-    from . import links
     from .fades import LENGTH
     target = owner(interface, track)
     if target is None or not pieces.is_pieced(target):
@@ -534,13 +613,14 @@ def link_fades(interface, track) -> bool:
         interface.notice(f"{target.name}: fewer than two fades to link")
         return True
     first = found[0]
-    added = 0
+    added, elsewhere = 0, 0
     for member in found[1:]:
         group = links.group_of(project, first[2])
         if group is not None and group.member(member[2]) is not None:
             continue
         if links.group_of(project, member[2]) is not None:
-            continue            # (in another group: left as it is)
+            elsewhere += 1      # (in another group: left as it is)
+            continue
         links.link(project, first, member, 1.0, 0.0, keep_here=True)
         added += 1
     group = links.group_of(project, first[2])
@@ -549,8 +629,12 @@ def link_fades(interface, track) -> bool:
             interface.param_service.refresh(m.track, m.effect, m.param)
     length = first[2]._base_value
     interface.project.dirty = True
-    interface.status_message = (f"{target.name}: {added} fades linked, {length:g} ms each"
-                                if added else f"{target.name}: its fades are linked already")
+    # (with other tracks', by :link-join: two groups are not merged)
+    others = f"{elsewhere} fade{'s' if elsewhere > 1 else ''} left out, linked with others already"
+    interface.status_message = f"{target.name}: " + (
+        f"{added} fade{'s' if added > 1 else ''} linked, {length:g} ms each"
+        + (f"; {others}" if elsewhere else "") if added
+        else others if elsewhere else "its fades are linked already")
     return True
 
 
@@ -588,6 +672,130 @@ def tune_join(interface, piece) -> bool:
     return True
 
 
+def link_join(interface, piece) -> bool:
+    """:link-join: the piece's join with the one before linked with those
+    of other tracks at the same place, ticked in a list (those linked
+    already are ticked; unticked: taken out): its two fades' times and
+    lengths, so that they move together (:tune-join, or any of the values
+    changed)"""
+    from .widgets.selector import choose_several
+    project, resolve = interface.project, _resolve(interface)
+    bus = project.folded_into(piece)
+    if not pieces.is_pieced(bus):
+        return True
+    before = pieces.join_at(project, bus, piece, resolve)
+    here = pieces.join_values(before, piece) if before is not None else []
+    if len(here) < 4:
+        interface.notice(f"{piece.name}: no piece before it to have a join with")
+        return True
+    time = format_time(pieces.span(piece, resolve)[0])
+    rows = [(track.name, (track, pieces.join_values(*join)))
+            for track, *join in pieces.same_joins(project, bus, before, piece, resolve)]
+    rows = [row for row in rows if len(row[1][1]) == 4]
+    if not rows:
+        interface.notice(f"No other track has a join like this one at {time}")
+        return True
+    linked = {i for i, (_, (_, there)) in enumerate(rows) if _joined(project, here, there)}
+
+    def chosen(ticked):
+        # (deleted while the list was open, by remote control)
+        tracks = project.all_tracks()
+        if before not in tracks or piece not in tracks:
+            interface.notice(f"{bus.name}: this join is gone")
+            return
+        gone = {i for i, (_, (_, there)) in enumerate(rows)
+                if any(m[0] not in tracks for m in there)}
+        ticked = ticked - gone
+        out = sorted(linked - ticked - gone)
+        for i in out:
+            for _, b in _shared(project, here, rows[i][1][1]):
+                links.take_out(project, b[2])
+        kept, refused = False, []
+        for i in sorted(ticked - linked):
+            name, (_, there) = rows[i]
+            if _joined(project, here, there):
+                continue            # (it came with one it was linked with)
+            lengths = _link_joins(interface, here, there)
+            if lengths is None:
+                refused.append(name)
+            else:
+                kept = kept or not lengths
+        pieces.note_joins(project)
+        said = []
+        # (the time of the join: what it always links)
+        group = links.group_of(project, here[0][2])
+        if group is not None:
+            said.append(f"linked with {pieces.owners_text(project, group.others(here[0][2]))}")
+        if out:
+            said.append(f"no longer {'' if group is not None else 'linked '}with "
+                        + ", ".join(rows[i][0] for i in out))
+        if kept:
+            said.append("not the fades' lengths, linked by :link-fades")
+        if refused:
+            said.append(f"not with {', '.join(refused)}, linked with others already")
+        if gone:
+            said.append(f"not with {', '.join(rows[i][0] for i in sorted(gone))}, gone")
+        interface.status_message = f"{bus.name}: its join at {time} " + "; ".join(said)
+
+    choose_several(interface, f"Link the join of {bus.name} at {time} with", rows, linked,
+                   chosen, "Links unchanged")
+    return True
+
+
+def _joined(project, here: list, there: list) -> bool:
+    """Whether two joins move together: both their times linked"""
+    return sum(a[2].name != "length-ms" for a, _ in _shared(project, here, there)) == 2
+
+
+def _shared(project, here: list, there: list) -> list:
+    """The values of two joins already linked with each other"""
+    found = []
+    for a, b in zip(here, there):
+        group = links.group_of(project, a[2])
+        if group is not None and group.member(b[2]) is not None:
+            found.append((a, b))
+    return found
+
+
+def _link_joins(interface, here: list, there: list) -> Optional[bool]:
+    """The four values of a join linked with another's, each with its own:
+    whether the lengths are too, or None if nothing can be (both joins are
+    linked with others already)"""
+    project = interface.project
+
+    def one_length(param) -> bool:
+        """Linked with other fades of its own track (:link-fades)"""
+        group = links.group_of(project, param)
+        owners = [project.folded_into(m.track) for m in group.members] if group else []
+        return len(set(map(id, owners))) < len(owners)
+
+    todo, apart, kept = [], {}, True
+    for a, b in zip(here, there):
+        ga, gb = links.group_of(project, a[2]), links.group_of(project, b[2])
+        together = ga is not None and ga is gb      # (one side linked already)
+        if a[2].name == "length-ms" and (together or one_length(a[2]) or one_length(b[2])
+                                         or (ga and gb)):
+            # (of two lengths, their middles are what stays together)
+            half = (b[2]._base_value - a[2]._base_value) / 2000
+            apart[a[1]] = round(-half if a[1].effect_id == FADE_IN else half, 9)
+            kept = kept and together
+            continue
+        if together:
+            continue
+        if ga is not None and gb is not None:
+            return None
+        todo.append((a, b))
+    # (all of them linked before any is refreshed: a length changed moves
+    # its fade's time)
+    groups = [links.link(project, a, b, 1.0,
+                         0.0 if a[2].name == "length-ms" else apart.get(a[1], 0.0), keep_here=True)
+              for a, b in todo]
+    for group in groups:
+        for m in group.members:
+            interface.param_service.refresh(m.track, m.effect, m.param)
+    return kept
+
+
 def tune_show_join(interface, track=None) -> bool:
     """:tune-show-join: the join of the show at the marker reached (a cut
     or a copy of the whole show), slid by ear (see modes/join.py)"""
@@ -620,22 +828,13 @@ def comp_scene(interface, track) -> bool:
     if not scenes:
         interface.notice("No scene is used yet: apply one with Shift+S first")
         return True
-    from .widgets.selector import GenericSelector
+    from .widgets.selector import choose
 
     def uses(scene):
         return sorted((st for st in project.stretches if st.scene is scene),
                       key=lambda st: st.start.time)
 
-    labels = [f"{s.name} ({len(uses(s))} uses)" for s in scenes]
-
-    def items(text: str):
-        words = text.lower().split()
-        return [(label, f"\x00{i}") for i, label in enumerate(labels)
-                if all(w in label.lower() for w in words)]
-
-    def chosen(value):
-        interface.mode_manager.pop_mode()
-        scene = scenes[int(value[1:])]
+    def chosen(scene):
         if _in_a_fade(interface, [target], *(t for st in uses(scene)
                                              for t in (st.start.time, st.end_time))):
             return
@@ -668,13 +867,8 @@ def comp_scene(interface, track) -> bool:
             _done(interface, f"{bus.name}: {done} passage{'s' if done != 1 else ''} of {scene.name} from {file}")
 
         _choose_take(interface, target, f"{target.name}, every {scene.name}: from which take?",
-                     comp_from, "Not comped")
+                     comp_from, "Not comped", uses(scene)[0].start.time)
 
-    def cancelled():
-        interface.mode_manager.pop_mode()
-        interface.status_message = "Not comped"
-
-    interface.mode_manager.push_mode(GenericSelector(
-        interface=interface, title=f"{target.name}: comp where which scene is used?",
-        get_items=items, on_select=chosen, on_cancel=cancelled, prompt="Selection filter: "))
+    choose(interface, f"{target.name}: comp where which scene is used?",
+           [(f"{s.name} ({len(uses(s))} uses)", s) for s in scenes], chosen, "Not comped")
     return True

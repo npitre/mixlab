@@ -38,7 +38,8 @@ def choose(ui, track, title: str, chosen, current=None, effect=None, at=None):
     only); of its own track, the effects after it (effect: the envelope
     send, or at: the place it is to have).  chosen(Moved) is called, or chosen(None) for nothing (offered if
     there is a current one)."""
-    from .link_ui import _choose, _value_text
+    from .widgets import selector
+    from .link_ui import _value_text
     project = ui.project
     why = envelope_sends.refusal(project, track, None) if track.is_mix \
         or project.mix_fed(track) else ""
@@ -68,8 +69,8 @@ def choose(ui, track, title: str, chosen, current=None, effect=None, at=None):
         rows = [(f"{p.name} = {_value_text(effect, p, p._base_value)}"
                  + (" (current)" if current is not None and p is current.param else ""), p)
                 for p in params]
-        _choose(ui, f"{title}: which parameter of {effect.name}?", rows,
-                lambda p: chosen(Moved(dest, effect, p)), unchanged)
+        selector.choose(ui, f"{title}: which parameter of {effect.name}?", rows,
+                        lambda p: chosen(Moved(dest, effect, p)), unchanged)
 
     def effect_of(dest):
         if dest is None:
@@ -81,14 +82,14 @@ def choose(ui, track, title: str, chosen, current=None, effect=None, at=None):
             inst = dest.instance_of(e)
             return (e.name + (f" {inst + 1}" if inst is not None else "")
                     + (" (current)" if current is not None and e is current.effect else ""))
-        _choose(ui, f"{title}: which effect of {dest.name}?", [(label(e), e) for e in effects],
-                lambda e: param_of(dest, e), unchanged)
+        selector.choose(ui, f"{title}: which effect of {dest.name}?", [(label(e), e) for e in effects],
+                        lambda e: param_of(dest, e), unchanged)
 
     rows = [("Nothing", None)] if current is not None else []
     rows += [(_track_label(project, t) + (" (this one)" if t is track else "")
               + (" (current)" if current is not None and t is current.track else ""), t)
              for t in tracks]
-    _choose(ui, f"{title}: in which track?", rows, effect_of, unchanged)
+    selector.choose(ui, f"{title}: in which track?", rows, effect_of, unchanged)
     return True
 
 
@@ -216,7 +217,7 @@ def duck(ui, track, done=None) -> bool:
     """:duck: another track or a bus lowered while this one is heard: an
     envelope send at the end of this one's chain, moving the other's volume.
     done(), once made."""
-    from .link_ui import _choose
+    from .widgets import selector
     project = ui.project
     if track is None:
         return True
@@ -268,5 +269,5 @@ def duck(ui, track, done=None) -> bool:
             done()
         ui.status_message = (f"{dest.name} goes down by {-DUCK_DB:g} dB while {track.name} is "
                              f"heard: set it in {track.name}'s Ducking effect")
-    _choose(ui, f"Lower which while {track.name} is heard?", rows, chosen, "Unchanged")
+    selector.choose(ui, f"Lower which while {track.name} is heard?", rows, chosen, "Unchanged")
     return True

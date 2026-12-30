@@ -37,7 +37,7 @@ from typing import Dict, List, Optional, Tuple
 from .effects import effect_info
 from .fades import FADE_IN, FADE_IDS, envelope
 from .movements import MOST_POINTS, Sine, write_in
-from .nama_import import LINEAR, SIDE_FILE, NamaError, Points, ladspa_plugin
+from .nama_import import LINEAR, SIDE_FILE, NamaError, Points, ladspa_plugin, print_notes
 from .project import Project, Track
 from .services import envelope_points
 
@@ -679,11 +679,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Add {directory / 'effect_presets'}\nto ~/.ecasound/effect_presets, and remove "
               f"Nama's .effects_cache.json, before opening the project: {len(exporter.presets)} "
               f"effects are in it.")
-    for title, lines in (("Different", exporter.notes), ("Left out", exporter.left_out)):
-        if lines:
-            print(f"\n{title}:")
-            for line in lines:
-                print(f"- {line}")
+    print_notes(exporter)
     return 0
 
 

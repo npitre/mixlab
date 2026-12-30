@@ -4,7 +4,7 @@
 """Tuning by ear: a short loop around a point, played again at every
 change so that it is heard at once (marker positions, a track's offset)"""
 
-from typing import List
+from typing import List, Optional
 
 from .base import Mode, KeyBinding
 from ..keyboard import with_letters
@@ -28,9 +28,42 @@ class LoopTuning(Mode):
         super().__init__(interface)
         self.length_idx = 2                     # 1 s
         self.placement = 'after'
+        self.position = interface.controller.current_position
 
     def anchor(self) -> float:
         raise NotImplementedError
+
+    def move_bindings(self, what: str, category: str) -> List[KeyBinding]:
+        """The time keys, each a call of _move(seconds).  what: what they
+        do ("The join")"""
+        return [KeyBinding(key, lambda k: self._move(self.MOVES[k]),
+                           f"{what} {'earlier' if delta < 0 else 'later'} by "
+                           f"{self._ms(abs(delta))}", category)
+                for key, delta in self.MOVES.items()]
+
+    def end_bindings(self, keep: str, put_back: str) -> List[KeyBinding]:
+        return [KeyBinding('enter', lambda k: self._finish(keep=True), keep, "Exit"),
+                KeyBinding('escape', lambda k: self._finish(keep=False), put_back, "Exit")]
+
+    def _move(self, delta: float) -> bool:
+        raise NotImplementedError
+
+    def _finish(self, keep: bool) -> bool:
+        raise NotImplementedError
+
+    def _leave(self, put_back=None, position: Optional[float] = None):
+        """The loop stopped, what was tuned put back (put_back()) if it is
+        not kept, and out of this screen; at `position` (else where it was
+        opened), playing on from there if the loop was playing"""
+        controller = self.interface.controller
+        was_looping = controller.is_looping
+        controller.loop_stop()
+        if put_back is not None:
+            put_back()
+        controller.seek(self.position if position is None else position)
+        if was_looping:
+            controller.play()
+        self.interface.mode_manager.pop_mode()
 
     def loop_bindings(self) -> List[KeyBinding]:
         return [

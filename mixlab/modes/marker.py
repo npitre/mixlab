@@ -72,6 +72,56 @@ def quick_key(interface, marker):
     interface.mode_manager.push_mode(QuickKeyMode(interface, marker))
 
 
+class MarkerKeyMode(Mode):
+    """:set-marker-key: the new marker key, shown, and another one typed"""
+
+    def __init__(self, interface):
+        super().__init__(interface)
+        self.name = "New Marker Key"
+
+    def get_key_bindings(self) -> List[KeyBinding]:
+        return [
+            KeyBinding('escape', lambda k: self._close("New marker key unchanged"), "Cancel",
+                       "Navigation"),
+            KeyBinding('<any>', self._choose, "Make it the new marker key", "Input"),
+        ]
+
+    def _close(self, message: str) -> bool:
+        self.interface.mode_manager.pop_mode()
+        self.interface.status_message = message
+        return True
+
+    def _choose(self, key: str) -> bool:
+        from ..keyboard import choose_marker_key, marker_key_refusal
+        refusal = marker_key_refusal(key)
+        if refusal:
+            self.interface.notice(f"{refusal}: press another key, or ESC")
+            return True
+        try:
+            choose_marker_key(key)
+        except OSError as e:
+            return self._close(f"New marker key unchanged: it cannot be saved ({e})")
+        for mode in self.interface.mode_manager.mode_stack:
+            mode.bind_again()
+        return self._close(f"New marker key: {key} (saved)")
+
+    def view(self):
+        from ..keyboard import marker_key
+        page = Page()
+        page.line("New marker key", style='class:bold')
+        page.blank()
+        page.line(f"It is now: {marker_key()}", at=True)
+        page.blank()
+        page.line("Press the key that should make a marker, or ESC to keep this one.")
+        page.line("The letters A to Z, digits, and the keys that MixLab uses already are refused.")
+        return page.view(wrap=True)
+
+    def on_enter(self):
+        from ..keyboard import marker_key
+        self.interface.status_message = (f"New marker key, now {marker_key()}: press another one, "
+                                         "or ESC to keep it")
+
+
 class MarkersView(TopView):
     """The markers view: the markers in time order, then an End row
 
@@ -246,7 +296,7 @@ class MarkersView(TopView):
 
     def view(self):
         from ..interface import format_time
-        from ..keyboard import key_above_enter
+        from ..keyboard import marker_key
         markers = self._markers()
         selected = self._selected_row()
         page = Page()
@@ -267,7 +317,7 @@ class MarkersView(TopView):
         page.foot()
         page.blank()
         page.line(f"Enter marker, f fine-tune, b quick key, d d delete, "
-                  f"{key_above_enter()} new marker, Left/Right other views")
+                  f"{marker_key()} new marker, Left/Right other views")
         # (its stretches all listed: a long row goes on below)
         return page.view(wrap=True)
 
@@ -777,7 +827,7 @@ class MarkerScreen(Mode):
         self.interface.status_message = f"Copied {auto.parameter.name}={auto.value:g} to {names}"
 
     def _copy(self) -> bool:
-        from ..widgets.selector import GenericSelector
+        from ..widgets.selector import choose
         auto = self._selected()
         if not auto:
             return True
@@ -792,26 +842,12 @@ class MarkerScreen(Mode):
             note = f" (replaces {existing.value:g})" if existing else ""
             return f"{index:2d}. {track.name}{note}"
 
-        def get_items(text):
-            items = [(f"All {len(targets)} tracks having {self._effect_label(auto)}", "all")]
-            items += [(label(t), str(i)) for i, t in enumerate(targets)]
-            text = text.lower()
-            return [item for item in items if text in item[0].lower()] if text else items
-
-        def on_select(value):
-            self.interface.mode_manager.pop_mode()
-            chosen = targets if value == "all" else [targets[int(value)]]
-            self._copy_to(auto, chosen)
-
-        def on_cancel():
-            self.interface.mode_manager.pop_mode()
-            self.interface.status_message = "Copy cancelled"
-
-        self.interface.mode_manager.push_mode(GenericSelector(
-            interface=self.interface,
-            title=f"Copy {auto.parameter.name}={auto.value:g}, {self._type_label(auto)}, at marker "
-                  f"{self.marker.number} to",
-            get_items=get_items, on_select=on_select, on_cancel=on_cancel, prompt="Selection filter: "))
+        choose(self.interface,
+               f"Copy {auto.parameter.name}={auto.value:g}, {self._type_label(auto)}, at marker "
+               f"{self.marker.number} to",
+               [(f"All {len(targets)} tracks having {self._effect_label(auto)}", targets)]
+               + [(label(t), [t]) for t in targets],
+               lambda chosen: self._copy_to(auto, chosen), "Copy cancelled")
         return True
 
     def _exit(self) -> bool:
@@ -913,18 +949,12 @@ class MarkerTuneMode(LoopTuning):
         return self.marker.time
 
     def get_key_bindings(self) -> List[KeyBinding]:
-        moves = [KeyBinding(key, lambda k: self._move(self.MOVES[k]),
-                            f"Move the marker {'earlier' if delta < 0 else 'later'} by "
-                            f"{self._ms(abs(delta))}", "Move")
-                 for key, delta in self.MOVES.items()]
-        return moves + [
+        return self.move_bindings("Move the marker", "Move") + [
             KeyBinding('u', lambda k: self._undo(), "Put this marker back where it was", "Move"),
         ] + self.loop_bindings() + [
             KeyBinding('tab', lambda k: self._switch(+1), "Next marker (in time)", "Markers"),
             KeyBinding('s-tab', lambda k: self._switch(-1), "Previous marker (in time)", "Markers"),
-            KeyBinding('enter', lambda k: self._finish(keep=True), "Keep the new positions and exit", "Exit"),
-            KeyBinding('escape', lambda k: self._finish(keep=False), "Put the markers back and exit", "Exit"),
-        ]
+        ] + self.end_bindings("Keep the new positions and exit", "Put the markers back and exit")
 
     # -- helpers ----------------------------------------------------------
 
@@ -982,20 +1012,18 @@ class MarkerTuneMode(LoopTuning):
 
     def _finish(self, keep: bool) -> bool:
         from ..interface import format_time
-        controller = self.interface.controller
-        was_looping = controller.is_looping
-        controller.loop_stop()
         moved = [m for m, t in self.original.items() if m.time != t]
-        if not keep:
-            for marker in moved:
-                self._set_time(marker, self.original[marker])
+
+        def put_back():
+            # (one may have to wait for another: a stretch never ends
+            # before it starts)
+            left = moved
+            for _ in moved:
+                left = [m for m in left if not self._set_time(m, self.original[m])]
+        time = self.marker.time if keep else self.original.get(self.marker, self.marker.time)
         self.interface.last_marker_jump = self.marker
-        self.interface.last_marker_jump_time = self.marker.time
-        controller.seek(self.marker.time)
-        if was_looping:
-            # The loop was playing: playback goes on, from the marker
-            controller.play()
-        self.interface.mode_manager.pop_mode()
+        self.interface.last_marker_jump_time = time
+        self._leave(None if keep else put_back, time)
         if not moved:
             self._say("No marker moved")
         elif keep:

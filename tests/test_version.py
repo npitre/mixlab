@@ -27,6 +27,11 @@ def test_the_engine_crate_has_the_same_version():
     assert crate == __version__ or crate == f"{__version__}.0"
 
 
+def test_archs_package_has_the_same_version():
+    pkgbuild = (ROOT / "packaging" / "PKGBUILD").read_text()
+    assert re.search(r"^pkgver=(.+)$", pkgbuild, re.M).group(1) == __version__
+
+
 def test_gentoos_package_has_the_crates_of_the_lock_file():
     """Portage fetches the crates the ebuild lists, and builds offline"""
     lock = (ROOT / "mixengine" / "Cargo.lock").read_text()

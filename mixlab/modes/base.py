@@ -57,6 +57,10 @@ class Mode(ABC):
         # Where its regions are scrolled to (see screen.render)
         self.scroll = Scroll()
 
+    def bind_again(self):
+        """Its bindings anew: a key they name was changed"""
+        self._key_bindings = {kb.key: kb for kb in self.get_key_bindings()}
+
     @abstractmethod
     def view(self) -> View:
         """What the screen shows, and where its cursor is (screen.py):

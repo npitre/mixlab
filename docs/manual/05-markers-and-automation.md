@@ -64,11 +64,32 @@ start somewhere else, make a marker there first.
 
 ### Making a marker
 
-The **new marker key** is the key above Enter: `\` on a US keyboard, `<` on
-a Canadian French one.  In a terminal window, MixLab cannot tell which key
-is above Enter: there, it is the key that types `\`.  It makes a marker at
-the position heard, playing or not, at any speed, forward or backward.  The
-marker is named "Marker" and its number, until you rename it.
+The **new marker key** makes a marker at the position heard, playing or
+not, at any speed, forward or backward.  The marker is named "Marker" and
+its number, until you rename it.
+
+The tracks view and the markers view name this key in the line of keys at the
+bottom: "\ new marker", for instance.
+
+**`:set-marker-key`** changes it.  Its screen says which key it is now: press
+the one you want, or ESC to keep it.  The choice is saved for all the projects
+on this machine.  A key is refused if it is the same on every keyboard, such as
+Space, Enter, Tab, the arrows and the six keys above them, or if MixLab has a
+use for it: the letters A to Z, digits, and `=`, `+`, `-`, `,`, `.`, `?`, `:`, `[` and `]`.
+Letters with an accent, such as `é` or `ù`, can be chosen.
+
+As long as you have not chosen one, the key depends on where MixLab runs:
+
+- **On a Linux console**, it is the key just above Enter, whatever it types: `\`
+  on a US keyboard, `<` or `à` on a Canadian French one, which has more than
+  one standard layout.  Where Enter is two rows tall, often shaped like an L
+  upside down, it is usually the key to the left of its lower part: `#` on a
+  British or German keyboard, `*` on a French one.
+- **In a terminal window**, MixLab cannot tell where a key is.  There, it is
+  the key that types `\`, with AltGr if the keyboard needs it.
+
+Once you have chosen a key, it is the same in both.  To go back to the first
+one, choose it with `:set-marker-key`.
 
 The key works in the four top views (tracks, markers, scenes, devices),
 on a track's screen and in the list of its pieces.  It does not work on
@@ -145,7 +166,7 @@ place, so you hear at once if the passage starts where it should.
 - **ESC** puts every marker back, not only the last one.
 
 What is tied to the marker follows as it moves, so you also hear a
-change of volume at its new place.  [Lesson 22](../howto/22-small-glitch.md)
+change of volume at its new place.  [Lesson 23](../howto/23-small-glitch.md)
 uses this to remove a small glitch, shorter than a beat.
 
 ### Moving and deleting markers
@@ -332,10 +353,11 @@ marker's screen, without going there.
 ### What Shift+U does
 
 **Shift+U** gives the parameter the value it has now, from the current
-marker until another one.  MixLab asks until which marker, and offers the
-next one: press Enter to accept it, or type another number, or `end` for
-the end of the project.  Then adjust the value: the change stays within the
-stretch.  As with Shift+A, you can also adjust first.
+marker until another one.  MixLab asks until which marker, in a [list
+where you can hear each one](02-listening.md#choosing-a-place-by-ear).  The next
+marker is selected: press Enter to accept it, or select another one.  The last line
+is the end of the project.  Then adjust the value: the change stays within
+the stretch.  As with Shift+A, you can also adjust first.
 
 If you press Shift+U for several parameters between the same two markers,
 they all go to the same stretch: it is one object, with as many values as
@@ -382,7 +404,9 @@ The length and side of each ramp are set on
   exception for a few seconds in the middle of a long stretch.
 - **They overlap, neither inside the other**: the one that starts later
   wins.
-- **They start together**: the shorter one wins.
+- **They start together**: the shorter one wins.  If they start at two
+  markers placed at the same time, the one that starts at the second marker
+  wins.
 
 This is decided for each parameter.  Where only one of them sets a
 parameter, there is nothing to decide.
@@ -601,6 +625,7 @@ Everywhere:
 | Shift+S | Use a scene from the current marker until another, or make one |
 | Shift+E | Choose where changes go |
 | Shift+X | Remove the value where changes go |
+| `:set-marker-key` | Choose the key that makes a new marker |
 | `:default-ramps` | The project's default ramps |
 | `:scene-from-marker` | Make a scene of the current marker's automations |
 
@@ -608,7 +633,7 @@ In the top views, on a track's screen and in the list of its pieces:
 
 | Key | Action |
 |-----|--------|
-| The new marker key | Make a marker at the position heard |
+| The [new marker key](#making-a-marker) | Make a marker at the position heard |
 
 In the markers view, on a marker's screen, in the scenes view and on a
 scene's screen:

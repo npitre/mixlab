@@ -71,11 +71,12 @@ def _pending_key(ui, track, effect, param):
     return target.key, ui.current_marker()
 
 
-def take_pending(ui, track, effect, param):
+def take_pending(ui, track, effect, param, key=None):
     """Put back what the changes made since note_change touched (when
-    still at the same place)"""
+    still at the same place; key: _pending_key as it was when the key was
+    pressed, if something was asked meanwhile, and the playback went on)"""
     held = ui.pending.pop(param, None)
-    if held is None or held[1:] != _pending_key(ui, track, effect, param):
+    if held is None or held[1:] != (key or _pending_key(ui, track, effect, param)):
         return
     snapshot = held[0]
     if snapshot.changed():
@@ -126,28 +127,27 @@ def automate(ui) -> bool:
 
 
 def ask_end_marker(ui, start, what: str, done):
-    """Ask until which marker a stretch from a marker goes (Enter: the
-    next one; a number; "end"); done(end marker or None for the end)"""
+    """Ask until which marker a stretch from a marker goes, chosen by ear
+    (widgets/place.py), at first the next one; done(end marker or None for
+    the end), the playback back where it was"""
+    from .widgets.place import Listening, PlaceListener
     following = [m for m in ui.project.markers if m.time > start.time]
-    initial = str(following[0].number) if following else "end"
+    listening = Listening(ui)
 
-    def parse(text):
-        text = text.strip().lower()
-        if text in ("end", "e"):
-            return None, None
-        try:
-            marker = ui.project.get_marker(int(text.lstrip("m")))
-        except ValueError:
-            return None, "A marker number, or end"
-        if marker is None:
-            return None, f"No marker {text}"
-        if marker.time <= start.time:
-            return None, f"Marker {marker.number} is not after marker {start.number}"
-        return marker, None
+    def chosen(end):
+        # (the stretch is being worked on where the playback was)
+        listening.put_back(always=True)
+        if start not in ui.project.markers:     # (undone, by remote control)
+            ui.notice(f"{what}: its marker is gone, nothing changed")
+            return
+        done(end)
 
-    ui.prompt_text(f"{what} from marker {start.number} until marker (number, or end)",
-                     lambda text: done(parse(text)[0]), initial=initial, prompt="Until: ",
-                     validate=lambda text: parse(text)[1], value=True)
+    def cancelled():
+        ui.status_message = "Cancelled: nothing changed"
+    ui.mode_manager.push_mode(PlaceListener(
+        ui, f"{what} from marker {start.number} until", chosen, cancelled,
+        current=following[0] if following else None, after=start.time, here=False,
+        own="The end of the project", own_end=True, listening=listening))
 
 
 def stretch(ui) -> bool:
@@ -164,8 +164,10 @@ def stretch(ui) -> bool:
     value = ui.param_service.context(track, effect, param).value
     name = describe_param(track, effect, param)
 
+    pressed = _pending_key(ui, track, effect, param)
+
     def done(end):
-        take_pending(ui, track, effect, param)
+        take_pending(ui, track, effect, param, pressed)
         stretch = next((s for s in ui.project.stretches
                         if s.start is marker and s.end is end), None)
         if stretch is None:
@@ -183,7 +185,7 @@ def apply_scene(ui) -> bool:
     (or make a new, empty one)"""
     from .layers import Scene, Stretch
     from .services import stretch_span
-    from .widgets.selector import GenericSelector
+    from .widgets.selector import choose
     marker = _last_marker(ui)
     if not marker:
         return True
@@ -191,6 +193,8 @@ def apply_scene(ui) -> bool:
 
     def apply(scene):
         def done(end):
+            if scene not in project.scenes:
+                project.scenes.append(scene)        # (new: not before, ESC adds none)
             stretch = project.add_stretch(Stretch(marker, end, scene))
             ui.param_service.refresh_automations(stretch.all_values())
             ui.status_message = (f"{scene.name} for {stretch_span(stretch)}"
@@ -203,34 +207,14 @@ def apply_scene(ui) -> bool:
             if project.scene_named(name):
                 ui.notice(f"There is a scene {name} already")
                 return
-            scene = Scene(name)
-            project.scenes.append(scene)
-            project.dirty = True
-            apply(scene)
+            apply(Scene(name))
         ui.prompt_text("Name of the new scene", named, prompt="Name: ",
                          validate=lambda t: None if t.strip() else "A name, please")
 
-    def items(text):
-        rows = [(f"{sc.name} ({len(sc.values)} values, used {len(project.scene_uses(sc))} times)",
-                 str(i)) for i, sc in enumerate(project.scenes)]
-        rows.append(("New scene...", "new"))
-        words = text.lower().split()
-        return [r for r in rows if all(w in r[0].lower() for w in words)]
-
-    def chosen(value):
-        ui.mode_manager.pop_mode()
-        if value == "new":
-            new_scene()
-        else:
-            apply(project.scenes[int(value)])
-
-    def cancel():
-        ui.mode_manager.pop_mode()
-        ui.status_message = "No scene applied"
-
-    ui.mode_manager.push_mode(GenericSelector(
-        interface=ui, title=f"Scene from marker {marker.number}", get_items=items,
-        on_select=chosen, on_cancel=cancel, prompt="Selection filter: "))
+    choose(ui, f"Scene from marker {marker.number}",
+           [(f"{sc.name} ({len(sc.values)} values, used {len(project.scene_uses(sc))} times)", sc)
+            for sc in project.scenes] + [("New scene...", None)],
+           lambda scene: apply(scene) if scene is not None else new_scene(), "No scene applied")
     return True
 
 

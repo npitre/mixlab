@@ -428,7 +428,7 @@ def to_data(project, tracks_data: list):
                 entry['not_moved'] = left
 
 
-def _from_dict(project, data, param: bool = True) -> Optional[Moved]:
+def from_dict(project, data, param: bool = True) -> Optional[Moved]:
     """What a file names, None if it is not there (param: with a parameter,
     else the effect alone)"""
     from .project import parameter_name
@@ -467,16 +467,16 @@ def from_data(project):
             if data is None:
                 continue
             if effect.is_send:
-                side = _from_dict(project, data[0], param=False)
+                side = from_dict(project, data[0], param=False)
                 if side is not None and effect.target_id is None and _listens(side.effect) \
                         and not refusal(project, track, side.track, "feed"):
                     effect.moves = (side.effect, None)
                 continue
-            what = _from_dict(project, data[0])
+            what = from_dict(project, data[0])
             if what is None or fixed(what.effect, what.param) \
                     or refusal(project, track, what.track):
                 continue
             effect.moves = (what.effect, what.param)
             effect.depth_unit = (unit(effect),)
-            left = [_from_dict(project, d) for d in data[1]]
+            left = [from_dict(project, d) for d in data[1]]
             effect.not_moved = [(m.effect, m.param) for m in left if m is not None]

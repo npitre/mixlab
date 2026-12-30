@@ -79,6 +79,22 @@ middle, where the piece was cut: its time moves by half the change, so
 that the two fades of a join still meet.  On any other track, a fade
 starts or ends where it says.
 
+A fade's time and length can be linked with those of other tracks'
+fades, as any parameters are.  Whatever moves one then moves the others:
+its value typed, `[` and `]`, or `:tune-join`.  A length changed on one
+track only moves the time of that fade only, and the offset between the
+linked times changes with it (`pieces.keep_cut`): what stays together is the
+middle of the fades, where the pieces meet.
+`:link-join` links the four values of a join with those of the joins at the
+same place on other tracks.  When pieces move on one track only, their
+joins are no longer at the same place as the others', so their fades leave
+the links, both sides of the join and their lengths, and the status line says so.
+`:cut-show` and `:copy-show` move every track alike, and keep them.  But a
+join where a passage is cut or copied becomes another one: each of its two
+fades now meets another fade.  It stays linked only if that one is linked with
+the same tracks.  Otherwise it leaves the links as well: linked on one side
+only, a join tuned on one track would open a gap on the others.
+
 A fade is to come before any effect that delays the sound (a lookahead
 limiter), so that its times are the file's: on a piece, its fades come
 right after its volume and pan, the fade-in first, then the fade-out.
@@ -154,7 +170,8 @@ fade is accepted, because the piece is cut there already.
   the join 3 dB louder).  A split track plays the same samples as before.
   The new piece, as a piece copied, keeps the first one's mute and its
   effects with all their values (automation, stretches and scenes), but
-  is not in the groups its parameters are linked in.
+  is not in the groups its parameters are linked in.  Only the fade-out
+  the first piece had stays linked: it is the second one's now.
 - **Comping** joins another take, a different sound: equal power, which
   keeps the loudness even.
 - The length is 10 ms by default; each fade's length and curve are its
@@ -168,12 +185,12 @@ On a track's screen (a file track, a track made of pieces, or a piece):
 |----------------|--------|
 | `x` | Cut the track at the position heard (a file track becomes pieces) |
 | `[` / `]` | The piece heard starts / ends at the position heard |
-| `:splice-out` | Take out the passage from the marker reached to the next; what follows plays earlier |
-| `:comp` | Choose by ear which take plays that passage: one of the track's own, another track (at its own offset), or another file |
+| `:splice-out` | Take out a passage, its two ends chosen by ear; what follows plays earlier |
+| `:comp` | Choose by ear which take plays a passage: one of the track's own, another track (at its own offset), or another file |
 | `:comp-scene` | Play every passage where a scene is used (its stretches) from another take: a concert's talks from the raw recordings, its songs from cleaned ones |
 | `:insert-take` | Play a take whole at the position heard (another track's file, or another file); what follows plays later by its length |
-| `:cut-show` (anywhere) | Take that passage out of every track playing a file; the markers from the next one on, and the fades of any track, bus or the master mix, move earlier, their automation with them, so the marker at the passage's end is then at the same time as the one reached; the stretches lying within the passage go with it; the join fitted |
-| `:copy-show` (anywhere) | Play that passage again at a marker (asked: the next one by default, or `end`; not one inside the passage), in every track; what follows plays later, the markers and the fades of buses and the master mix with it (the Start marker stays); a marker "NAME copy" where the copy starts; both joins fitted |
+| `:cut-show` (anywhere) | Take a passage out of every track playing a file; the markers inside it go, the values they set kept after the join; the markers from its end on, and the fades of any track, bus or the master mix, move earlier, their automation with them, so those at its two ends are then at the same time; the stretches lying within the passage go with it, those going through one of its ends are shortened; the join fitted |
+| `:copy-show` (anywhere) | Play a passage again at a third place (its end by default; not inside it), in every track; what follows plays later, the markers and the fades of buses and the master mix with it (the Start marker stays); a marker "NAME copy" where the copy starts; the markers inside the passage, their automation and the stretches copied, the values after the copy as they were; both joins fitted |
 | `:tune-show-join` (anywhere) | At a marker where the whole song was cut or copied: slide what follows, in every track alike, by ear; `a` searches again |
 | `:unpiece` | Make a track of one piece a plain track again (see Making a plain track again) |
 | `:link-fades` | Link the lengths of all its fades: one length for its joins.  The curves are not linked, as splits and comps want different ones.  Shift+L on one length unlinks it, for a join of its own.  Fades made later join the group when `:link-fades` is run again |
@@ -193,6 +210,7 @@ On a piece, selected in the list or on its own screen:
 | `:fit-join` | Slide its sound, within 20 ms, to best continue the piece before it at their join |
 | `:hear-join` | Repeat its join with the piece before, a second each side (`r` plays on) |
 | `:tune-join` | Move that join by ear: the time keys move it, both fades with it, while a loop across it plays; Enter keeps, ESC puts back |
+| `:link-join` | Link that join with other tracks' at the same place, ticked in a list (one unticked is taken out): their fades' times and lengths, so that they move together |
 | `:move-here` / `:copy-here` | It (or a copy) starts at the position heard, its fades with it |
 
 Each is one step for undo.  In the list, Up and Down go to a piece's
@@ -211,10 +229,18 @@ row a piece.
 piece before, just after the join, are compared with the piece's, around
 the join, within 20 ms; the piece's offset moves to where they match best
 (the normalized correlation), even if the best match is a poor one.
-Nothing is found when the two files have different sample rates.  Its
-fades stay, so the join stays where it was set.  The result is the piece's
+Nothing is found when the two files have different sample rates.  The
+times and lengths of the fades stay, so the join stays where it was set.  The result is the piece's
 offset, changed afterwards as any (typed, or `f` by ear), as a device's
 measured lag is.
+
+Then the two sounds are compared over the length of the fades.  With a
+correlation of 0.5 or more, they are taken as the same sound, and the fades
+that are at equal power (as `:insert-take` and `:comp` make them) become
+S-curves: equal power would make the join up to 3 dB louder.  Two sounds at
+equal power are off their level by 10 log(1 + r) dB in the middle, for a
+correlation r, and with S-curves by 10 log((1 + r) / 2): the S-curves are
+closer from r = 0.41 on.  Other curves are kept.
 
 A join of the whole song (`:cut-show`, `:copy-show`) is fitted at once,
 as sox's `splice` does by default, but on all the tracks together: the
@@ -248,7 +274,8 @@ offsets, if passages were taken out).  Only what plays something in the
 passage is listed, and not a take that has itself been cut into pieces.
 What the passage plays now is among them, marked.  "Another file..."
 opens the file browser, which opens at once when there is nothing else to
-list.  A file in the track's own
+list.  It starts in the folder of the recording that plays at the start of
+the passage, as for `:comp-scene` and `:insert-take`.  A file in the track's own
 list of takes (the takes it or its pieces were made from) plays where it
 was recorded.  Any other file plays at the offset of the piece it
 replaces, as a recording of the same performance by another machine would.
@@ -321,7 +348,10 @@ they stay where they were while the sound moves.  Only `:cut-show` and
 
 ### Commands on a track
 
-The passage is from the marker reached to the next one.
+The passage's ends are chosen by ear (`choose_passage` in `pieces_ui.py`; see
+INTERFACE_DETAILS.md, "A place chosen by ear").  The marker reached and the next
+one are offered, so Enter twice is the passage between them.  Shift+P, a
+single key, keeps that passage without asking.
 
 | Command | What it does | By hand |
 |---------|--------------|---------|
@@ -349,8 +379,9 @@ for the tracks view, where the pieces are not listed.
 |---------|--------------|---------|
 | `:move-here` | Shifts the piece so that its span starts at the position heard | Its Offset, and the time of each of its fades, changed by the same amount |
 | `:copy-here` | Adds a piece with the same file, offset, mute and effects, and their values, then shifts it as `:move-here` does | A piece made by a cut, set as above |
-| `:fit-join` | Finds the best match by comparing the sound on both sides (see Fitting a join), then slides the piece | Its Offset, tuned by ear with `f`: the comparison itself has no equivalent |
+| `:fit-join` | Finds the best match by comparing the sound on both sides (see Fitting a join), then slides the piece, and gives equal-power fades the S-curve if the sound is the same on both sides | Its Offset, tuned by ear with `f`, and the curves of the two fades: the comparison itself has no equivalent |
 | `:tune-join` | Centres the fade-out of the piece before and the piece's fade-in on another time, by ear.  No offset changes | The times of the two fades |
+| `:link-join` | Links the time and the length of its two fades with those of the other track's join.  A length already linked by `:link-fades` is left as it is | `Shift+L` on each of the four values, for each track |
 | `:hear-join` | Changes nothing: it repeats from a second before the join to a second after | A repeat set there |
 
 `:move-here` and `:copy-here` touch no other piece.  The place a piece
@@ -365,14 +396,12 @@ only their own fades move.
 
 `:cut-show` does this, in order:
 
-1. The stretches that lie within the passage are deleted: the markers
-   they are between are about to come together.
-2. In every track, the passage is taken out as `:splice-out` does.
-3. The fades of the buses and of the master mix move as a track's own
+1. In every track, the passage is taken out as `:splice-out` does.
+2. The fades of the buses and of the master mix move as a track's own
    fades do.
-4. The markers from the passage's end on move earlier by its length,
-   and what is automated at them moves with them.
-5. The join is fitted: the tracks' sounds are compared all together, and
+3. The markers inside the passage are deleted, those from its end on move
+   earlier by its length, and what is automated goes with them (see below).
+4. The join is fitted: the tracks' sounds are compared all together, and
    every piece after the join slides by the same amount.
 
 `:copy-show` does this, in order:
@@ -382,11 +411,68 @@ only their own fades move.
    target on shift later by the passage's length, and the copies shift
    to the target.  The tracks' own fades move.
 2. The fades of the buses and of the master mix move.
-3. The markers from the target on move later, the last one first so
-   that none passes another; the Start marker stays.
-4. A marker named "NAME copy" is added at the target.  The automation of
-   the passage's markers is not copied: only what the pieces hold is.
-5. The join at the start of the copy is fitted, then the one at its end.
+3. The markers from the target on move later; the Start marker stays.  A
+   marker named "NAME copy" is added at the target, and each marker inside
+   the passage is copied, with its automation but not its key (see below).
+4. The join at the start of the copy is fitted, then the one at its end.
+
+#### What is automated, at a join
+
+`passages.py` does this for both commands.  The show is then made of parts of
+what it was, one after the other: two after a cut (before the passage, and
+after it), three after a copy (before the target, the passage, and from the
+target on).  There is one rule for every join: **the part before it ends as it
+was heard, and the part after it starts as it was heard.**
+
+For each parameter (`_Values`), both are found before anything moves:
+
+- **The part before** was at some value where it ends.  If a line was being
+  drawn there towards a later marker, it gets a point at that value.  If a
+  step's ramp was going on there, it gets a step to that value, over what the
+  ramp had done of its time.
+- **The part after** was at some value where it starts.  A marker there that
+  automates the parameter sets it.  Otherwise a step does, over the 10 ms before
+  the join as the sounds cross over, unless the value is the one the part before
+  ended with.  A line goes on from there, and so does the rest of a step's ramp.
+
+They are put on the markers which are at the join.  One is made, named "Cut" or
+"Join", if there is none, or if it already holds a value of that parameter: the
+part before needs one before those of the part after.  Nothing is put back after
+the last part if nothing plays there.
+
+Each stretch covered some of each part (`_put_stretches`).  It covers the same
+now: in one piece over the parts that follow each other, else in several, each
+with the join's 10 ms where it is cut.  One that lay within a passage cut goes
+with it.  Stretches are stacked by their start, which takes some care:
+
+- Two that are cut to start at the same join could change places: the lower one,
+  now above, gets the value of the other one, which covers it whole
+  (`layers.keep_order`).
+- One that starts with the part after may come in slowly over one that is cut to
+  start or end there.  The one cut then does so at another marker, before it: at
+  the same time, the stretch at the later marker is above.
+
+Some things are left as they are:
+
+- After a cut, a parameter that no marker inside the passage automates is not
+  touched.  A line across the whole passage (or a ramp) then goes across the join:
+  it reaches the same value at its end, but is steeper, so the values on both
+  sides differ.  Keeping them would need a jump at the join.
+- A step at a marker at one of the passage's ends keeps its own ramp.  The ramp
+  belongs to the marker: it is then over the sound that the marker is now beside.
+- A long ramp of another kind which is going on where a part ends or starts is
+  not cut in two: that of a step that begins at its marker ("after"), and those of
+  a stretch.  The value goes at once to where the ramp led, or the ramp starts
+  again, whole.
+- A piece heard nowhere near a copy, with steps only, gets nothing.
+
+The parameters linked together are all changed alike, each from its own values,
+and are in step as they are (`links.all_in_step`).  Copying one to the others
+would change what is heard where one is held at the end of its range.
+
+A test draws steps with ramps, lines, stretches, scenes and links at random, and
+compares the values of all that is heard with those that were heard with it
+(`tests/test_show_passages.py`).
 
 `:tune-show-join` slides every piece after the join by the same amount,
 by ear.
@@ -420,8 +506,8 @@ moves the piece's volume or pan then moves the track's.
 
 ### What is refused
 
-The commands on a passage need two markers: the one reached and one
-after it.  The commands on a track refuse a plain bus, a monitor track
+The commands on a passage refuse an end that is not after the start.  The
+commands on a track refuse a plain bus, a monitor track
 and the master mix, which play no file.  `x`, `[` and `]` refuse where
 nothing plays.  `:fit-join` and `:tune-join` need a piece before, ending
 where this one starts.  `:tune-show-join` needs a join of the whole song

@@ -15,7 +15,8 @@ class JoinTuneMode(LoopTuning):
     """The join between a piece and the one before it: the time keys move
     it (Insert/Delete 1 ms, Home/End 10 ms, PageUp/PageDown 100 ms;
     earlier/later), both fades with it, their lengths and curves kept,
-    while a loop across it plays.  Enter keeps it, ESC puts it back."""
+    and the fades of other tracks linked with them, while a loop across it
+    plays.  Enter keeps it, ESC puts it back."""
 
     # An edit Escape puts back: undo waits (MixLabInterface.editing)
     holds_edit = "tuning a join"
@@ -30,13 +31,16 @@ class JoinTuneMode(LoopTuning):
         self.name = "Join Fine-Tune"
         self.bus, self.before, self.after = bus, before, after
         self.original = pieces.span(after, interface.controller._resolve_file)[0]
-        # (its two fades as they were: put back exactly)
+        fades = [effect for effect in (pieces.fade(before, FADE_OUT), pieces.fade(after, FADE_IN))
+                 if effect is not None]
+        # The fades which move with them (linked: links.py)
+        self.linked = pieces.linked_fades(interface.project, fades)
+        # (all as they were: put back exactly)
         self.kept = [(effect, effect.enabled, [(p, p._base_value) for p in effect.parameters])
-                     for effect in (pieces.fade(before, FADE_OUT), pieces.fade(after, FADE_IN))
-                     if effect is not None]
+                     for effect in fades + [m.effect for m in self.linked]]
         self.time = self.original
+        self.set_once = False           # (a fade added or switched on, maybe)
         self.placement = 'across'
-        self.position = interface.controller.current_position
 
     def gone(self):
         if self.interface.index_of_track(self.after) is None or \
@@ -48,40 +52,35 @@ class JoinTuneMode(LoopTuning):
         return self.time
 
     def get_key_bindings(self) -> List[KeyBinding]:
-        moves = [KeyBinding(key, lambda k: self._move(self.MOVES[k]),
-                            f"The join {'earlier' if delta < 0 else 'later'} by "
-                            f"{self._ms(abs(delta))}", "Join")
-                 for key, delta in self.MOVES.items()]
-        return moves + [
+        return self.move_bindings("The join", "Join") + [
             KeyBinding('u', lambda k: self._undo(),
                        "Put the join back where it was", "Join"),
-        ] + self.loop_bindings() + [
-            KeyBinding('enter', lambda k: self._finish(keep=True), "Keep the join and exit", "Exit"),
-            KeyBinding('escape', lambda k: self._finish(keep=False),
-                       "Put the join back and exit", "Exit"),
-        ]
+        ] + self.loop_bindings() + self.end_bindings("Keep the join and exit", "Put the join back and exit")
 
     def _set(self, time: float):
         """Both fades centred on the join at `time`, heard at once"""
-        from .. import pieces
+        from .. import links, pieces
         from ..fades import FADE_IN, FADE_OUT, TIME
-        self.time = round(time, 6)
+        self.time, self.set_once = round(time, 6), True
         fades = [pieces.fade(self.before, FADE_OUT), pieces.fade(self.after, FADE_IN)]
         as_they_are = all(f is not None and f.enabled for f in fades)
         pieces.set_cut(self.before, FADE_OUT, self.time)
         pieces.set_cut(self.after, FADE_IN, self.time)
         self.interface.project.dirty = True
         ctl = self.interface.controller
-        if not as_they_are:
-            ctl.reload_tracks()     # (one added, or bypassed and now on)
-            return
         for track, kind in ((self.before, FADE_OUT), (self.after, FADE_IN)):
             effect = pieces.fade(track, kind)
-            ctl.apply_param(track, effect, effect.get_parameter(TIME[kind]))
+            param = effect.get_parameter(TIME[kind])
+            if as_they_are:
+                self.interface.param_service.refresh(track, effect, param)
+            else:
+                links.sync(self.interface.project, param, lambda *_: None)
+        if not as_they_are:
+            ctl.reload_tracks()     # (one added, or bypassed and now on)
 
     def _put_back(self):
-        """Both fades as they were, whatever was changed"""
-        from .. import pieces
+        """Both fades as they were, whatever was changed, and those linked"""
+        from .. import links, pieces
         from ..fades import FADE_OUT
         self.time = self.original
         known = [effect for effect, _, _ in self.kept]
@@ -92,6 +91,11 @@ class JoinTuneMode(LoopTuning):
             effect.enabled = enabled
             for param, value in values:
                 param._base_value = value
+        for effect, _, values in self.kept:
+            for param, _ in values:
+                group = links.group_of(self.interface.project, param)
+                if group is not None:
+                    links.mark_in_step(self.interface.project, group)
         self.interface.project.dirty = True
         self.interface.controller.reload_tracks()
 
@@ -108,6 +112,18 @@ class JoinTuneMode(LoopTuning):
                 f"({(self.time - self.original) * 1000:+.0f} ms)")
 
     def _move(self, delta: float) -> bool:
+        from .. import pieces
+        from ..fades import FADE_IN, FADE_OUT
+        resolve = self.interface.controller._resolve_file
+        before, after = pieces.fade(self.before, FADE_OUT), pieces.fade(self.after, FADE_IN)
+        gone = pieces.none_left(self.interface.project, [e for e in (before, after) if e], delta,
+                                resolve)
+        if before is None and gone is None \
+                and self.time + delta - pieces.span(self.before, resolve)[0] < pieces.SAME_CUT:
+            gone = self.before
+        if gone is not None:
+            self.interface.notice(f"No further: nothing would be left of {gone.name}")
+            return True
         state = self._loop_state()
         self._set(self.time + delta)
         self._restart_loop(state)
@@ -115,16 +131,8 @@ class JoinTuneMode(LoopTuning):
         return True
 
     def _finish(self, keep: bool) -> bool:
-        controller = self.interface.controller
-        was_looping = controller.is_looping
-        controller.loop_stop()
         changed = self.time != self.original
-        if not keep and changed:
-            self._put_back()
-        controller.seek(self.position)
-        if was_looping:
-            controller.play()
-        self.interface.mode_manager.pop_mode()
+        self._leave(self._put_back if not keep and self.set_once else None)
         from ..interface import format_time
         if not changed:
             self._say(f"Join of {self.after.name}: unchanged")
@@ -140,11 +148,15 @@ class JoinTuneMode(LoopTuning):
                   "PageUp/PageDown move it, Space loops, Enter keeps, ESC puts back")
 
     def view(self):
+        from .. import pieces
         from ..interface import format_time
         page = Page()
         page.line(f"Join of {self.before.name} and {self.after.name}", style='class:bold')
         page.line(f"Join       {format_time(self.time)}   (was {format_time(self.original)}, "
                   f"moved {(self.time - self.original) * 1000:+.0f} ms)", at=True)
+        if self.linked:
+            names = pieces.owners_text(self.interface.project, self.linked)
+            page.line(f"Linked     {names}: moved with it")
         page.line(self.loop_line())
         page.blank()
         page.line("Insert/Delete +/-1 ms, Home/End +/-10 ms, PageUp/PageDown +/-100 ms "
@@ -176,7 +188,6 @@ class ShowJoinTuneMode(LoopTuning):
                                                interface.controller._resolve_file)
         self.slid = 0.0
         self.placement = 'across'
-        self.position = interface.controller.current_position
 
     def gone(self):
         if any(self.interface.index_of_track(b) is None for b in self.buses):
@@ -187,19 +198,11 @@ class ShowJoinTuneMode(LoopTuning):
         return self.time
 
     def get_key_bindings(self) -> List[KeyBinding]:
-        moves = [KeyBinding(key, lambda k: self._move(self.MOVES[k]),
-                            f"What follows the join {'earlier' if delta < 0 else 'later'} by "
-                            f"{self._ms(abs(delta))}", "Join")
-                 for key, delta in self.MOVES.items()]
-        return moves + [
+        return self.move_bindings("What follows the join", "Join") + [
             KeyBinding('a', lambda k: self._fit(), "Search again where what follows fits best",
                        "Join"),
             KeyBinding('u', lambda k: self._move(-self.slid), "Put it back as it was", "Join"),
-        ] + self.loop_bindings() + [
-            KeyBinding('enter', lambda k: self._finish(keep=True), "Keep it and exit", "Exit"),
-            KeyBinding('escape', lambda k: self._finish(keep=False), "Put it back and exit",
-                       "Exit"),
-        ]
+        ] + self.loop_bindings() + self.end_bindings("Keep it and exit", "Put it back and exit")
 
     def _slide(self, seconds: float):
         from .. import pieces
@@ -237,15 +240,7 @@ class ShowJoinTuneMode(LoopTuning):
         return True
 
     def _finish(self, keep: bool) -> bool:
-        controller = self.interface.controller
-        was_looping = controller.is_looping
-        controller.loop_stop()
-        if not keep:
-            self._slide(-self.slid)
-        controller.seek(self.position)
-        if was_looping:
-            controller.play()
-        self.interface.mode_manager.pop_mode()
+        self._leave(None if keep else lambda: self._slide(-self.slid))
         self._say(self._text() if keep else "The join put back as it was")
         return True
 

@@ -1181,6 +1181,15 @@ class Converter:
             "markers": self.markers}
 
 
+def print_notes(conversion):
+    """What the project made does not have as it was"""
+    for title, lines in (("Different", conversion.notes), ("Left out", conversion.left_out)):
+        if lines:
+            print(f"\n{title}:")
+            for line in lines:
+                print(f"- {line}")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="nama2mixlab", description="Make a MixLab project from a Nama project. The Nama "
@@ -1208,11 +1217,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(e, file=sys.stderr)
         return 1
     print(f"{output}: {len(project.tracks)} tracks, {len(project.markers)} markers")
-    for title, lines in (("Different", converter.notes), ("Left out", converter.left_out)):
-        if lines:
-            print(f"\n{title}:")
-            for line in lines:
-                print(f"- {line}")
+    print_notes(converter)
     return 0
 
 

@@ -120,11 +120,16 @@ does not package crates: its package downloads those of `Cargo.lock`.
   from the name the file is given there, so a new version changes nothing
   in it.  It lists the Rust crates to fetch, which must be those of
   `mixengine/Cargo.lock`: `tests/test_version.py` checks that.
+- `packaging/PKGBUILD` is Arch Linux's package.  It builds a release, from
+  GitHub's archive of its tag, and not the working tree; only the Rust
+  crates are downloaded besides.  So it builds a new version only once its
+  tag is on GitHub.  Being in that archive too, it cannot hold its
+  checksum: `updpkgsums` writes it in the copy for the AUR.
 - The version comes from `mixlab/__init__.py` (`mixlab --version` says
   it).  The engine crate has the same one, and `tests/test_version.py`
   checks that they agree.  A new version needs a section in CHANGES.md,
   the version in `mixengine/Cargo.toml` and `Cargo.lock` ("1.1.0" for
-  1.1), the spec's Version and `%changelog`, an entry at the top of
+  1.1), the spec's Version and `%changelog`, `pkgver` in the PKGBUILD, an entry at the top of
   `debian/changelog`, and the version and date in the `.TH` line of the
   manual pages.
 - The manual pages, in `man/`, are written by hand in man(7) markup.
@@ -343,6 +348,8 @@ mixlab/
   punch.py                A passage recorded again, in place
   pieces.py, pieces_ui.py A track made of pieces: cut, trimmed,
                           spliced, comped (see PIECES_DESIGN.md)
+  passages.py             What :cut-show and :copy-show do beside the sound:
+                          the markers, their automation, the stretches
   modes/                  The screens: tracks, markers, scenes, effects,
                           parameters, marker and scene screens, help,
                           log, export, devices, the : list; a track's

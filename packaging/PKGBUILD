@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Maintainer: Nicolas Pitre <nico@fluxnic.net>
+
+# Arch Linux's package of MixLab, built from a release's sources on GitHub.
+# In a directory with this file alone:
+#
+#   makepkg --syncdeps --install
+#
+# The engine works with the Python it was built for only: after an update of
+# Arch to another Python (3.14 to 3.15, say), build the package again.
+
+pkgname=mixlab
+pkgver=1.5
+pkgrel=1
+pkgdesc="Accessible digital audio workstation for the terminal"
+arch=(x86_64 aarch64)
+url="https://github.com/npitre/mixlab"
+# MixLab; the Rust crates linked into its engine
+license=('GPL-3.0-or-later AND MIT AND (MIT OR Apache-2.0) AND Unicode-3.0')
+depends=(dbus flac glibc libgcc libpipewire lilv mpg123 pipewire python python-numpy
+         python-soundfile python-yaml rubberband)
+# (clang: for bindgen)
+makedepends=(cargo clang)
+optdepends=('lame: MP3 export'
+            'libopusenc: Opus export'
+            'opusfile: Opus files'
+            "wireplumber: the devices' volumes"
+            "alsa-utils: the sound cards' volumes"
+            'rev-plugins: more effects'
+            'swh-plugins: more effects'
+            'lsp-plugins-lv2: more effects'
+            'x42-plugins: more effects'
+            'dragonfly-reverb-lv2: more effects'
+            'calf: more effects')
+# (the engine's C parts, compiled for link-time optimization by gcc, cannot be
+# linked by Rust)
+options=(!lto)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# (this file is in that archive too, so it cannot hold its checksum:
+# updpkgsums writes it here, for the AUR)
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    # The Rust crates, at the versions of Cargo.lock: the build is then offline
+    make crates
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    make RUST_CRATES=bundled
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    python3 mixlab.py --version
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    make install PREFIX=/usr DESTDIR="$pkgdir"
+    install -Dm644 NOTICES -t "$pkgdir/usr/share/licenses/$pkgname"
+}

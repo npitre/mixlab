@@ -59,9 +59,10 @@ class PieceListMode(Mode):
     - Enter: the piece's screen (its fades, its offset)
     - d d: take the piece out, the gap closed; Shift+D twice: a gap left
     - x, [ and ]: cut the track, trim the piece heard, at the position heard
-    - the : list: the joins (:hear-join, :tune-join, :fit-join) and
-      :move-here, :copy-here on the piece selected; :splice-out, :comp,
-      :comp-scene, :insert-take, :link-fades, :unpiece on the track
+    - the : list: the joins (:hear-join, :tune-join, :link-join,
+      :fit-join) and :move-here, :copy-here on the piece selected;
+      :splice-out, :comp, :comp-scene, :insert-take, :link-fades, :unpiece
+      on the track
     - Left/ESC: back to the track's screen
     """
 
@@ -95,10 +96,10 @@ class PieceListMode(Mode):
             KeyBinding(']', lambda k: self._on_track('trim_here', end=True),
                        "The piece heard ends at the position heard", "Track"),
             KeyBinding('@splice-out', lambda k: self._on_track('splice_out'),
-                       "Take out the passage from the marker reached to the next, what follows "
+                       "Take out a passage, its two ends chosen by ear, what follows "
                        "played earlier", "Track"),
             KeyBinding('@comp', lambda k: self._on_track('comp_here'),
-                       "Play the passage from the marker reached to the next from another take",
+                       "Play a passage, its two ends chosen by ear, from another take",
                        "Track"),
             KeyBinding('@comp-scene', lambda k: self._on_track('comp_scene'),
                        "Play every passage where a scene is used from another take", "Track"),
@@ -114,6 +115,9 @@ class PieceListMode(Mode):
             KeyBinding('@tune-join', lambda k: self._on_piece('tune_join'),
                        "Move the piece's join with the one before by ear, a loop across it",
                        "Piece"),
+            KeyBinding('@link-join', lambda k: self._on_piece('link_join'),
+                       "Link the piece's join with other tracks' at the same place: they move "
+                       "together", "Piece"),
             KeyBinding('@fit-join', lambda k: self._on_piece('fit_join'),
                        "The piece's sound slid to best continue the piece before it at their join",
                        "Piece"),

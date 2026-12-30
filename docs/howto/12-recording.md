@@ -56,7 +56,7 @@ from the microphone, or turn its level down, and record again.
 
 ## Listen
 
-Press `0` to go back to the start, then Space.  Your voice plays back.
+Press `0` to go back to the start, then Space to play.  You hear your voice.
 
 Not happy with it?  Press `d` twice on the track to delete it, and
 record again.

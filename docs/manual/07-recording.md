@@ -13,7 +13,7 @@ also record with nothing to play along with.
 
 To learn by doing, see the lessons on [recording](../howto/12-recording.md),
 [replacing a sentence](../howto/14-comping.md) and
-[recording along a song](../howto/15-overdubs.md).
+[recording along a song](../howto/16-overdubs.md).
 
 ## Choosing the input
 
@@ -72,12 +72,12 @@ mono](04-effects.md#stereo-to-mono) to the take.
 ### What you can do meanwhile
 
 Only what cannot spoil the take works.  You can go from one view to another,
-select another track, leave a screen, read the help with `?`, change
-volumes and pans, mute, and put a marker where something happens with the
-new marker key.  Any other key is refused, and the status line says so.
-Enter and `:` are among them, so open the screen you need before you record.
-In the markers view and in the list of pieces, Up and Down are refused too,
-as they would move the playback.
+select another track, leave a screen, read the help with `?`, change volumes
+and pans, mute, and put a marker where something happens with the [new marker
+key](05-markers-and-automation.md#making-a-marker).  Any other key is refused,
+and the status line says so.  Enter and `:` are among them, so open the screen
+you need before you record.  In the markers view and in the list of pieces, Up
+and Down are refused too, as they would move the playback.
 
 Recording past the end of the project makes the project longer.
 
@@ -218,7 +218,7 @@ views, on a track's screen and in the list of its pieces.
 | Shift+M | Hear the input through a new monitor track.  On a monitor track: off or on |
 | Space | Stop recording |
 | Ctrl+Space | Stop everything, monitoring too |
-| The new marker key | Put a marker while recording |
+| The [new marker key](05-markers-and-automation.md#making-a-marker) | Put a marker while recording |
 | `:input` | Choose the input |
 | `:measure-latency` | Measure how late the input records |
 

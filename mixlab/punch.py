@@ -178,4 +178,4 @@ def _place(ui, target, start: float, end: float, take: dict, relative) -> str:
     if until < end:
         text += ", stopped there"
     pieces_ui._done(ui, text)
-    return text
+    return ui.status_message

@@ -762,3 +762,17 @@ class DeviceInfoMode(Mode):
     def on_exit(self):
         unwatch(self.interface)
 
+
+
+def choose_input(interface, title: str, current: Optional[str], chosen):
+    """A list of what can be recorded from.  chosen(its name, "" for the
+    default one, and its label)"""
+    from ..engine import input_devices
+    from ..widgets.selector import choose
+    inputs = [("", "The default input")] + [(d["name"], d["label"]) for d in input_devices()]
+    if current and current not in [name for name, _ in inputs]:
+        inputs.append((current, current))   # (even an output not made an input)
+    choose(interface, title,
+           [(label + (" (current)" if name == (current or "") else ""), (name, label))
+            for name, label in inputs],
+           lambda found: chosen(*found), "Input unchanged")

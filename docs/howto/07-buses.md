@@ -24,6 +24,7 @@ here a compressor that holds the drums together.
 
 In the tracks view, type `:new-bus` and Enter, name it "Guitars", and
 press Enter.  The new bus appears at the end of the list.
+It is empty for now: no track goes there.
 
 Now send the guitars to it:
 
@@ -32,8 +33,15 @@ Now send the guitars to it:
 3. Choose Guitars in the list and press Enter.  The status line says
    "Electric guitar: to Guitars".
 
-Do the same for the Acoustic guitar.  Back in the tracks view, both say
-"to Guitars", and the Guitars bus sets their level together.
+Press the Left arrow key to go back to the tracks view, and do the same for
+the Acoustic guitar.  Then go back to the tracks view again: both rows now say
+"to Guitars".
+
+Press Space to play.  The song sounds as before: the guitars only take another
+way to the mix.  Now select the Guitars bus and press `-` a few times: both
+guitars go down together.  Press `s` on it, and you hear the two guitars and
+nothing else.  Press `s` again to hear the whole mix, and `=` to bring the
+guitars back up.
 
 ## Send a copy to the reverb
 
@@ -75,17 +83,31 @@ Reverb", with its level.  Press Enter on it to set how much of the
 Rhodes goes to the reverb: the higher, the more distant it sounds.  The
 Electric guitar and the vocals have one too: compare their levels.
 
-Now add one yourself, to the Rack tom: open it, select its last effect,
-type `:send` and Enter, choose Reverb and press Enter.  A "Send to
-Reverb" line appears in its effects.  Set its level as above, and
-listen to the drum fills.
+Now add one yourself, to the Rack tom:
+
+1. In the tracks view, select the Rack tom and press Enter to open it.
+2. Press the Down arrow key until its last effect, the highpass filter, is
+   selected.  The send is added after the effect that is selected, so it
+   will copy the sound as it is after all of them.
+3. Type `:send` and press Enter.
+4. Choose Reverb in the list and press Enter.  A "Send to Reverb" line
+   appears after the filter.
+5. Press Space to play, and press `s` to hear the Rack tom alone.  It is dry:
+   a solo leaves its reverberation out.  Press `s` again to hear the mix.
+6. Listen to the drum fills.  The send starts at 0 dB, which is a lot: the
+   tom sounds far away.  Press Enter on the send, then Enter on its level,
+   and press Down until the tom is close again, with just a little of the
+   room around it.  Press Enter to keep that level.
 
 ## Hear a bus on its own
 
-Solo a bus with `s` to hear what reaches it: on the Reverb bus, only
-the wet sound.  Soloing a track plays it without its sends: the
-dry sound only.  To hear the vocal with its reverb, send both to a bus
-of their own (a "Vocal" bus, its Output to Master) and solo that bus.
+In the tracks view, select the Reverb bus and press `s`, with the song
+playing.  You hear what the bus gives, which is only the wet sound of all
+the tracks that send to it: the band, as if you were in the next room.
+Press `s` again to hear the whole mix.
+
+A solo on a track does the opposite: you hear only its dry sound, without
+its sends.
 
 ## What you learned
 

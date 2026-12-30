@@ -257,6 +257,15 @@ class Automation:
         self.ramp_duration: Optional[float] = None  # None = use project default
         self.side: Optional[str] = None  # None = the project's point_side
 
+    def put(self):
+        """Put it on its marker and its parameter, in the place of any
+        disabled one there for this parameter: a marker has one of each"""
+        for old in list(self.marker.automations):
+            if old.parameter is self.parameter and not old.enabled:
+                old.remove()
+        self.marker.automations.append(self)
+        self.parameter.automations.append(self)
+
     def remove(self):
         """Remove this automation from both marker and parameter"""
         if self in self.marker.automations:
@@ -741,24 +750,15 @@ class Track:
             else:
                 self.effects.remove(effect)
             tail.append(effect)
-        if self.is_bus:
-            self.effects = [e for e in self.effects if e.effect_id != 'limiter']
-            for effect in self.effects:
-                effect.is_builtin = False
-            for effect in tail:
-                effect.is_builtin = True
-            self.effects = self.effects + tail
-            for effect in self.effects:
-                effect.ensure_on()
-            return
-        limiter = next((e for e in self.effects if e.effect_id == 'limiter'), None)
-        if limiter is None:
-            limiter = Effect('limiter', 'Limiter')
-            # (the engine's defaults: LIMITER_CEILING_DB, a true peak,
-            # and LIMITER_RELEASE_MS in mixengine/src/dsp.rs)
-            limiter.add_parameter('ceiling-db', -1.0)
-            limiter.add_parameter('release-ms', 50.0)
-        tail.append(limiter)
+        if not self.is_bus:
+            limiter = next((e for e in self.effects if e.effect_id == 'limiter'), None)
+            if limiter is None:
+                limiter = Effect('limiter', 'Limiter')
+                # (the engine's defaults: LIMITER_CEILING_DB, a true peak,
+                # and LIMITER_RELEASE_MS in mixengine/src/dsp.rs)
+                limiter.add_parameter('ceiling-db', -1.0)
+                limiter.add_parameter('release-ms', 50.0)
+            tail.append(limiter)
         self.effects = [e for e in self.effects if e.effect_id != 'limiter']
         for effect in self.effects:
             effect.is_builtin = False

@@ -24,7 +24,8 @@ confirmation.
   [the default ramps](#the-default-ramps).
 - [A device](#a-devices-screen), [the export](#the-export-screen),
   [the log](#the-log).
-- By ear: [a marker](#placing-a-marker-by-ear),
+- By ear: [a place](#choosing-a-place-by-ear),
+  [a marker](#placing-a-marker-by-ear),
   [an offset](#tuning-a-tracks-offset-by-ear),
   [a join](#tuning-a-join-by-ear),
   [a join of the whole project](#tuning-a-join-of-the-whole-project-by-ear).
@@ -98,6 +99,7 @@ own section.
 | `:stop` | Stop, and go back to the start | [2](02-listening.md#playing-and-stopping) |
 | `:goto` | Go to a time | [2](02-listening.md#moving-in-time) |
 | `:output` | Where the master mix plays | [3](03-tracks-buses-outputs.md#the-device-of-the-master-mix) |
+| `:set-marker-key` | Choose the key that makes a new marker | [5](05-markers-and-automation.md#making-a-marker) |
 | `:default-ramps` | The project's default ramps | [5](05-markers-and-automation.md#the-default-ramps) |
 | `:scene-from-marker` | Make a scene of the current marker's automations | [5](05-markers-and-automation.md#scenes) |
 | `:input` | Choose what to record from | [7](07-recording.md#choosing-the-input) |
@@ -129,6 +131,14 @@ See [chapter 1](01-screens-and-projects.md#lists-text-and-values).
 | Enter | Choose | Accept |
 | ESC | Close, and change nothing | Cancel |
 
+In a list where you can choose several rows, each has a box:
+
+| Key | Action |
+|-----|--------|
+| Space | Tick or untick the row (while you type: a space) |
+| * | Tick all the rows listed, or untick them |
+| Enter | Apply (while you type: go back to the list) |
+
 ## The top views
 
 In the tracks, markers, scenes and devices views.  See
@@ -140,10 +150,11 @@ In the tracks, markers, scenes and devices views.  See
 | Right or Shift+Right | The next view |
 | ESC | End a repeat |
 
-The **new marker key**, the one above Enter (in a terminal window, the one
-that types `\`), makes a marker at the position
+The **new marker key**, the one above Enter on many keyboards (in a terminal
+window, the one that types `\`), makes a marker at the position
 heard.  It works in the top views, on a track's screen and in the list of
-its pieces.  See [chapter 5](05-markers-and-automation.md#making-a-marker).
+its pieces.  `:set-marker-key` chooses another key: see
+[chapter 5](05-markers-and-automation.md#making-a-marker).
 
 ## The tracks view
 
@@ -159,9 +170,9 @@ See [chapter 3](03-tracks-buses-outputs.md#tracks).
 | `:new-bus` | Make a bus |
 | `:rename` | Rename it |
 | `:duplicate` | Copy it |
-| `:link-track` | Link its parameters with another track's |
+| `:link-track` | Link its parameters with those of other tracks |
 | `:duck` | Lower something else while it is heard |
-| `:comp` | Choose by ear which take plays the passage between two markers |
+| `:comp` | Choose by ear which take plays a passage |
 
 ## A track's screen
 
@@ -186,8 +197,8 @@ the pieces in [chapter 8](08-pieces.md), and ducking in
 | f | Tune the track's offset by ear |
 | x | Cut the track here |
 | [ / ] | The piece starts / ends here |
-| `:splice-out` | Take out the passage between two markers |
-| `:comp` | Choose by ear which take plays that passage |
+| `:splice-out` | Take out a passage |
+| `:comp` | Choose by ear which take plays a passage |
 | `:comp-scene` | Play every use of a scene from another take |
 | `:insert-take` | Play a whole take here, what follows later |
 | `:link-fades` | One length for all the fades |
@@ -195,6 +206,7 @@ the pieces in [chapter 8](08-pieces.md), and ducking in
 | `:move-here` / `:copy-here` | On a piece: it, or a copy, starts here |
 | `:hear-join` | On a piece: repeat its join with the one before |
 | `:tune-join` | On a piece: move that join by ear |
+| `:link-join` | On a piece: link that join with those of other tracks |
 | `:fit-join` | On a piece: shift its sound to continue the one before |
 | Left or ESC | Back |
 
@@ -253,8 +265,8 @@ See [chapter 8](08-pieces.md).
 | Shift+D twice | Take it out, and leave a silence |
 | x | Cut the track here |
 | [ / ] | The piece starts / ends here |
-| `:splice-out` | Take out the passage between two markers |
-| `:comp` | Choose by ear which take plays that passage |
+| `:splice-out` | Take out a passage |
+| `:comp` | Choose by ear which take plays a passage |
 | `:comp-scene` | Play every use of a scene from another take |
 | `:insert-take` | Play a whole take here, what follows later |
 | `:link-fades` | One length for all the fades |
@@ -262,6 +274,7 @@ See [chapter 8](08-pieces.md).
 | `:move-here` / `:copy-here` | It, or a copy of it, starts here |
 | `:hear-join` | Repeat its join with the one before |
 | `:tune-join` | Move that join by ear |
+| `:link-join` | Link that join with those of other tracks |
 | `:fit-join` | Shift its sound to continue the one before |
 | Left or ESC | Back to the track |
 
@@ -385,6 +398,26 @@ See [chapter 11](11-undo-and-trouble.md#the-log).
 | c | Clear it |
 | q | Quit MixLab |
 | Left or ESC | Leave |
+
+## Choosing a place by ear
+
+See [chapter 2](02-listening.md#choosing-a-place-by-ear).  Shift with F, G, H,
+V, B and N does the same as Insert, Home, PageUp, Delete, End and PageDown,
+and the new marker key puts Here where the playback is.  Once something is
+typed, these keys edit it, but Space still plays when you are in the list.
+
+| Key | Action |
+|-----|--------|
+| Up / Down | Select a place, and go there |
+| Tab / Shift+Tab | The next / previous marker |
+| Space | Play or pause |
+| Backspace | Play backward, or forward again.  With a text typed: erase a character |
+| Insert / Delete | Back / forward 1 second |
+| Home / End | Back / forward 8 seconds |
+| PageUp / PageDown | Back / forward 1 minute |
+| Left / Right | Move in the text |
+| Enter | Choose the place |
+| ESC | Choose none, and go back to where you were |
 
 ## Placing a marker by ear
 

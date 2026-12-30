@@ -2,6 +2,23 @@
 
 Newest first.
 
+## 1.5
+
+- **Choosing places by ear:** `:cut-show`, `:copy-show` and the export screen
+  ask for the start and the end in a list of the markers, where Space plays
+  from the place selected.  A time can be typed there, too.
+- **Cutting and copying a whole show:** markers, automation, scenes and
+  stretches follow the sound, and what is heard on each side of a join is
+  what was heard before.
+- **Joins on several tracks:** `:link-join` moves the same join on several
+  tracks together.  `:link-track` links several tracks at once.
+- **New marker key:** `:set-marker-key` chooses another one, for keyboards
+  where it is hard to find or to type.
+- A track's offset can be typed as minutes and seconds.
+- [Lesson 15](docs/howto/15-joining.md): joining two recordings.  Many other
+  lessons now say what each key does.
+- A package recipe for Arch Linux.
+
 ## 1.4.1
 
 - **Laptop keyboards:** Shift with F, G or H goes back in time, and Shift
@@ -13,7 +30,7 @@ Newest first.
   checks` only checks.  The Rust crates come from your distribution, or are
   downloaded: they are no longer in the repository.
 - Muting a track can be undone.
-- [Lesson 22](docs/howto/22-small-glitch.md): removing a small glitch.
+- [Lesson 23](docs/howto/23-small-glitch.md): removing a small glitch.
 
 ## 1.4
 
@@ -23,12 +40,12 @@ Newest first.
 - **Ducking:** `:duck` lowers a track or a bus while another one is heard:
   the music under a voice, the bass at each stroke of the kick.  More
   generally, `:envelope-send` moves any parameter with the loudness of a
-  sound.  [Lesson 20](docs/howto/20-ducking.md) shows how.
+  sound.  [Lesson 21](docs/howto/21-ducking.md) shows how.
 - **Sidechains:** `:send` can go to the sidechain input of a plugin: a
   compressor on the music that listens to the voice, for instance.
 - **Oscillator:** a new builtin effect that makes a sound of its own.  A
   slow one can move a volume (tremolo) or a pan, through an envelope send:
-  see [lesson 21](docs/howto/21-oscillators.md).
+  see [lesson 22](docs/howto/22-oscillators.md).
 - A project whose audio files are missing opens, the tracks that play them
   silent: another file can be chosen for them.
 - **A manual:** [docs/manual](docs/manual/README.md) documents every

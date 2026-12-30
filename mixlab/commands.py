@@ -87,12 +87,12 @@ class CommandRegistry:
 
             # Navigation commands
             Command("goto", "Go to time position (seconds, M:SS or H:MM:SS)", self._cmd_goto, "Navigation"),
-            Command("cut-show", "Take out the passage from the marker reached to the next, from "
-                    "every track, the markers after it earlier too",
+            Command("cut-show", "Take a passage, its two ends chosen by ear, out of every track, "
+                    "the markers after it earlier too",
                     lambda ui: __import__('mixlab.pieces_ui', fromlist=['cut_show']).cut_show(ui),
                     "Pieces"),
-            Command("copy-show", "Play the passage from the marker reached to the next again "
-                    "at another marker, in every track, what follows later",
+            Command("copy-show", "Play a passage again at another place, the three chosen by ear, "
+                    "in every track, what follows later",
                     lambda ui: __import__('mixlab.pieces_ui', fromlist=['copy_show']).copy_show(ui),
                     "Pieces"),
             Command("tune-show-join", "Slide what follows a cut or copy of the whole song, at "
@@ -100,6 +100,9 @@ class CommandRegistry:
                     lambda ui: __import__('mixlab.pieces_ui',
                                           fromlist=['tune_show_join']).tune_show_join(ui),
                     "Pieces"),
+
+            Command("set-marker-key", "Choose the key that makes a new marker, for this keyboard",
+                    self._cmd_set_marker_key, "Markers"),
 
             # Display commands
             Command("help", "Show help", self._cmd_help, "Help"),
@@ -124,7 +127,7 @@ class CommandRegistry:
 
     def _cmd_history(self, interface):
         """The steps, newest first; Enter: the project as that step left it"""
-        from .widgets.selector import GenericSelector
+        from .widgets.selector import GenericSelector, matching
         history = interface.history
         if interface.project is None:
             interface.notice("No project loaded")
@@ -143,10 +146,6 @@ class CommandRegistry:
         start = "The project as loaded" if not history.trimmed else "The oldest state kept"
         rows.append((("(now) " if history.position == 0 else "") + start, "0"))
 
-        def items(text):
-            words = text.lower().split()
-            return [r for r in rows if all(w in r[0].lower() for w in words)]
-
         def chosen(value):
             interface.mode_manager.pop_mode()
             interface.go_back_to(int(value))
@@ -156,7 +155,8 @@ class CommandRegistry:
             interface.status_message = "History closed, nothing changed"
 
         selector = GenericSelector(
-            interface=interface, title=f"History ({len(history.steps)} change{'s' if len(history.steps) != 1 else ''})", get_items=items,
+            interface=interface, title=f"History ({len(history.steps)} change{'s' if len(history.steps) != 1 else ''})",
+            get_items=lambda text: matching(rows, text),
             on_select=chosen, on_cancel=cancel, prompt="Selection filter: ")
         interface.mode_manager.push_mode(selector)
         # (the selection on the state now)
@@ -174,36 +174,20 @@ class CommandRegistry:
     def _cmd_input(self, interface):
         """A list of what can be recorded from; the one chosen is taken at
         the next take"""
-        from .engine import input_devices
-        from .widgets.selector import GenericSelector
+        from .engine import save_chosen_input
+        from .modes.devices import choose_input
         ctl = interface.controller
-        rows = [("The default input" + (" (current)" if not ctl.input else ""), "")]
-        rows += [(d["label"] + (" (current)" if d["name"] == ctl.input else ""), d["name"])
-                 for d in input_devices()]
-        # (the one recorded from, even an output not made an input)
-        if ctl.input and ctl.input not in [name for _, name in rows]:
-            rows.append((f"{ctl.input} (current)", ctl.input))
-        names = {name: label.replace(" (current)", "") for label, name in rows}
 
-        def items(text):
-            words = text.lower().split()
-            return [r for r in rows if all(w in r[0].lower() for w in words)]
-
-        def chosen(name):
-            from .engine import save_chosen_input
-            interface.mode_manager.pop_mode()
+        def chosen(name, label):
             off = ctl.set_input(name)
             save_chosen_input(name)
-            interface.status_message = (f"Recording from {names.get(name, name)}"
+            interface.status_message = (f"Recording from {label}"
                                         + (f"; {off.name} turned off" if off else ""))
+        choose_input(interface, "Record from", ctl.input, chosen)
 
-        def cancel():
-            interface.mode_manager.pop_mode()
-            interface.status_message = "Input unchanged"
-
-        interface.mode_manager.push_mode(GenericSelector(
-            interface=interface, title="Record from", get_items=items, on_select=chosen,
-            on_cancel=cancel, prompt="Selection filter: "))
+    def _cmd_set_marker_key(self, interface):
+        from .modes.marker import MarkerKeyMode
+        interface.mode_manager.push_mode(MarkerKeyMode(interface))
 
     def _cmd_measure_latency(self, interface):
         interface.measure_latency()

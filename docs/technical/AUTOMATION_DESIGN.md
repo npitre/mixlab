@@ -80,8 +80,9 @@ does nothing to a parameter it does not set.
 
 Layer order, from the bottom: base and point automations; then the
 stretches: one inside another (both its markers within the other's span)
-is above it; otherwise the one starting later is above, and of two
-starting together the shorter.  So adjacent stretches (Talk ending where
+is above it; otherwise the one starting later is above; of two starting at
+the same time at two markers, the one at the later marker, and at the same
+marker, the shorter.  So adjacent stretches (Talk ending where
 the next Talk starts) simply crossfade, and colliding ramps stay defined.
 
 Two stretches setting the same parameter and meeting at a marker
@@ -205,7 +206,7 @@ for everybody is changed once, at any use, after one Shift+E.
 | Key | Action |
 |-----|--------|
 | Shift+A | Point automation at the current marker |
-| Shift+U | Stretch: the parameter takes this value from the current marker until a marker (Enter: the next one; or type its number) |
+| Shift+U | Stretch: the parameter takes this value from the current marker until a marker, chosen by ear (Enter: the next one) |
 | Shift+S | Apply a scene from the current marker until a marker (choose the scene, then the end as for Shift+U) |
 | Shift+E | Cycle the edit target |
 | Shift+X | Remove the edit target's value for this parameter (an override: back to the scene's value) |

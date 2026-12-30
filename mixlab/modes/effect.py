@@ -92,8 +92,8 @@ class EffectListMode(Mode):
             KeyBinding('up', lambda k: self._navigate_up(), "Previous line: an effect; above them, the track's details", "Navigation"),
             KeyBinding('down', lambda k: self._navigate_down(), "Next line: an effect; below them, where it goes", "Navigation"),
 
-            KeyBinding('s-up', lambda k: self._shuffle_effect_up(), "Move the effect up in the chain", "Actions"),
-            KeyBinding('s-down', lambda k: self._shuffle_effect_down(), "Move the effect down in the chain", "Actions"),
+            KeyBinding('s-up', lambda k: self._shuffle_effect(-1), "Move the effect up in the chain", "Actions"),
+            KeyBinding('s-down', lambda k: self._shuffle_effect(+1), "Move the effect down in the chain", "Actions"),
             KeyBinding('a', lambda k: self._add_effect(), "Add an effect after the selected one (on the track's details: at the start)", "Actions"),
             KeyBinding('d', lambda k: self._delete_effect(), "Delete the effect (press twice)", "Actions"),
             KeyBinding('b', lambda k: self._toggle_effect(), "Bypass on/off", "Actions"),
@@ -106,10 +106,10 @@ class EffectListMode(Mode):
             KeyBinding(']', lambda k: self._pieces('trim_here', end=True),
                        "The piece heard ends at the position heard", "Pieces"),
             KeyBinding('@splice-out', lambda k: self._pieces('splice_out'),
-                       "Take out the passage from the marker reached to the next, what follows "
+                       "Take out a passage, its two ends chosen by ear, what follows "
                        "played earlier", "Pieces"),
             KeyBinding('@comp', lambda k: self._pieces('comp_here'),
-                       "Play the passage from the marker reached to the next from another take",
+                       "Play a passage, its two ends chosen by ear, from another take",
                        "Pieces"),
             KeyBinding('@comp-scene', lambda k: self._pieces('comp_scene'),
                        "Play every passage where a scene is used from another take",
@@ -128,6 +128,9 @@ class EffectListMode(Mode):
             KeyBinding('@tune-join', lambda k: self._on_piece('tune_join'),
                        "Move the piece's join with the one before by ear, a loop across it",
                        "Pieces"),
+            KeyBinding('@link-join', lambda k: self._on_piece('link_join'),
+                       "Link the piece's join with other tracks' at the same place: they move "
+                       "together", "Pieces"),
             KeyBinding('@hear-join', lambda k: self._on_piece('hear_join'),
                        "Repeat the piece's join with the one before: a second each side",
                        "Pieces"),
@@ -227,54 +230,33 @@ class EffectListMode(Mode):
             return True
         return False
 
-    def _shuffle_effect_up(self) -> bool:
-        """Move the selected effect up in the chain"""
+    def _effect_here(self):
+        """The track and its effect selected, for the effect keys; (None,
+        None), and the status says why, if there is none"""
         if self._not_on_track():
-            return True
+            return None, None
         track = self._get_current_track()
         if not track or not track.effects:
             self.interface.notice("No effects available")
-            return True
+            return None, None
+        return track, track.effects[self.selected_effect_idx]
 
+    def _shuffle_effect(self, delta: int) -> bool:
+        """Move the selected effect in the chain, up (-1) or down (1)"""
+        track, effect = self._effect_here()
+        if effect is None:
+            return True
+        there = self.selected_effect_idx + delta
         if self._pinned(track, self.selected_effect_idx):
             return self._refuse_pinned(track)
-        if self.selected_effect_idx <= 0:
-            self.interface.notice("Already at top")
-            return True
-        if self._pinned(track, self.selected_effect_idx - 1):
-            self.interface.status_message = "The volume stays first"
-            return True
-
-        effect = track.effects[self.selected_effect_idx]
-
-        self._move_effect(track, -1)
-        self.interface.status_message = f"Moved {effect.name} up"
-
-        return True
-
-    def _shuffle_effect_down(self) -> bool:
-        """Move the selected effect down in the chain"""
-        if self._not_on_track():
-            return True
-        track = self._get_current_track()
-        if not track or not track.effects:
-            self.interface.notice("No effects available")
-            return True
-
-        if self._pinned(track, self.selected_effect_idx):
-            return self._refuse_pinned(track)
-        if self.selected_effect_idx >= len(track.effects) - 1:
-            self.interface.notice("Already at bottom")
-            return True
-        if self._pinned(track, self.selected_effect_idx + 1):
-            self.interface.notice("Volume, pan and the limiter stay last")
-            return True
-
-        effect = track.effects[self.selected_effect_idx]
-
-        self._move_effect(track, 1)
-        self.interface.status_message = f"Moved {effect.name} down"
-
+        if not 0 <= there < len(track.effects):
+            self.interface.notice("Already at top" if delta < 0 else "Already at bottom")
+        elif self._pinned(track, there):
+            self.interface.notice("The volume stays first" if delta < 0
+                                  else "Volume, pan and the limiter stay last")
+        else:
+            self._move_effect(track, delta)
+            self.interface.status_message = f"Moved {effect.name} {'up' if delta < 0 else 'down'}"
         return True
 
     def _pinned(self, track, index: int) -> bool:
@@ -541,14 +523,9 @@ class EffectListMode(Mode):
 
     def _delete_effect(self) -> bool:
         """Delete the selected effect"""
-        if self._not_on_track():
+        track, effect = self._effect_here()
+        if effect is None:
             return True
-        track = self._get_current_track()
-        if not track or not track.effects:
-            self.interface.notice("No effects available")
-            return True
-
-        effect = track.effects[self.selected_effect_idx]
 
         if effect.is_builtin:
             return self._refuse_pinned(track)
@@ -574,14 +551,9 @@ class EffectListMode(Mode):
 
     def _toggle_effect(self) -> bool:
         """Toggle effect enabled/disabled"""
-        if self._not_on_track():
+        track, effect = self._effect_here()
+        if effect is None:
             return True
-        track = self._get_current_track()
-        if not track or not track.effects:
-            self.interface.notice("No effects available")
-            return True
-
-        effect = track.effects[self.selected_effect_idx]
 
         self.interface.controller.toggle_effect(track, effect)
 
@@ -595,13 +567,10 @@ class EffectListMode(Mode):
         the track's details, the track"""
         if self.on_track:
             return self.details._edit_name()
-        if self._not_on_track():
+        _, effect = self._effect_here()
+        if effect is None:
             return True
-        track = self._get_current_track()
-        if not track or not track.effects:
-            self.interface.notice("No effects available")
-            return True
-        rename_effect(self.interface, track.effects[self.selected_effect_idx])
+        rename_effect(self.interface, effect)
         return True
 
     def _open(self) -> bool:
@@ -1315,9 +1284,8 @@ def choose_destination(interface, track, title: str, chosen, current=None,
     """Where the track can send, from a list: a bus (not one feeding it; the
     master mix: one nothing else goes or sends to), or the sidechain input of
     an effect (sidechains.py).  chosen(a bus, a Moved, or None)."""
-    from ..widgets.selector import GenericSelector
+    from ..widgets.selector import choose
     project = interface.project
-    manager = interface.mode_manager
     if track.is_mix:
         buses = project.mix_targets()
         if current is not None and not any(b is current for b in buses):
@@ -1338,22 +1306,10 @@ def choose_destination(interface, track, title: str, chosen, current=None,
 
     def same(dest):
         return dest is current or (isinstance(dest, sidechains.Moved) and dest == current)
-    items = [(name + (" (current)" if same(dest) else ""), str(i))
-             for i, (name, dest) in enumerate(choices)]
 
-    def select(value):
-        manager.pop_mode()
-        chosen(choices[int(value)][1])
-
-    def cancel():
-        manager.pop_mode()
-        interface.status_message = "Unchanged"
-
-    manager.push_mode(GenericSelector(
-        interface=interface, title=title,
-        get_items=lambda text: [(d, v) for d, v in items
-                                if all(w in d.lower() for w in text.lower().split())],
-        on_select=select, on_cancel=cancel, prompt="Selection filter: "))
+    choose(interface, title,
+           [(name + (" (current)" if same(dest) else ""), dest) for name, dest in choices],
+           chosen, "Unchanged")
     return True
 
 
@@ -1458,25 +1414,11 @@ def prompt_value(interface, track, effect, param, info, done, automation=None):
         return interface.param_service.context(track, effect, param).value
 
     if info and info.kind == "choice" and info.choices:
-        from ..widgets.selector import GenericSelector
+        from ..widgets.selector import choose
         now = current()
-
-        def items(filter_text):
-            words = filter_text.lower().split()
-            return [(label + (" (current)" if abs(v - now) < 1e-4 else ""), repr(v))
-                    for v, label in info.choices if all(w in label.lower() for w in words)]
-
-        def chosen(value):
-            interface.mode_manager.pop_mode()
-            apply(float(value))
-
-        def cancel():
-            interface.mode_manager.pop_mode()
-            interface.status_message = "Unchanged"
-
-        interface.mode_manager.push_mode(GenericSelector(
-            interface=interface, title=f"{param.name}: choose", get_items=items,
-            on_select=chosen, on_cancel=cancel, prompt="Selection filter: "))
+        choose(interface, f"{param.name}: choose",
+               [(label + (" (current)" if abs(v - now) < 1e-4 else ""), v) for v, label in info.choices],
+               lambda value: apply(float(value)), "Unchanged")
         return
 
     lo, hi = (info.min, info.max) if info else (None, None)

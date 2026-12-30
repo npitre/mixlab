@@ -1,146 +1,221 @@
 # Lesson 14: Replacing a sentence
 
-You listen to your reading again, and one sentence sounds flat.  Rather
-than record everything again, you record that sentence alone and put
-it in place of the old one.  Putting together the best parts of several
-takes is called comping.
+You listen to your reading again, and one sentence sounds flat.  You do
+not have to record everything again.  In this lesson, you read that
+sentence once more, and MixLab puts it in the place of the old one.
+You can read it as many times as you like, and keep the best.
 
-This lesson goes on from [lesson 13](13-cutting.md).
+Putting together the best parts of several takes is called comping.  A
+take is one recording, from the moment you start it to the moment you stop
+it.
+
+This lesson goes on from [lesson 13](13-cutting.md), with the reading that
+you recorded and cut.  Open it:
+
+```bash
+mixlab reading.mixlab
+```
 
 ## Mark the sentence
 
-Put a marker where the sentence starts and one where it ends, as in
-[lesson 4](04-markers.md): the new marker key, then `f` to put each
-exactly in place.  Rename them "Redo start" and "Redo end" if you like.
+MixLab must know where the sentence starts, and where it ends.  You say it
+with two markers ([lesson 4](04-markers.md)).
 
-## Make room for the new reading
+1. Press the Right arrow key to go from the tracks view to the markers
+   view.
+2. Press Space to play, and choose a sentence to replace.  Pause with Space
+   when you know which one.
+3. Go back to a few seconds before it: Home goes back 8 seconds, and Insert
+   one second.  Press Space to play.  When you hear the pause just before the
+   sentence, press the [new marker key](04-markers.md#the-new-marker-key).
+   Let it play, and press the key again in the pause just after the sentence.
+4. Press Space to stop.  There are two new markers in the list.  Select
+   the first one with Up or Down, type `:rename` and Enter, press Ctrl+U
+   or Backspace to erase the name offered, type `Redo start`, and press
+   Enter.
+5. Do the same with the second one, and name it `Redo end`.
 
-Open the Reading track (Enter), then the list of its pieces (Enter on
-its Pieces line).  Go to the first marker and press `x`, then go to the
-second marker and press `x` again: the sentence is now a piece of its
-own.  Select it and press Shift+D twice.  It is taken out, and its
-place is left silent.
+Both markers should be in a silence, somewhere between two sentences.  The
+exact place does not matter, as long as no word is cut.  To check, select
+"Redo start" and press `f`, which opens a screen to place it by ear, then
+Space.  One second of sound plays over and over, just after the marker: you
+should hear a short silence, then the first word.  Press the Left arrow key
+twice, and you hear what is just before the marker: the end of the sentence
+before.  If the marker is in a word, move it: on this screen, Home and End
+move the marker 10 milliseconds earlier or later.  Press Enter to keep it
+there.
 
-Play across it: you hear the sentence before, a silence as long as the
-old sentence, then the sentence after.
+Do the same for "Redo end".  If the sound still plays after that, press
+Space to stop it.
 
-## Record the new reading
+## Read it again
 
-1. Go a few seconds before the silence: the sentence before it is a
-   good lead-in.
-2. Press Shift+R.  The reading plays, and you are recorded.
-3. When the silence comes, read the sentence again, at about the same
-   pace as before: the silence is as long as the old reading.
-4. Press Shift+R to stop when the next sentence has started.
+Read these steps to the end before you start, because the recording begins at
+once.
 
-The new recording is a track of its own, "Reading take 1", next to
-Reading.  Press Left twice, to leave the list of pieces, then the
-track: you see it in the tracks view.
+1. Press the Left arrow key to go back to the tracks view, and select
+   the Reading track.
+2. Press `g`, type `redo start` and press Enter.
+3. Press Shift+P.  MixLab goes back four seconds, and plays.  You hear the
+   sentence before the one to replace: listen to its pace and its tone, to
+   go on in the same way.
+4. Then comes a silence.  It is your turn: read the sentence.
+5. Wait.  When you hear your old voice again, with the next sentence,
+   press Space to stop.
 
-## Put it in place
+You are back at the marker, and the new sentence is in place.  Look at the
+track: it now says that it is made of pieces.  One of them plays your new
+recording.
 
-1. Select Reading again and press Enter.
-2. Go to the first marker, for instance with `g` and its number.
-3. Type `:comp` and Enter.  The passage between this marker and the
-   next plays over and over, with a second before and after, and MixLab
-   lists what it can play there:
+To listen, press Home to go back 8 seconds, then Space to play.  Press Space
+again to stop.
+
+## Not good enough?  Try again
+
+- **You did not like it**: press Shift+P again.  MixLab remembers which
+  sentence it was, so you do not even have to go back to the marker.
+- **You stumble while you read**: press Shift+P at once, without stopping.
+  MixLab forgets that try, goes back four seconds, and starts over.
+
+Do it now, even if you were happy with the first one: you need two or
+three takes for what follows.
+
+## Choose the best one
+
+Each time you recorded, the new take replaced the one before.  But none of
+them is lost.  To compare them:
+
+1. In the tracks view, select Reading.
+2. Press `g`, type `redo start` and press Enter.
+3. Type `:comp` and press Enter.  MixLab asks where the passage starts, with a
+   list of the markers.  "Redo start" is selected, because you are there: press
+   Enter.
+4. MixLab asks where the passage ends.  The next marker, "Redo end", is selected:
+   press Enter.  Another list opens, and the sentence plays over and over, with
+   one second before and after it:
 
    ```
-   > As it is (silent) (now)
-     Take 1, 25 min 10 s ago
-     Track Reading take 1, 2 min 5 s ago
-     This track's Take-1-1.flac, placed at -0:02.700
+   > As it is (3 pieces) (now)
+     Take 1, 9 min 12 s ago
+     Take 2, 2 min 5 s ago
+     Take 3, 48 s ago
      Another file...
    ```
 
-   The first line, marked "(now)", is the silence you hear.  Take 1 and
-   the lines that begin with "This track's" are your old recording: it has
-   a line for each time you closed a gap in lesson 13.  You do not need
-   them here.
-4. Press Up or Down until "Track Reading take 1" is selected.  You now
-   hear the new sentence between the old ones.  Go back and forth as
-   much as you like to compare.  Space stops the sound and starts it
-   again.
-5. Press Enter to keep the new sentence.  ESC would have put the
-   silence back.
+   The first line is what plays there now.  Take 1 is your first recording,
+   the whole reading.  The others are your new tries, and the latest
+   one is the last.  You may see more lines than here, if you cut the
+   reading in lesson 13.
+5. Press the Down arrow key: you hear the next take in the same place.  Go up
+   and down as often as you like.  You hear each one between the sentences
+   that surround it, which is the best way to judge.
+6. When the one you prefer is selected, press Enter.  ESC would have left
+   everything as it was.
 
-The joins fade with equal power, which keeps the loudness even between two
-different recordings.
+If a line says "only until" and a time, you stopped that recording before the
+end of the passage.  It does not matter if you had finished the sentence.
 
-## Tidy up
+The sound goes on after you press Enter.  Press Space to stop it.
 
-The "Reading take 1" track still plays in full, over everything.  In
-the tracks view, select it and press `d` twice to delete it.  Its file
-stays in the `takes` folder, and the piece you put in place still plays
+## When the new sentence is longer
+
+So far, the new sentence had to fit in the place of the old one.  If you
+read more slowly, or if you change the text, its end is cut off.  In that
+case, take the old sentence out completely, record the new one apart,
+and insert it.  What follows then comes later, by as much as needed.
+
+Try it on the same sentence, for practice.
+
+### Take the old one out
+
+1. In the tracks view, select Reading and press Enter to open it.
+2. Press `g`, type `redo start` and press Enter.
+3. Type `:splice-out` and press Enter.  As with `:comp`, MixLab asks where the
+   passage starts: "Redo start" is selected, so press Enter.
+4. It then asks where the passage ends: "Redo end" is selected, so press Enter.
+   All that is between the two is taken out, and what follows comes earlier to
+   close the gap.
+
+Play from a little before: the sentence is gone.
+
+### Record the new one after the end
+
+1. Press the Left arrow key to go back to the tracks view, then the Right
+   arrow key to go to the markers view.
+2. Press the Down arrow key until "End", the last row, is selected: you
+   are at the end of the reading.  Press End to go 8 seconds further.
+   There is nothing there, so nothing else plays while you record.
+3. Press Shift+R.  Wait a second, read the new sentence, wait a second, and
+   press Shift+R to stop.
+
+This recording is a track of its own.  Press the Left arrow key to go back
+to the tracks view: it is there, named "Reading take 1" or something like
 it.
 
-## Fix the joins
+### Insert it
 
-In the list of Reading's pieces, select the new piece, then the piece
-after it, and use `:hear-join` and `:tune-join` on each, as in lesson
-13, until the sentence comes in and goes out naturally.
+1. Select Reading and press Enter to open it.
+2. Press `g`, type `redo start` and press Enter.  This is where the old
+   sentence was.
+3. Type `:insert-take` and press Enter.  MixLab asks which take: select
+   the one you just recorded, which is the first of the list, with the
+   Down arrow key, and press Enter.
 
-## The short way: Shift+P
+The status line says that it is inserted, and by how much what follows is
+now later.  Play from a little before.  The new sentence is there, but with
+too much silence around it.
 
-You now know what putting a new reading in place is made of.  MixLab can
-do all of it with one key.  Try it on another sentence:
+### Cut the silence around it
 
-1. Put a marker where the sentence starts and one where it ends.
-2. In the tracks view, select Reading.  Go to the first marker and press
-   Shift+P.
-3. You hear the four seconds before the sentence, then silence: read it.
-   When you hear your old voice again, press Space.
+This is what you did in lesson 13:
 
-The new reading is in place, and you are back where it starts.  Press
-Space to listen, and Space again to stop.  Not good enough?  Press
-Shift+P to try again: MixLab remembers which sentence it was.  If you stumble while recording, press Shift+P at
-once: MixLab forgets that try and starts over.
+1. In the Reading track, go up to the Pieces line with the Up arrow key, and
+   press Enter.  The list of pieces opens.
+2. Go to just before the first word of the new sentence.  Play and pause
+   to find it, and use Insert and Delete to go back and forward by one
+   second.  Press `x` to cut there.
+3. The piece after the cut is now selected.  The silence is the piece before
+   it: press the Up arrow key, then `d` twice.
+4. Go to just after the last word of the new sentence, and press `x`.  This
+   time, the piece that is selected is the silence: press `d` twice.
 
-To come back to an earlier try, go to the first marker, select the
-track, and type `:comp`: your tries are in the list, each with the time you
-recorded it.  Move with Up and Down to hear them, and press Enter on the
-best one.
+Play it all again.  If a pause is now too short, press Ctrl+Z until the
+silence is back, and leave a little more of it.
 
-## Another way: insert it
+### Tidy up
 
-The new reading above must fit in the old one's place: read more
-slowly, its end is cut off where the next sentence starts.  When it
-does not fit, or when you would rather record the new reading on its
-own, insert it instead.  Start from the reading as it was before this
-lesson: Ctrl+Z takes you back.
+The track "Reading take 1" still plays, after the end of the reading.  You
+do not need it any more:
 
-1. Take the old sentence out with `d` twice, as in lesson 13: the gap
-   closes.  You are now where it was.
-2. Go after the end of the reading, press Shift+R, read the sentence
-   again, and press Shift+R to stop.  It becomes the "Reading take 1"
-   track.
-3. Go back to where the old sentence was, open Reading, and type
-   `:insert-take`.  Choose "Reading take 1".  The whole new recording
-   plays there, and everything after it plays later by its length:
+1. Press the Left arrow key twice, to go back to the tracks view.
+2. Select "Reading take 1" and press `d` twice.
 
-   ```
-   Reading: takes/Reading-take-1-1.flac inserted at 0:23.000, what follows 4.200 s later
-   ```
+The recording itself stays in the `takes` folder, so Reading still plays
+its sentence.
 
-4. The new recording has silence before and after the sentence.  Cut it
-   away as in lesson 13, in the list of Reading's pieces: `x` where the
-   sentence starts, `d` twice on the silent piece before it; then `x`
-   where it ends, and `d` twice on the silent piece after it.
-5. Delete the "Reading take 1" track, as above.
+## If you hear where it was put in
 
-Nothing has to fit: the reading takes the room it needs.
+Listen once more to the whole passage.  If a breath is cut, or if the new
+sentence starts too soon after the one before, move the join by ear, as
+in [lesson 13](13-cutting.md#listen-to-a-join-and-fix-it): in the list of
+Reading's pieces, select the piece that starts at the join, and type
+`:tune-join`.
 
-## Takes recorded elsewhere
+A new sentence can also be louder or softer than the rest, if you were not
+at the same distance from the microphone.  Each piece has a volume of its
+own: press Enter on it in the list of pieces, then set its Volume/Gain, as in
+[lesson 5](05-effects.md#set-an-effect-its-parameters).
 
-"Another file..." in the list opens the file browser: a recording made
-with another program can be comped in the same way.
+Then type `:save` and press Enter.
 
 ## What you learned
 
-- Shift+D twice leaves a place for a new reading.
-- Shift+R records it, playing the reading before it as a lead-in.
-- `:comp` lets you hear a passage from each take, and keep the best.
-- Shift+P does it all in one go, try after try.
-- `:insert-take` plays a take whole where you are, and makes room for it.
+- Two markers, in the silence before and after, say which sentence to
+  replace.
+- Shift+P records it again, and puts it in place.  Press it again to
+  try again.
+- `:comp` lets you hear all your takes in place, and keep the best.
+- `:splice-out`, then `:insert-take`, replace a sentence with one of
+  another length.
 
-Next: [Lesson 15: Recording along a song](15-overdubs.md).
+Next: [Lesson 15: Joining two recordings](15-joining.md).

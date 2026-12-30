@@ -47,9 +47,22 @@ sample width for WAV, and so on.  The defaults are good choices.
 
 ## Export only a part
 
-The Start and End lines can be markers or times: Enter on Start, choose Vocals
-1; Enter on End, choose Outro.  The Duration line says how long the
-part is.
+The Start and End lines say what part of the project goes to the file.  To
+export from Vocals 1 to Outro:
+
+1. Go to the Start line and press Enter.  A list opens, with the start of the
+   project and the markers.
+2. Press the Down arrow key until Vocals 1 is selected.  The playback goes to each
+   marker you select, so you can press Space to hear what is there, and
+   Space again to pause.  A pause away from a marker selects a line named
+   "Here": it stands for the place where you paused, and you can choose it too.
+3. With Vocals 1 selected, press Enter.
+4. Go to the End line and press Enter.  Select Outro in the same way, and press
+   Enter.
+
+The Duration line says how long the part is.  To go back to the whole
+project, choose the first line of the list for Start, and the last one
+for End.
 
 ## Export one track or bus alone: stems
 

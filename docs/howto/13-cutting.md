@@ -113,10 +113,25 @@ and Fade out with their length, which you change as any value (lesson
 
 ## Take out a whole passage
 
-To take out a longer passage, put a marker at its start and one at its
-end (lesson 4).  Go to the first marker and type `:splice-out`: the
-passage between the two markers is taken out, and what follows plays
-earlier.
+To take out a longer passage, you do not have to cut it first.  You tell
+MixLab where it starts and where it ends:
+
+1. Type `:splice-out` and press Enter.  MixLab asks where the passage starts, with
+   a list of the markers.
+2. Press Space to play, and Space again to pause where the passage starts.  A line
+   named "Here" is now selected, with the time of this place.  To correct it, Insert goes
+   back by one second and Delete goes forward by one second.
+3. Press Enter to choose this place.
+4. MixLab asks where the passage ends.  Find the end in the same way, and press
+   Enter.
+
+The passage is taken out of this track, and what follows plays earlier.  If you
+change your mind before the last Enter, press ESC: nothing is cut, and you are
+back where you were.
+
+If you have markers at these places (lesson 4), choose them in the list with the Up
+and Down arrow keys instead.  Each time you select one, you go to that place, so
+you can press Space to hear it.
 
 ## Save
 

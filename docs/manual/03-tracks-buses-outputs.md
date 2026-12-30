@@ -118,7 +118,8 @@ microphone that was far from its source.
 - A negative offset leaves out the beginning of the file, by that much.
 
 **Enter** on the Offset line lets you type it: `0.25` is a quarter of a
-second, and `-12 ms` is 12 milliseconds earlier.
+second, `44:06.5` is 44 minutes and 6.5 seconds, and `-12 ms` is 12
+milliseconds earlier.
 
 **`f`**, anywhere on the track's screen, tunes it by ear.  A short loop
 plays from the place where you are, all the tracks together, and starts
@@ -346,9 +347,9 @@ In the tracks view:
 | `:new-bus` | Make a bus |
 | `:rename` | Rename it |
 | `:duplicate` | Copy it |
-| `:link-track` | Link its parameters with another track's (see [Linking two tracks](06-links-and-ducking.md#linking-two-tracks)) |
+| `:link-track` | Link its parameters with those of other tracks (see [Linking whole tracks](06-links-and-ducking.md#linking-whole-tracks)) |
 | `:duck` | Lower something else while it is heard (see [Ducking](06-links-and-ducking.md#ducking)) |
-| `:comp` | Choose by ear which take plays the passage between two markers (see [Comping](08-pieces.md#comping-the-best-of-several-takes)) |
+| `:comp` | Choose by ear which take plays a passage (see [Comping](08-pieces.md#comping-the-best-of-several-takes)) |
 
 On a track's screen, besides the keys of [the effects](04-effects.md):
 

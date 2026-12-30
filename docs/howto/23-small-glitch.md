@@ -1,4 +1,4 @@
-# Lesson 22: Removing a small glitch
+# Lesson 23: Removing a small glitch
 
 You play your mix, and somewhere there is a small glitch, shorter than a
 beat.  You solo the tracks one after the other: each of them sounds
@@ -9,7 +9,7 @@ example of this lesson, a cymbal is struck in the middle of a sung "s".
 Each is fine by itself, but together the ear no longer hears a cymbal
 and a voice: it hears an "s" that bursts.
 
-[Lesson 19](19-fixing.md) fixed an accident of half a second on one
+[Lesson 20](20-fixing.md) fixed an accident of half a second on one
 track.  Here you first have to find which tracks make the glitch, and
 then lower them for a few hundredths of a second only.
 
@@ -45,7 +45,8 @@ song.
 
 1. Press `r` to stop repeating, and slow the playback down with
    Ctrl+Left.
-2. Play the passage, and press the new marker key just before the glitch,
+2. Play the passage, and press the
+   [new marker key](04-markers.md#the-new-marker-key) just before the glitch,
    then just after it.  They need not be exact: you will move them by
    ear in a moment.
 3. Pause, and press Ctrl+Down to come back to the normal speed.
@@ -56,8 +57,9 @@ song.
 
 1. Select the Glitch marker, then press the Left arrow key to go back to
    the tracks view.
-2. Select the first overhead, press Shift+U, then Enter: a stretch
-   until Glitch end.  (If a pan is what you changed last, press `=` then
+2. Select the first overhead and press Shift+U.  In the list of markers,
+   the next one is selected, Glitch end.  Press Enter: this makes a stretch
+   from Glitch to Glitch end.  (If a pan is what you changed last, press `=` then
    `-` before Shift+U.)
 3. Press `-` six times: 6 dB lower.
 4. Do the same on the other overhead.  Both are now in the same
@@ -117,4 +119,4 @@ voice a little in the same stretch instead.
   lowers a track for an instant.
 - `f`, then Tab, fine-tunes both markers by ear in one go.
 
-Next: [Lesson 23: When things go wrong](23-trouble.md).
+Next: [Lesson 24: When things go wrong](24-trouble.md).

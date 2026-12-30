@@ -12,8 +12,9 @@ a weight from 0 to 1 over time; for each parameter it sets:
 
 where below is the base value and the point automations (the underlying
 curve), with the lower stretches applied.  Stretches are stacked by their
-start (a later one above), then the shorter above: so one inside another
-is above it.  Adjacent stretches setting the same parameter crossfade.
+start (a later one above; at the same time, the one at the later marker),
+then the shorter above: so one inside another is above it.  Adjacent
+stretches setting the same parameter crossfade.
 
 `compose` turns a parameter's underlying curve and the stretches into the
 breakpoints the engine plays (linear between points, a step where two
@@ -144,6 +145,11 @@ class Stretch(ValueSet):
     def end_time(self) -> float:
         return self.end.time if self.end is not None else math.inf
 
+    @property
+    def level(self) -> tuple:
+        """Where it is among the others: one with a greater level is above"""
+        return self.start.time, self.start.number, -self.end_time
+
     def ramp(self, project, which: str) -> Tuple[str, float]:
         """(side, duration) of the entry or exit ramp, as resolved: the
         stretch's, else its scene's, else the project's"""
@@ -233,8 +239,45 @@ def layers_for(parameter, project) -> list:
         if follower is not None:
             full = max(follower[1], stretch.end_time)
             layers[i] = (stretch, value, (knots[0], knots[1], full, full))
-    layers.sort(key=lambda l: (l[0].start.time, -l[0].end_time))
+    layers.sort(key=lambda l: l[0].level)
     return layers
+
+
+def stacked(project) -> list:
+    """The stretches in their order, bottom first"""
+    return sorted(project.stretches, key=lambda s: s.level)
+
+
+def comes_in_over(project, other, one) -> bool:
+    """Whether a stretch comes in slowly from where it starts, over a
+    value of another one: started at the same time (one is cut there), it
+    must still be above it, on a later marker"""
+    side, duration = other.ramp(project, 'entry')
+    return side == "inner" and duration > 0.0 and \
+        any(other.value_for(v.parameter) is not None for v in one.all_values())
+
+
+def keep_order(project, order: list) -> list:
+    """Stretches cut to start later than they did may now be above one
+    that was above them (order: as stacked before).  That one covers them
+    whole: they get its value for the parameters both set.  Returns the
+    values that may be heard otherwise, to refresh"""
+    changed = []
+    # (nothing else tells apart two that now start and end together)
+    project.stretches.sort(key=order.index)
+    now = {stretch: k for k, stretch in enumerate(stacked(project))}
+    for k, one in enumerate(order):
+        for other in order[k + 1:]:
+            if one.level == other.level:
+                changed += other.all_values()
+            if now[one] < now[other] or one.end_time > other.end_time + 1e-6:
+                continue
+            for value in one.all_values():
+                above = other.value_for(value.parameter)
+                if above is not None and above.value != value.value:
+                    changed.append(one.set_value(value.track, value.effect, value.parameter,
+                                                 above.value))
+    return changed
 
 
 def compose(parameter, project, points) -> Optional[list]:

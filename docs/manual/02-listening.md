@@ -10,6 +10,7 @@ mute changes what is exported.
 
 - [Playing and stopping](#playing-and-stopping)
 - [Moving in time](#moving-in-time)
+- [Choosing a place by ear](#choosing-a-place-by-ear)
 - [Repeating a passage](#repeating-a-passage)
 - [Speed](#speed)
 - [Playing backward](#playing-backward)
@@ -67,7 +68,8 @@ lists, in the help, in the log or while you type.
   10 seconds, `1:05:30` is 1 hour 5 minutes 30 seconds, and `12.5` is
   12.5 seconds.
 - Or type a marker's number.  A number alone is always a marker.
-- Or type a part of a marker's name, to shorten the list.
+- Or type a part of a marker's name, to shorten the list.  Capitals and
+  small letters are the same: `verse 2` finds "Verse 2".
 - Or choose with **Up and Down** in the list, which starts at the marker
   where you are.
 
@@ -78,6 +80,62 @@ seconds.
 
 [Markers](05-markers-and-automation.md#going-to-a-marker) are the other
 way to move: Tab, Shift+Tab, and the keys 0 to 9.
+
+## Choosing a place by ear
+
+Some commands work on a passage, and ask where it starts, then where it ends:
+[`:cut-show` and `:copy-show`](08-pieces.md#the-whole-project-at-once),
+[`:splice-out`](08-pieces.md#taking-out-moving-and-copying),
+[`:comp`](08-pieces.md#comping-the-best-of-several-takes) and the
+[export](10-exporting.md#the-export-screen).  For each end, a list of the markers
+opens, and the playback follows what you select, so that you hear each place
+before you choose it.
+
+- **Up and Down** select a marker, and the playback goes there.  If it was
+  paused, it stays paused at the new place.
+- **Tab and Shift+Tab** do the same, but stop only at markers.
+- **Space** plays and pauses.
+- **The six time keys**, or their letters, move the playback as usual.
+- **Backspace** plays backward while the playback is on, and forward again.
+- **Enter** chooses the line selected.  The playback goes on if it was on.
+- **ESC** chooses nothing.  If you moved the playback, it goes back to
+  where it was when the list opened, and plays if it was playing, in the same
+  direction.  If you paused it with Space, it stays paused.  After Ctrl+Space,
+  it stays stopped.
+
+**Here** is a line for a place that has no marker.  At first, it is where the
+playback was when the list opened.  It does not follow the playback.  It
+moves, and is selected, when you:
+
+- press **Space** to pause: it is then where you paused;
+- press one of **the time keys**: it is then where you arrive;
+- press the [new marker
+  key](05-markers-and-automation.md#making-a-marker) while it plays: it is
+  then what you hear at that moment, and the playback goes on.  This adds no
+  marker.  If you have chosen a letter for this key, such as `é`, it types that
+  letter here: press Space to pause instead.
+
+So, to choose a place by ear, press Space, listen, press Space again at the right
+moment, correct with Insert and Delete if needed, and press Enter.  When Here is
+exactly at a marker, there is no such line and the marker is selected.
+
+You can also **type** a marker's number, a part of its name or a time, as for
+`g`.  Type names in small letters, which also find capitals: as long as nothing is typed, Shift with F, G, H, V,
+B or N moves in time.  Once you have typed something, Space adds a space and the time keys
+move in the text.  Press Down to go to the list, where Space plays and pauses
+again.  Backspace erases a character from either place.  A time that you typed
+and listened to stays in the list, as a line of its own, when you erase it.
+
+The start offered at first is the marker reached, and the end is the next
+marker.  So when the passage is between these two, press Enter twice.  Any number
+of markers can be between the start and the end.  In the list for the end, only the places
+after the start are listed, and the last line is the end of the project.  ESC
+there also goes back to where you were before you gave the command.
+
+[Shift+U and Shift+S](05-markers-and-automation.md#what-shiftu-does) use the
+same list for the end of a stretch.  A stretch ends at a marker, so there is no
+Here and you cannot type a time.  When you have chosen, the playback goes back to
+where it was.
 
 ## Repeating a passage
 

@@ -363,7 +363,7 @@ in its microphone.  Low and High always depend on the recording.  In the demo
 song "Go Go Go", the drums are as loud as the voice in the lead vocal's
 microphone, so the voice cannot be followed there.  For the kick of that song,
 Low must be −20 dB and High −12 dB.  [Lesson
-20](../howto/20-ducking.md) shows how to read the level, and gives the
+21](../howto/21-ducking.md) shows how to read the level, and gives the
 times for a kick: Attack 1 ms, Hold 0, Release 150 ms, Ahead 0.
 
 ## File format

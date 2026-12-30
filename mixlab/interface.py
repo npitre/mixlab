@@ -512,11 +512,18 @@ class MixLabInterface:
     def export_path(self) -> Path:
         """Where the export goes (the project's export settings): the
         file's name, else the project file's, with the format's extension,
-        in the project's folder"""
+        in the project's folder.  Only a folder named (music/, .., ~):
+        the project file's name in it"""
         settings = self.project.export
         folder = self.project.filepath.parent if self.project.filepath else Path.cwd()
         if settings.file:
-            base = Path(settings.file).expanduser()
+            base = Path(settings.file)
+            try:
+                base = base.expanduser()
+            except RuntimeError:        # (~name: nobody has this name here)
+                pass
+            if settings.file == "~" or settings.file.rsplit("/", 1)[-1] in ("", ".", ".."):
+                base /= self.project.filepath.stem if self.project.filepath else self.project.name
             base = base if base.is_absolute() else folder / base
         else:
             base = self.project.filepath or folder / self.project.name
@@ -1031,6 +1038,9 @@ class MixLabInterface:
         if playing:
             stopped.append("backward playback" if backward else "playback")
         ctl.pause()
+        for mode in self.mode_manager.mode_stack:
+            if getattr(mode, 'listening', None) is not None:
+                mode.listening.stopped()
         on = [t for t in self.project.monitor_tracks if t.monitor] if self.project else []
         if on:
             from .modes.takes import TakesMode

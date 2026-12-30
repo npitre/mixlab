@@ -362,20 +362,15 @@ def load_catalog(sample_rate: int = 48000) -> Catalog:
                                   _category(e["kind"], e["name"], e["category"]),
                                   _params(e["params"], e["kind"]), e["kind"] in failing,
                                   sidechain=e["sidechain"]))
-    # The mix track's limiter: described (its parameters' ranges and
-    # units), not offered
-    effects.append(EffectInfo("limiter", "Limiter", "MixLab", "Builtin",
-                              _params(mixengine.Engine.describe_effect("limiter", sample_rate), "limiter"),
-                              internal=True))
-    # A send to a bus: added by "Send to a bus", not from the list
-    effects.append(EffectInfo("send", "Send", "MixLab", "Builtin",
-                              _params(mixengine.Engine.describe_effect("send", sample_rate), "send"),
-                              internal=True))
-    # An envelope send: added by its own command, which asks what it moves
-    effects.append(EffectInfo("envelope-send", "Envelope send", "MixLab", "Builtin",
-                              _params(mixengine.Engine.describe_effect("envelope-send", sample_rate),
-                                      "envelope-send"),
-                              internal=True))
+    # Described (their parameters' ranges and units), not offered in the
+    # list: the mix track's limiter; a send to a bus, added by "Send to a
+    # bus"; an envelope send, added by its own command, which asks what it
+    # moves
+    for kind, name in (("limiter", "Limiter"), ("send", "Send"),
+                       ("envelope-send", "Envelope send")):
+        effects.append(EffectInfo(kind, name, "MixLab", "Builtin",
+                                  _params(mixengine.Engine.describe_effect(kind, sample_rate), kind),
+                                  internal=True))
     # MixLab's own (the engine plays them as other effects: see fades.py)
     from .fades import infos
     effects.extend(infos())

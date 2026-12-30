@@ -295,6 +295,10 @@ project.validate_track_files()
   later: trying again does not make the change twice.
 - Effects added to one track of a linked pair are not linked: link them
   too (`links.link`).
+- A fade's time that a script changes is given to the fades linked with it, on
+  other tracks.  To move or remove a piece on one track only, call what the
+  commands do (`pieces_ui.remove_piece`...), or `pieces.unlink_moved(project)`
+  after functions of `pieces`: its joins then leave the links.
 - Long computations (analysing audio files) belong outside MixLab: a
   request holds the screen.  Read the files directly (their paths are
   relative to `project.filepath.parent`).

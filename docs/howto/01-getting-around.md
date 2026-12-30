@@ -48,7 +48,7 @@ arrow key goes to the next view, and the Left arrow key comes back:
 3. Scenes: sets of values used at several places.  Lesson 9 shows
    them.
 4. Devices: what MixLab plays to and records from, such as your
-   speakers and your microphone.  Lesson 15 shows them.
+   speakers and your microphone.  Lesson 16 shows them.
 
 Press the Right arrow key three times to go through the views, then
 the Left arrow key three times to come back to the tracks.  The

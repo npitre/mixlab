@@ -201,6 +201,12 @@ def in_loop(f):
     asyncio.run(run())
 
 
+def enter(ui, times: int = 2):
+    """Enter, as many times: the places offered at first are chosen"""
+    for _ in range(times):
+        ui.mode_manager.process_key('enter')
+
+
 def wait_for(true, timeout: float = 10.0):
     """Wait until true(): at once on a quiet machine, longer on a busy
     one, where a fixed pause may be too short"""

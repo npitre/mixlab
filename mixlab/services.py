@@ -26,6 +26,21 @@ def rebuild_parameter_envelope(param, project):
     at the same time make a step (as in the engine).  Then the stretches
     are laid over that curve (layers.compose)."""
     from .layers import compose
+    param.envelope = compose(param, project, automation_points(param, project) or None) or None
+
+
+def step_ramp(auto, project) -> tuple:
+    """When a step's ramp starts, and when it arrives"""
+    t = auto.marker.time
+    ramp = max(0.0, auto.ramp_duration if auto.ramp_duration is not None
+               else project.default_automation_step_ramp)
+    side = getattr(auto, 'side', None) or getattr(project, 'point_side', 'after')
+    return (t - ramp, t) if side == "before" else (t, t + ramp)
+
+
+def automation_points(param, project) -> list:
+    """The curve of a parameter's automations alone (see
+    rebuild_parameter_envelope)"""
     points = []
 
     def value_at(t):
@@ -56,10 +71,7 @@ def rebuild_parameter_envelope(param, project):
             continue
         t = auto.marker.time
         if auto.type == "step":
-            ramp = max(0.0, auto.ramp_duration if auto.ramp_duration is not None
-                       else project.default_automation_step_ramp)
-            side = getattr(auto, 'side', None) or getattr(project, 'point_side', 'after')
-            start, end = (t - ramp, t) if side == "before" else (t, t + ramp)
+            start, end = step_ramp(auto, project)
             previous = take_over(start)
             if not points or points[-1] != (start, previous):
                 points.append((start, previous))
@@ -67,7 +79,22 @@ def rebuild_parameter_envelope(param, project):
         else:
             take_over(t)
             points.append((t, auto.value))
-    param.envelope = compose(param, project, points or None) or None
+    return points
+
+
+def ramp_through(param, project, time: float) -> Optional[tuple]:
+    """The step whose ramp passes through a time, to arrive at its marker
+    after it, no automation being at that time itself: (the step, when its
+    ramp starts, the value reached at that time)"""
+    from .layers import curve_value
+    near = 1e-6
+    auto = next((a for a in param.automations if a.enabled and a.time >= time - near), None)
+    if auto is None or auto.type != "step" or auto.time <= time + near:
+        return None
+    start, end = step_ramp(auto, project)
+    if start >= time - near or end > auto.time:
+        return None
+    return auto, start, curve_value(automation_points(param, project), param._base_value, time)
 
 
 def envelope_points(param):
@@ -318,7 +345,7 @@ class ParameterService:
         from .hotkeys import MARKER_TOLERANCE
         t = time + MARKER_TOLERANCE
         covering = [s for s in self.project.stretches if s.start.time <= t < s.end_time]
-        covering.sort(key=lambda s: (s.start.time, -s.end_time))
+        covering.sort(key=lambda s: s.level)
         return covering[::-1]
 
     def targets(self, track, effect, param, time: float) -> List[Target]:

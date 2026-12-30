@@ -193,7 +193,10 @@ To install it as a package instead, `make rpm` (Fedora) or `make deb`
 install dist/mixlab-*.rpm` or `sudo apt install ./dist/mixlab_*.deb`
 installs it.  This needs the packaging tools: `rpm-build` on Fedora,
 `dpkg-dev`, `debhelper` and `dh-python` on the others.  On Gentoo, `make gpkg` builds
-one, and says how to install it.
+one, and says how to install it.  On Arch Linux, copy
+[packaging/PKGBUILD](packaging/PKGBUILD) into an empty directory, and run
+`makepkg --syncdeps --install` there: it gets the latest release and what
+it needs, builds it and installs it.
 
 After updating MixLab, run `make` again, then `make install` as before
 (with `sudo` for an install in /usr/local). `make uninstall` removes the

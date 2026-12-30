@@ -96,8 +96,15 @@ def file_details(path: str) -> str:
 
 
 def parse_offset(text: str):
-    """Seconds from "0.25", "-1.5", "+12 ms"; None if not a time"""
+    """Seconds from "0.25", "-1.5", "+12 ms", "44:06.5", "-1:30"; None if
+    not a time"""
+    from ..commands import parse_time
     text = text.strip().lower().replace(" ", "")
+    if ":" in text:
+        value = parse_time(text[1:] if text[0] in "+-" else text)
+        if value is None or value >= 24 * 3600:
+            return None
+        return -value if text.startswith("-") else value
     scale = 1.0
     if text.endswith("ms"):
         text, scale = text[:-2], 0.001
@@ -191,16 +198,11 @@ def choose_output(interface: 'MixLabInterface', track):
     """Where a track, a bus or the mix track goes (output_choices), at
     once.  A device something else plays to is refused, saying so: one
     thing plays to a device, a bus gathering what should share it."""
-    from ..widgets.selector import GenericSelector
-    manager = interface.mode_manager
+    from ..widgets.selector import choose
     controller = interface.controller
-    project = interface.project
     choices = output_choices(interface, track)
-    items = [(label, str(i)) for i, (label, _) in enumerate(choices)]
 
-    def select(value):
-        manager.pop_mode()
-        dest = choices[int(value)][1]
+    def select(dest):
         if dest == "stem":
             return name_stem(interface, track)
         try:
@@ -219,16 +221,11 @@ def choose_output(interface: 'MixLabInterface', track):
         interface.status_message = f"{track.name}: to {output_text(interface, track)}"
 
     def cancel():
-        manager.pop_mode()
         interface.status_message = f"{track.name}: still to {output_text(interface, track)}"
 
-    manager.push_mode(GenericSelector(
-        interface=interface, title=f"Where {track.name} goes",
-        get_items=lambda text: [(d, v) for d, v in items
-                                if all(w in d.lower() for w in text.lower().split())],
-        on_select=select, on_cancel=cancel, prompt="Selection filter: ",
-        selected=str(next((i for i, c in enumerate(choices) if c[0].endswith(" (current)")),
-                          0))))
+    choose(interface, f"Where {track.name} goes", choices, select, cancel,
+           selected=next((i for i, (label, _) in enumerate(choices)
+                          if label.endswith(" (current)")), 0))
 
 
 def name_stem(interface: 'MixLabInterface', track):
@@ -509,24 +506,13 @@ class TrackDetails:
     def _choose_input(self) -> bool:
         """A monitor track's input, from the inputs there (on: taken at
         once)"""
-        from ..engine import input_devices
-        from ..widgets.selector import GenericSelector
+        from .devices import choose_input
         track = self._track()
         if track is None:
             return True
         interface = self.interface
-        rows = [("The default input" + (" (current)" if not track.input else ""), "")]
-        rows += [(d["label"] + (" (current)" if d["name"] == track.input else ""), d["name"])
-                 for d in input_devices()]
-        if track.input and track.input not in [name for _, name in rows]:
-            rows.append((f"{track.input} (current)", track.input))
 
-        def items(text):
-            words = text.lower().split()
-            return [r for r in rows if all(w in r[0].lower() for w in words)]
-
-        def chosen(name):
-            interface.mode_manager.pop_mode()
+        def chosen(name, _):
             if name == track.input:
                 interface.status_message = "Input unchanged"
                 return
@@ -537,13 +523,7 @@ class TrackDetails:
             else:
                 interface.status_message = f"{track.name}: input {self._input_text(track)}"
 
-        def cancel():
-            interface.mode_manager.pop_mode()
-            interface.status_message = "Input unchanged"
-
-        interface.mode_manager.push_mode(GenericSelector(
-            interface=interface, title=f"Input of {track.name}", get_items=items,
-            on_select=chosen, on_cancel=cancel, prompt="Selection filter: "))
+        choose_input(interface, f"Input of {track.name}", track.input, chosen)
         return True
 
     def _type_offset(self) -> bool:
@@ -557,9 +537,9 @@ class TrackDetails:
 
         self.interface.prompt_text(
             f"Offset of {track.name} in seconds (positive: it starts later, silence before; "
-            "negative: its start is left out; \"12 ms\" works too)",
-            submit, initial=f"{track.offset:g}", prompt="Offset: ",
-            validate=lambda t: None if parse_offset(t) is not None else "Seconds, e.g. 0.25, -1.5 or 12 ms",
+            "negative: its start is left out; \"44:06.5\" and \"12 ms\" work too)",
+            submit, initial=f"{track.offset:.6f}".rstrip("0").rstrip("."), prompt="Offset: ",
+            validate=lambda t: None if parse_offset(t) is not None else "A time, e.g. 0.25, -1.5, 44:06.5 or 12 ms",
             value=True)
         return True
 
@@ -776,12 +756,12 @@ class TracksView(TopView):
             KeyBinding('d', lambda k: self._delete_track(), "Delete the track (press twice)", "Tracks"),
             KeyBinding('@rename', lambda k: self._rename_track(), "Rename the track", "Tracks"),
             KeyBinding('@link-track', lambda k: self._link_track(),
-                       "Link this track's parameters with another track's (they move together)", "Tracks"),
+                       "Link this track's parameters with other tracks' (they move together)", "Tracks"),
             KeyBinding('@duck', lambda k: self._duck(),
                        "Duck another track: lower it, or a bus, while this one is heard",
                        "Tracks"),
             KeyBinding('@comp', lambda k: self._comp(),
-                       "Play the passage from the marker reached to the next from another take",
+                       "Play a passage, its two ends chosen by ear, from another take",
                        "Tracks"),
             KeyBinding('@duplicate', lambda k: self._duplicate_track(),
                        "A copy of the track right after it: its file, offset, effects with all "
@@ -1068,10 +1048,10 @@ class TracksView(TopView):
                 page.line(take_line, style='class:selected' if on_take else '', at=on_take)
         if not tracks:
             page.line("  No tracks: press a to add one (or : then load)")
-        from ..keyboard import key_above_enter
+        from ..keyboard import marker_key
         page.foot()
         page.blank()
-        page.line(f"Enter the track, {key_above_enter()} new marker, Left/Right other views, ? keys")
+        page.line(f"Enter the track, {marker_key()} new marker, Left/Right other views, ? keys")
         return page.view()
 
     def on_enter(self):
@@ -1115,7 +1095,6 @@ class OffsetTuneMode(LoopTuning):
         self.name = "Offset Fine-Tune"
         self.track = track
         self.original = track.offset
-        self.position = interface.controller.current_position
 
     def gone(self):
         if self.interface.index_of_track(self.track) is None:
@@ -1126,17 +1105,10 @@ class OffsetTuneMode(LoopTuning):
         return self.position
 
     def get_key_bindings(self) -> List[KeyBinding]:
-        moves = [KeyBinding(key, lambda k: self._move(self.MOVES[k]),
-                            f"The track {'earlier' if delta < 0 else 'later'} by "
-                            f"{self._ms(abs(delta))}", "Offset")
-                 for key, delta in self.MOVES.items()]
-        return moves + [
+        return self.move_bindings("The track", "Offset") + [
             KeyBinding('u', lambda k: self._move(self.original - self.track.offset),
                        "Put the offset back as it was", "Offset"),
-        ] + self.loop_bindings() + [
-            KeyBinding('enter', lambda k: self._finish(keep=True), "Keep the offset and exit", "Exit"),
-            KeyBinding('escape', lambda k: self._finish(keep=False), "Put the offset back and exit", "Exit"),
-        ]
+        ] + self.loop_bindings() + self.end_bindings("Keep the offset and exit", "Put the offset back and exit")
 
     def _offset_text(self) -> str:
         moved = self.track.offset - self.original
@@ -1150,17 +1122,9 @@ class OffsetTuneMode(LoopTuning):
         return True
 
     def _finish(self, keep: bool) -> bool:
-        controller = self.interface.controller
-        was_looping = controller.is_looping
-        controller.loop_stop()
         changed = self.track.offset != self.original
-        if not keep:
-            set_offset(self.interface, self.track, self.original)
-        controller.seek(self.position)
-        if was_looping:
-            # The loop was playing: playback goes on, from the position
-            controller.play()
-        self.interface.mode_manager.pop_mode()
+        self._leave(None if keep else
+                    lambda: set_offset(self.interface, self.track, self.original))
         if not changed:
             self._say(f"{self.track.name}: offset unchanged")
         elif keep:

@@ -33,7 +33,8 @@ what changed.
 from typing import Callable, List, Optional, Tuple
 
 from .fades import CURVE, DEFAULT_CURVE, DEFAULT_LENGTH_MS, FADE_IN, FADE_OUT, LENGTH, TIME
-from .links import counts, group_of, param_range
+from .links import (LinkMember, counts, derived, group_of, mark_in_step, param_range, prune,
+                    signature, take_out)
 from .project import Effect, Project, Track
 
 # The curves a cut takes by default: a split joins a file to itself, the
@@ -132,17 +133,27 @@ def _set(effect: Effect, name: str, value: float):
         param._base_value = value
 
 
+def _start(track: Track) -> float:
+    """Where a piece starts: the middle of its fade in, else its file's start"""
+    effect = fade(track, FADE_IN)
+    if effect is None:
+        return max(0.0, track.offset)
+    return _value(effect, TIME[FADE_IN], 0.0) + _value(effect, LENGTH, 0.0) / 2000
+
+
+def _fade_end(track: Track) -> Optional[float]:
+    """Where a piece ends: the middle of its fade out, None without one"""
+    effect = fade(track, FADE_OUT)
+    if effect is None:
+        return None
+    return _value(effect, TIME[FADE_OUT], 0.0) - _value(effect, LENGTH, 0.0) / 2000
+
+
 def span(track: Track, resolve: Callable[[Track], str]) -> Tuple[float, float]:
     """(start, end) of a piece in the project: its cuts, the middle of its
     fades, else its file's start and end"""
-    fin, fout = fade(track, FADE_IN), fade(track, FADE_OUT)
-    if fin is not None:
-        start = _value(fin, TIME[FADE_IN], 0.0) + _value(fin, LENGTH, 0.0) / 2000
-    else:
-        start = max(0.0, track.offset)
-    if fout is not None:
-        end = _value(fout, TIME[FADE_OUT], 0.0) - _value(fout, LENGTH, 0.0) / 2000
-    else:
+    start, end = _start(track), _fade_end(track)
+    if end is None:
         length = file_seconds(resolve(track))
         end = track.offset + length if length is not None else float("inf")
     return start, end
@@ -257,7 +268,194 @@ def keep_cut(project: Project, track: Track, effect: Effect):
     if time != effect.given[0] or length == effect.given[1]:
         return
     half = (length - effect.given[1]) / 2
-    _set(effect, TIME[kind], round(time - half if kind == FADE_IN else time + half, 6))
+    moved = round(-half if kind == FADE_IN else half, 6)
+    # (its time linked with fades of other lengths: only the relation
+    # changes, their middles stay too)
+    param = effect.get_parameter(TIME[kind])
+    group = group_of(project, param)
+    member = group.member(param) if group is not None else None
+    in_step = member is not None and signature(project, member) == member.seen
+    _set(effect, TIME[kind], round(time + moved, 6))
+    if in_step:
+        member.b = round(member.b + moved, 9)
+        if all(m.a == 1.0 and m.b == member.b for m in group.members):
+            for m in group.members:
+                m.b = 0.0
+        member.seen = signature(project, member)
+
+
+def linked_fades(project: Project, fades: List[Effect]) -> List[LinkMember]:
+    """The fades whose times are linked with those of these ones (their
+    groups' other members, each fade once): they move with them"""
+    found = []
+    for effect in fades:
+        param = effect.get_parameter(TIME[effect.effect_id])
+        group = group_of(project, param) if param is not None else None
+        for m in group.others(param) if group is not None else ():
+            if not any(m.effect is e for e in fades + [f.effect for f in found]):
+                found.append(m)
+    return found
+
+
+def join_at(project: Project, bus: Track, piece: Track,
+            resolve: Callable[[Track], str]) -> Optional[Track]:
+    """The piece this one follows at its start: the last one starting
+    before it, if it ends there or later (the two may overlap)"""
+    start = span(piece, resolve)[0]
+    earlier = [p for p in pieces(project, bus, resolve)
+               if p is not piece and span(p, resolve)[0] < start - SAME_CUT]
+    if not earlier or span(earlier[-1], resolve)[1] < start - SAME_CUT:
+        return None
+    return earlier[-1]
+
+
+def same_joins(project: Project, bus: Track, before: Track, after: Track,
+               resolve: Callable[[Track], str]) -> List[Tuple[Track, Track, Track]]:
+    """The other tracks' joins at the place of this one, the piece before
+    ending and the one after starting at its times: (track, before, after)"""
+    end, start = span(before, resolve)[1], span(after, resolve)[0]
+    found = []
+    for track in project.tracks:
+        if track is bus or not is_pieced(track):
+            continue
+        for piece in pieces(project, track, resolve):
+            if abs(span(piece, resolve)[0] - start) >= SAME_CUT:
+                continue
+            first = join_at(project, track, piece, resolve)
+            if first is not None and abs(span(first, resolve)[1] - end) < SAME_CUT:
+                found.append((track, first, piece))
+                break
+    return found
+
+
+def join_values(before: Track, after: Track) -> list:
+    """The four values a join is made of, (track, effect, parameter): when
+    the piece before ends and the length of its fade, when the one after
+    starts and the length of its own; none of a fade that is not there"""
+    found = []
+    for track, kind in ((before, FADE_OUT), (after, FADE_IN)):
+        effect = fade(track, kind)
+        for name in (TIME[kind], LENGTH) if effect is not None else ():
+            if effect.get_parameter(name) is not None:
+                found.append((track, effect, effect.get_parameter(name)))
+    return found
+
+
+def _facing_fades(project: Project, bus: Track) -> dict:
+    """For each fade at a join of a track's pieces, the one on its other
+    side, both ways (as join_at finds the piece before; the files not
+    needed)"""
+    starts = sorted(((_start(t), t) for t in project.tracks
+                     if not t.is_bus and not t.is_monitor and t.file
+                     and project.output_of(t) is bus), key=lambda found: found[0])
+    facing = {}
+    for k, (start, piece) in enumerate(starts):
+        before = next((t for s, t in reversed(starts[:k]) if s < start - SAME_CUT), None)
+        end = _fade_end(before) if before is not None else None
+        fin = fade(piece, FADE_IN)
+        if end is not None and end >= start - SAME_CUT and fin is not None:
+            fout = fade(before, FADE_OUT)
+            facing[id(fin)] = fout
+            facing.setdefault(id(fout), fin)
+    return facing
+
+
+def _linked_sides(project: Project) -> dict:
+    """For each fade whose time is linked (by effect), as the pieces are
+    now: (its member, the fade it meets, the member of that one if it is
+    linked with the same tracks, both sides of their join then, or None)"""
+    found, facing = {}, {}          # (its member, its group's other tracks)
+    for group in project.links:
+        if group.members[0].param.name not in TIME.values():
+            continue
+        owners = [project.folded_into(m.track) for m in group.members]
+        for m, bus in zip(group.members, owners):
+            found[id(m.effect)] = m, {id(b) for b in owners if b is not None and b is not bus}
+            if is_pieced(bus) and id(bus) not in facing:
+                facing[id(bus)] = _facing_fades(project, bus)
+    meets = {one: other for of_bus in facing.values() for one, other in of_bus.items()}
+    sides = {}
+    for effect, (member, others) in found.items():
+        other, theirs = found.get(id(meets.get(effect)), (None, set()))
+        sides[effect] = member, meets.get(effect), other if others & theirs else None
+    return sides
+
+
+def note_joins(project: Project):
+    """Which fades are the two sides of a join linked with another track's.
+    When one of the two leaves its group, or is at another join, the other
+    is to leave too (unlink_moved)."""
+    for member, _, other in _linked_sides(project).values():
+        member.pair = other
+
+
+def _alone(project: Project, member: LinkMember, meets: Optional[Effect],
+           other: Optional[LinkMember]) -> bool:
+    """Whether a fade was one of the two sides of a linked join, and is not
+    any more (meets, other: _linked_sides)"""
+    if member.pair is None or other is not None:
+        return False
+    if meets is not None and meets is not member.pair.effect:
+        return True                 # (the show copied there, which is not linked)
+    # (it meets nothing: trimmed, a gap left.  Still linked, both of them?)
+    ours = group_of(project, member.param)
+    theirs = group_of(project, member.pair.param)
+    return theirs is None or not any(o.pair is m for o in ours.others(member.param)
+                                     for m in theirs.members)
+
+
+def unlink_moved(project: Project) -> List[Track]:
+    """After pieces moved: the fades whose times are no longer those of
+    the group they are linked in (a piece moved on one track only: its
+    join is elsewhere now) leave it, with their lengths and the other side
+    of their join.  Those moved alike (the whole show cut) stay.  So does
+    a length changed on its own (a passage comped has its own fades).
+    Returns the tracks they are on."""
+    prune(project)
+    left = []
+
+    def leave(member):
+        take_out(project, member.param)
+        left.append(project.folded_into(member.track) or member.track)
+
+    for group in list(project.links):
+        if group.members[0].param.name not in (*TIME.values(), LENGTH):
+            continue
+        moved = [m for m in group.members if signature(project, m) != m.seen]
+        still = next((m for m in group.members if m not in moved), group.members[0])
+        for m in moved:
+            if m is not still and not derived(project, still, m):
+                leave(m)
+                if m.param.name != LENGTH:
+                    _unlink_length(project, m)
+        mark_in_step(project, group)
+    while True:
+        halves = [side[0] for side in _linked_sides(project).values() if _alone(project, *side)]
+        if not halves:
+            break
+        for m in halves:
+            leave(m)
+            _unlink_length(project, m)
+    note_joins(project)
+    return list(dict.fromkeys(left))
+
+
+def _unlink_length(project: Project, member: LinkMember):
+    """The length of a fade that leaves a linked join, unless linked with
+    the others of its own track (:link-fades)"""
+    param = member.effect.get_parameter(LENGTH)
+    group = group_of(project, param) if param is not None else None
+    if group is not None:
+        own = project.folded_into(member.track)
+        if sum(project.folded_into(m.track) is own for m in group.members) == 1:
+            take_out(project, param)
+
+
+def owners_text(project: Project, members: List[LinkMember]) -> str:
+    """The tracks some linked parameters are on, a piece's by the track it
+    is a piece of: "Hi-hat, Overhead" """
+    return ", ".join(dict.fromkeys((project.folded_into(m.track) or m.track).name
+                                   for m in members))
 
 
 def _new_piece(project: Project, bus: Track, file: str, offset: float, name: str) -> Track:
@@ -346,7 +544,7 @@ def _copy_settings(project: Project, piece: Track, new: Track):
     the groups its parameters are linked in.  What moves the piece, or
     feeds a sidechain input of it, is copied where it is, for the new one."""
     from .envelope_sends import own_twins
-    from .links import LinkMember, copy_values
+    from .links import copy_values
     from .services import rebuild_parameter_envelope
     new.mute = piece.mute
     new.effects = [_copy_effect(e) for e in piece.effects]
@@ -403,9 +601,16 @@ def _split_piece(project: Project, bus: Track, piece: Track, time: float,
     after = _new_piece(project, bus, piece.file, piece.offset, piece.name)
     _copy_settings(project, piece, after)
     length = DEFAULT_LENGTH_MS if length_ms is None else length_ms
-    # (the piece's own fade-out stays the second piece's: copied above)
+    # (the piece's own fade-out stays the second piece's: copied above,
+    # and in the groups it is linked in, its end being the same one)
     if fade(piece, FADE_OUT) is not None:
-        piece.effects.remove(fade(piece, FADE_OUT))
+        old, new = fade(piece, FADE_OUT), fade(after, FADE_OUT)
+        for p, q in zip(old.parameters, new.parameters):
+            group = group_of(project, p)
+            if group is not None:
+                m = group.member(p)
+                m.track, m.effect, m.param = after, new, q
+        piece.effects.remove(old)
     if fade(after, FADE_IN) is not None:
         after.effects.remove(fade(after, FADE_IN))
     set_cut(piece, FADE_OUT, time, length, SPLIT_CURVE)
@@ -466,6 +671,31 @@ def remove(project: Project, bus: Track, piece: Track, resolve: Callable[[Track]
     return moved
 
 
+def none_left(project: Project, fades: List[Effect], delta: float,
+              resolve: Callable[[Track], str], linked_only: bool = False) -> Optional[Track]:
+    """The first of the pieces that would have nothing left with these cuts
+    (fades in and out) moved by delta, and those linked with them by as
+    much as their links say; None if none.  linked_only: of those"""
+    moves = {}                      # (track: how much its start and its end move)
+    for effect in fades:
+        track = next(t for t in project.file_tracks if effect in t.effects)
+        param = effect.get_parameter(TIME[effect.effect_id])
+        group = group_of(project, param) if param is not None else None
+        mine = group.member(param) if group is not None else None
+        for m in linked_fades(project, [effect]):
+            if not any(m.effect is e for e in fades):
+                move = moves.setdefault(m.track, {})
+                move[m.effect.effect_id] = delta * m.a / mine.a
+        if not linked_only:
+            moves.setdefault(track, {})[effect.effect_id] = delta
+    for track, move in moves.items():
+        start, end = span(track, resolve)
+        shorter = move.get(FADE_IN, 0.0) - move.get(FADE_OUT, 0.0)
+        if shorter > 0 and end - start - shorter < SAME_CUT:
+            return track
+    return None
+
+
 def trim(project: Project, bus: Track, time: float, resolve: Callable[[Track], str],
          end: bool) -> Optional[Track]:
     """The piece heard at a time starts (end False) or ends there; None if
@@ -480,22 +710,26 @@ def trim(project: Project, bus: Track, time: float, resolve: Callable[[Track], s
     return piece
 
 
-def comp(project: Project, bus: Track, start: float, end: float, file: str, offset: float,
-         resolve: Callable[[Track], str], length_ms: Optional[float] = None) -> Track:
-    """A passage [start, end) played from another file (a take, at its own
-    offset: the time it was recorded), the pieces under it cut there and
-    left out between, nothing moved: comping.  Returns the new piece."""
+def _take_out(project: Project, bus: Track, start: float, end: float,
+              resolve: Callable[[Track], str], length_ms: Optional[float] = None):
+    """The pieces under [start, end) cut at its ends, those between removed"""
     for time in (start, end):
         _cut_at(project, bus, time, resolve, length_ms)
-    for piece in list(pieces(project, bus, resolve)):
+    for piece in pieces(project, bus, resolve):
         s, e = span(piece, resolve)
         if s >= start - SAME_CUT and e <= end + SAME_CUT:
             project.remove_track(piece)
+
+
+def _put_in(project: Project, bus: Track, start: float, end: float, file: str, offset: float,
+            resolve: Callable[[Track], str], length_ms: Optional[float]) -> Track:
+    """A new piece where nothing plays, [start, end) of a file at an
+    offset.  It and the pieces it meets cross over with the same curve (a
+    different sound meeting)"""
     new = _new_piece(project, bus, file, offset, bus.name)
     length = DEFAULT_LENGTH_MS if length_ms is None else length_ms
     set_cut(new, FADE_IN, start, length, COMP_CURVE)
     set_cut(new, FADE_OUT, end, length, COMP_CURVE)
-    # (the pieces it joins: the same curve, a different sound meeting)
     for piece in pieces(project, bus, resolve):
         if piece is new:
             continue
@@ -506,6 +740,15 @@ def comp(project: Project, bus: Track, start: float, end: float, file: str, offs
             set_cut(piece, FADE_IN, end, length, COMP_CURVE)
     renumber(project, bus, resolve)
     return new
+
+
+def comp(project: Project, bus: Track, start: float, end: float, file: str, offset: float,
+         resolve: Callable[[Track], str], length_ms: Optional[float] = None) -> Track:
+    """A passage [start, end) played from another file (a take, at its own
+    offset: the time it was recorded), the pieces under it cut there and
+    left out between, nothing moved: comping.  Returns the new piece."""
+    _take_out(project, bus, start, end, resolve, length_ms)
+    return _put_in(project, bus, start, end, file, offset, resolve, length_ms)
 
 
 def _mono(path: str, start: float, seconds: float):
@@ -569,16 +812,57 @@ def fit_join(project: Project, bus: Track, piece: Track, resolve: Callable[[Trac
     """The piece's audio slid (its fades kept) to where it best continues
     the piece before it at their join: how far it moved, None without a
     piece before meeting it, or nothing found"""
-    start = span(piece, resolve)[0]
-    before = [p for p in pieces(project, bus, resolve)
-              if p is not piece and abs(span(p, resolve)[1] - start) < SAME_CUT]
-    if not before:
+    before = _before(project, bus, piece, resolve)
+    if before is None:
         return None
-    moved = best_shift(before[0], piece, start, resolve, leeway)
+    moved = best_shift(before, piece, span(piece, resolve)[0], resolve, leeway)
     if moved is None:
         return None
     piece.offset = round(piece.offset + moved, 6)
     return moved
+
+
+def _before(project: Project, bus: Track, piece: Track,
+            resolve: Callable[[Track], str]) -> Optional[Track]:
+    """The piece that ends where this one starts"""
+    start = span(piece, resolve)[0]
+    return next((p for p in pieces(project, bus, resolve)
+                 if p is not piece and abs(span(p, resolve)[1] - start) < SAME_CUT), None)
+
+
+# The correlation from which two sounds crossfaded at equal power come out
+# further from their level than with S-curves (above sqrt(2) - 1 = 0.41)
+SAME_SOUND = 0.5
+
+
+def even_join(project: Project, bus: Track, piece: Track,
+              resolve: Callable[[Track], str]) -> bool:
+    """The join at the piece's start, if the same sound is on both sides:
+    its two fades from equal power, which would make it up to 3 dB louder,
+    to S-curves.  The two are compared over the fades.  A fade given
+    another curve keeps it.  Returns whether any changed."""
+    import numpy as np
+    before = _before(project, bus, piece, resolve)
+    if before is None:
+        return False
+    fades = [f for f in (fade(before, FADE_OUT), fade(piece, FADE_IN))
+             if f is not None and _value(f, CURVE, DEFAULT_CURVE) == COMP_CURVE]
+    if not fades:
+        return False
+    length = max(_value(f, LENGTH, 0.0) for f in fades) / 1000
+    time = span(piece, resolve)[0] - length / 2
+    a = _mono(resolve(before), time - before.offset, length)
+    b = _mono(resolve(piece), time - piece.offset, length)
+    if a is None or b is None or a[1] != b[1]:
+        return False
+    n = min(len(a[0]), len(b[0]))
+    x, y = a[0][:n], b[0][:n]
+    norm = np.sqrt(np.dot(x, x) * np.dot(y, y))
+    if not norm or np.dot(x, y) / norm < SAME_SOUND:
+        return False
+    for f in fades:
+        _set(f, CURVE, SPLIT_CURVE)
+    return True
 
 
 def place(project: Project, bus: Track, piece: Track, time: float,
@@ -599,12 +883,7 @@ def splice(project: Project, bus: Track, start: float, end: float,
     """[start, end) taken out of a track made of pieces, what follows
     played earlier by its length: the pieces under its ends cut there,
     those between removed, those after moved with their fades"""
-    for time in (start, end):
-        _cut_at(project, bus, time, resolve)
-    for piece in list(pieces(project, bus, resolve)):
-        s, e = span(piece, resolve)
-        if s >= start - SAME_CUT and e <= end + SAME_CUT:
-            project.remove_track(piece)
+    _take_out(project, bus, start, end, resolve)
     for piece in pieces(project, bus, resolve):
         if span(piece, resolve)[0] >= end - SAME_CUT:
             shift(piece, -(end - start))
@@ -808,17 +1087,4 @@ def insert(project: Project, bus: Track, time: float, file: str, length: float,
         if span(piece, resolve)[0] >= time - SAME_CUT:
             shift(piece, length)
     open_fades(bus, time, length)
-    new = _new_piece(project, bus, file, time, bus.name)
-    fade_ms = DEFAULT_LENGTH_MS if length_ms is None else length_ms
-    set_cut(new, FADE_IN, time, fade_ms, COMP_CURVE)
-    set_cut(new, FADE_OUT, time + length, fade_ms, COMP_CURVE)
-    for piece in pieces(project, bus, resolve):
-        if piece is new:
-            continue
-        s, e = span(piece, resolve)
-        if abs(e - time) < SAME_CUT:
-            set_cut(piece, FADE_OUT, time, fade_ms, COMP_CURVE)
-        if abs(s - (time + length)) < SAME_CUT:
-            set_cut(piece, FADE_IN, time + length, fade_ms, COMP_CURVE)
-    renumber(project, bus, resolve)
-    return new
+    return _put_in(project, bus, time, time + length, file, time, resolve, length_ms)

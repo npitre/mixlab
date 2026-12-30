@@ -231,10 +231,10 @@ def test_only_keys_that_leave_the_playback_alone_work_while_recording(ui):
     ui._recording_status()
     assert ui.status_message.startswith("Recording: ") and "input" in ui.status_message
     # What does work: the levels, the mute, a marker here, the help
-    from mixlab.keyboard import key_above_enter
+    from mixlab.keyboard import marker_key
     manager.process_key('left')
     volume, markers = project.tracks[0].volume, len(project.markers)
-    for key in ('=', 'm', 'l', key_above_enter(), '?', 'down', 'escape', 'down', 'up'):
+    for key in ('=', 'm', 'l', marker_key(), '?', 'down', 'escape', 'down', 'up'):
         manager.process_key(key)
         assert not ui.status_message.startswith(waits), key
     assert project.tracks[0].volume == volume + 1 and project.tracks[0].mute
@@ -566,15 +566,14 @@ def test_a_take_waits_for_the_latency_of_an_output_just_opened(ui):
         ctl.engine = real
 
 
-def test_a_take_after_playing_to_the_end(tmp_path):
+def test_a_take_after_playing_to_the_end(tmp_path, monkeypatch):
     """No project: a take; played to the end; Shift+R there records (the
     engine said it played, a command pending, and was not told to)"""
     ui = MixLabInterface(output="none")
     ui.controller.input = "none"
     manager, ctl = ui.mode_manager, ui.controller
     try:
-        import os
-        os.chdir(tmp_path)
+        monkeypatch.chdir(tmp_path)
         manager.process_key('R')
         sing(ui, 1.0)
         time.sleep(1.0)
@@ -770,6 +769,8 @@ def test_a_take_that_cannot_be_written_says_why(ui, monkeypatch):
     while ctl._take_pending() and time.monotonic() < deadline:
         time.sleep(0.05)
     ui.record_toggle(ended=True)
-    assert ui.status_message.startswith("Recording failed: ") and "take.flac" in ui.status_message
+    # (or as the log's error shown, when it comes after)
+    assert ui.status_message.startswith(("Recording failed: ", "Error: Recording: "))
+    assert "take.flac" in ui.status_message
     assert ui.take_row is None and ctl.recording is None
     ctl.pause()

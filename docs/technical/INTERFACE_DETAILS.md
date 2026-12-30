@@ -229,8 +229,8 @@ The speeds, about 1.19 apart (four steps double the speed): 0.25x,
 
 ## Stretches
 
-Stretches can overlap: one inside another is above it, and otherwise
-the one starting later is above.  Two stretches setting the same value
+Stretches can overlap: the one starting later is above (at the same time, the
+one at the later marker; from the same marker, the shorter one).  Two stretches setting the same value
 and meeting at a marker crossfade: the first holds until the second is
 fully in.  A stretch shorter than its entry ramp fades out from where it
 got to.  The choice made with Shift+E holds while the position stays
@@ -387,6 +387,40 @@ groups whose name has a word typed ("reverb": the Reverb category), then
 the others by their best entry, measured after their name too (a short
 category name does not win by being short); ties in the list's order.
 
+### A place chosen by ear
+
+`PlaceListener` (`widgets/place.py`) lists the markers and moves the playback
+to the one selected.  Its keys follow one rule: in the list, Space and Backspace
+are those of the playback, and in the text field they edit the text.  Backspace
+erases from the list too when there is a text, since that is what a hand that
+has just typed expects.  With an empty text field, Space plays, and Backspace
+does nothing.
+
+- "Here" is a snapshot, not the current position: a line that changes by itself
+  is hard to read in braille.  Only a key moves it.
+- `Listening` remembers the position and whether it played.  It is shared by
+  the lists of one operation (a start, then an end), so ESC in the second one
+  goes back to where the command was given.  If nothing was moved, ESC
+  leaves the playback alone.  A pause with Space is a choice of its own, which ESC
+  does not undo: the playback stays paused, where it was paused if nothing else was
+  done.  Ctrl+Space also tells it that the playback
+  stopped for good.
+- Selecting the end of the project does not move the playback there, where
+  it would stop.
+- For the end of a stretch, the playback always goes back to where it was, since
+  the value being changed is the one heard there.
+
+### Several entries chosen
+
+`MultiSelector` is the same list with a box on each row, for a command that
+takes several entries (`:link-join`, `:link-track`).  It opens in the list, not in the
+text field, so that Space ticks at once.  Space is a space only once a filter
+has been started, since filters can have several words.  Enter applies only
+from the list: after a filter typed, it goes back to the list, so that the
+habit of the other lists (type, Enter) ticks a row and does not apply half
+of a choice.  If the ticks are those the list opened with, Enter says so
+and stays.  All the ticks are applied together, as one step for undo.
+
 ## Keys
 
 Shift+Left / Shift+Right (the previous / next top view) do nothing while
@@ -402,10 +436,21 @@ and Down are refused in the markers view and in a track's list of
 pieces, because they move the playback there (`Mode.moves_playback`).
 See [RECORDING_DESIGN.md](RECORDING_DESIGN.md), What the user does.
 
-The new marker key is the key above Enter: `<` on a Canadian French
-keyboard, `\` on a US one.  On the Linux console MixLab asks the console's keymap
+The new marker key is the key above Enter: `\` on a US keyboard, `<` or `à`
+on a Canadian French one, depending on its layout (`cf` or `ca` among the
+console's keymaps).  On the Linux console MixLab asks the console's keymap
 which character that key gives; elsewhere (a terminal window) it is
-`\`.
+`\`.  The key is the kernel's keycode 43, wherever the keyboard has it: with
+an Enter two rows tall, usually to the left of its lower part (`#` on a
+British or German keyboard, `*` on a French one).
+
+`:set-marker-key` chooses another one, kept as a character (`new_marker` in
+`~/.config/mixlab/keys.yaml`), so that it is the same key on a console and in a
+terminal window.  It takes only characters that change place from one keyboard to
+another: not the keys with a name, nor ASCII letters and digits, nor the
+characters that the screens bind (`USED` in `mixlab/keyboard.py`, which a test
+compares with the bindings).  The key above Enter can be chosen too, and is
+kept like any other.
 
 Shift with F, G, H, V, B and N does what the six keys above the arrows do in
 time, for keyboards without them (`with_letters` in `mixlab/keyboard.py`).

@@ -179,6 +179,7 @@ class TakesMode(Mode):
     LISTENING = ('s', 'm', 'backspace', 'c-left', 'c-right', 'c-up', 'c-down')
 
     def __init__(self, interface, target, start: float, end: float):
+        from ..pieces_ui import recording_folder
         super().__init__(interface)
         self.name = "Takes"
         self.target, self.start, self.end = target, start, end
@@ -190,6 +191,8 @@ class TakesMode(Mode):
         self.looping = True
         self.position = interface.controller.current_position
         self.opened = False
+        # (as it is now: the takes heard replace what plays there)
+        self.folder = recording_folder(interface, target, start)
 
     def get_key_bindings(self) -> List[KeyBinding]:
         moves = [KeyBinding(key, lambda k: self._skip(self.MOVES[k]),
@@ -418,7 +421,7 @@ class TakesMode(Mode):
         if self.looping:
             # (short of its end: there it would start again)
             at = min(at, max(first, last - 0.1))
-            ctl.repeat_play(first, last, backward=ctl.is_reversing, at=at,
+            ctl.repeat_play(first, last, backward=ctl.repeats_backward, at=at,
                             play=ctl.is_playing)
         else:
             ctl.seek(at)
@@ -470,8 +473,10 @@ class TakesMode(Mode):
             return True
         sound = self.sounds[self.playing_idx]
         span = f"{format_time(self.start)} to {format_time(self.end)}"
+        from ..pieces_ui import no_longer_linked
         self._leave(self.start, f"{self.target.name}: {span} left as it was" if self.piece is None
-                    else f"{self.target.name}: {span} from {sound.label}")
+                    else f"{self.target.name}: {span} from {sound.label}"
+                    + no_longer_linked(self.interface))
         return True
 
     def _cancel(self) -> bool:
@@ -521,7 +526,8 @@ class TakesMode(Mode):
 
         select_file_interactive(
             interface=ui, title=f"{self.target.name}: play the passage from",
-            file_filter=is_audio_file, validator=validate_audio_file, on_success=picked,
+            file_filter=is_audio_file, validator=validate_audio_file,
+            initial_dir=self.folder, on_success=picked,
             on_cancel=lambda: ui.quiet_status("No file chosen"))
 
     def _offset_there(self) -> float:

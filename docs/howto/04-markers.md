@@ -9,15 +9,38 @@ This lesson uses the demo song, "Go Go Go": open it as in
 
 ## Drop a marker while listening
 
-Play the song.  When the first chorus starts, press the new marker
-key.  This is the key above Enter: `\` on most keyboards (`<` on a
-Canadian French one).  A marker is made where you heard the music at
-that moment, named "Marker" and a number.
+Play the song.  When the first chorus starts, press the new marker key.  This
+is the key just above Enter, `\` on many keyboards; if yours has no key there,
+see [below](#the-new-marker-key).  A marker is made where you heard the music
+at that moment, named "Marker" and a number.
 
 The right moment is easier to catch when the song plays slower, or
 backward, or when the passage repeats ([lesson 2](02-listening.md)).
 The new marker key works the same way then: the marker goes
 where you heard the music.
+
+## The new marker key
+
+The tracks view tells you which key it is: the line of keys near the bottom of
+the screen says, for instance, "\ new marker".
+
+On many keyboards, this is the key just above Enter.  But on others, Enter is
+two rows tall, often shaped like an L upside down, and there is no key above
+it.  The key that MixLab expects may then be hard to find, or to type.
+
+You can choose the key yourself:
+
+1. Type `:set-marker-key` and Enter.  A screen opens, and says which key it is
+   now.
+2. Press the key you want.  A good choice is one that is close to Enter, and
+   easy to find with your fingers.
+
+MixLab remembers it for all your projects.  If you changed your mind, press
+ESC, and the key stays as it was.
+
+Not every key can be chosen.  The letters A to Z, digits, Space, Enter, the arrow keys and
+the keys that MixLab already uses are refused: the status line says so, and
+you can press another one.
 
 ## See the markers
 

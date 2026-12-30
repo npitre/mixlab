@@ -143,13 +143,13 @@ class ModeManager:
         return getattr(getattr(self.interface, 'controller', None), 'recording', None) is not None
 
     def _harmless(self, key: str) -> bool:
-        from .keyboard import key_above_enter
+        from .keyboard import marker_key
         if self.current_mode is not None and key in self.current_mode.moves_playback:
             return False
         if key == 'P':
             # (a pass started over; an ordinary take goes on)
             return getattr(self.interface, 'punch', None) is not None
-        return key in self.RECORDING_KEYS or key == key_above_enter()
+        return key in self.RECORDING_KEYS or key == marker_key()
 
     def _process_key(self, key: str):
         """Process a key through the mode hierarchy

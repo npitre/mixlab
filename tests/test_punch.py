@@ -13,7 +13,7 @@ import soundfile as sf
 from mixlab import pieces, punch
 from mixlab.interface import MixLabInterface
 
-from helpers import SR, details, sing, wait_for
+from helpers import SR, details, enter, sing, wait_for
 
 
 @pytest.fixture
@@ -152,6 +152,7 @@ def test_a_second_pass_replaces_the_first_and_comp_lists_both(ui):
     second = pieces.pieces(project, tone, ctl._resolve_file)[1].file
     assert second.endswith("-2.flac")
     screen._pieces('comp_here')
+    enter(ui)
     takes = ui.mode_manager.current_mode
     # (the one heard marked; then the other track, then what this one was)
     assert [(x.label.split(",")[0], x.now) for x in takes.sounds] == [
@@ -175,7 +176,7 @@ def test_comp_from_the_tracks_view(ui):
     assert ui.mode_manager.current_mode is view
     for k in ":comp":
         key(k)
-    key('enter')
+    enter(ui, 3)
     key('up')
     key('up')
     key('enter')
@@ -452,6 +453,7 @@ def test_a_pass_ended_by_itself_stops_at_the_first_marker(ui):
 def comp_rows(ui):
     from mixlab import pieces_ui
     pieces_ui.comp_here(ui, ui._get_current_track())
+    enter(ui)
     takes = ui.mode_manager.current_mode
     rows = [takes._row_text(i) for i in range(len(takes.sounds))]
     ui.mode_manager.process_key(' ')          # (paused: back where it was)
@@ -489,6 +491,7 @@ def test_the_solo_of_a_piece_comp_may_take_out_is_its_track_s(ui):
     ctl.solo_track(pieces.pieces(project, tone, ctl._resolve_file)[1], True)
     from mixlab import pieces_ui
     pieces_ui.comp_here(ui, tone)
+    enter(ui)
     assert ui._soloed() is tone
     key('up')
     key('enter')

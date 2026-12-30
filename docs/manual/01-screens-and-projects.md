@@ -148,6 +148,25 @@ They all work the same way.
   another.  If no row is left, the status line says so, and you can correct
   what you typed.
 
+### Choosing several in a list
+
+Some lists let you choose several rows at once, such as those of
+[`:link-join`](08-pieces.md#moving-the-same-join-on-several-tracks) and
+[`:link-track`](06-links-and-ducking.md#linking-whole-tracks).  Each
+row starts with a box, `[ ]`, or `[x]` when the row is ticked:
+
+- **Space** ticks the selected row, or unticks it.
+- **`*`** ticks all the rows listed.  If they are all ticked already, it
+  unticks them.
+- **Type** to shorten the list, as in the others.  The rows that you no longer
+  see keep their ticks.  While you type, Space is a space, and Enter goes back
+  to the list.  If only one row is left, Enter also ticks it, and shows the
+  whole list again.  To tick the few rows left all at once, press `*`.
+- **Enter** applies all the ticks together.
+- **ESC** closes the list and changes nothing.
+
+The line above the list says how many rows are ticked.
+
 ### Choosing a file
 
 The list of files shows one directory at a time.  Enter on a directory

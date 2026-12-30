@@ -7,7 +7,7 @@ fades, one test each"""
 import pytest
 
 import helpers
-from helpers import SR  # noqa: F401
+from helpers import SR, enter  # noqa: F401
 from mixlab import pieces
 from mixlab.fades import FADE_IN, FADE_OUT
 from test_pieces import at, effect_of, engine, export, level, ui  # noqa: F401
@@ -58,6 +58,7 @@ def test_cutting_the_show_where_a_scene_covers_the_passage(ui):
     kept = project.add_stretch(Stretch(song, coda, scene))
     at(ui, 1.2)
     cut_show(ui)
+    enter(ui)
     assert ui.status_message.startswith("The show: 0:01.000 to 0:02.000 taken out")
     assert project.stretches == [kept] and kept.start is song and scene in project.scenes
     assert song.time == pytest.approx(1.0) and coda.time == pytest.approx(2.5)
@@ -129,13 +130,14 @@ def test_a_track_of_a_folded_bus_is_cut_as_any_other(ui):
     project.set_output(kick, drums)
     ui.controller.reload_tracks()
     assert owner(ui, kick) is kick
-    _choose_take(ui, other, "Which take?", lambda *_: None, "")
+    _choose_take(ui, other, "Which take?", lambda *_: None, "", 0.0)
     assert any("Tone A" in label for label, _ in ui.mode_manager.current_mode.filtered_items)
     ui.mode_manager.pop_mode()
     ui.add_marker("Verse", 1.0)
     ui.add_marker("Chorus", 2.0)
     at(ui, 1.2)
     cut_show(ui)
+    enter(ui)
     assert "of 2 tracks" in ui.status_message
     assert pieces.is_pieced(kick) and project.output_of(kick) is drums
     assert spans(project, kick, resolve)[1][0] == pytest.approx(1.0)
@@ -290,7 +292,8 @@ def test_a_missing_file_does_not_send_the_show_to_infinity(ui, project_dir):
     ui.add_marker("Out", 2.0)
     at(ui, 1.0)
     copy_show(ui)
-    for key in ('backspace', 'e', 'n', 'd', 'enter'):
+    enter(ui)
+    for key in ('e', 'n', 'd', 'enter'):
         ui.mode_manager.process_key(key)
     assert all(math.isfinite(t.offset) for t in project.tracks)
     assert max(m.time for m in project.markers) == pytest.approx(6.0)
@@ -559,6 +562,7 @@ def test_the_selection_stays_on_its_track_when_pieces_come_and_go(ui):
     ui.history.note(project)
     at(ui, 1.2)
     cut_show(ui)
+    enter(ui)
     ui.after_key()
     for key in (None, 'c-z', 'c-y'):
         if key:
@@ -634,6 +638,7 @@ def test_cuts_a_hair_apart_are_the_same_cut(ui, monkeypatch):
     monkeypatch.setattr(MixEngineController, "current_position",
                         property(lambda s: here[0], lambda s, v: None))
     monkeypatch.setattr(ui.controller, "reload_tracks", lambda *a, **k: None)
+    monkeypatch.setattr(ui.controller, "get_length", lambda: 4000.0)
     monkeypatch.setattr(pieces, "fit_show_join", lambda *a: None)
     monkeypatch.setattr(pieces, "file_seconds", lambda path: 4000.0)
     tone, other = project.tracks[0], project.tracks[1]
@@ -649,6 +654,7 @@ def test_cuts_a_hair_apart_are_the_same_cut(ui, monkeypatch):
             a, b = start.time, end.time
             here[0] = a
             cut_show(ui)
+            enter(ui)
             assert end.time == a and start.number < end.number
             offset = max(e for e in expected if e[0] <= b + 1e-4)
             expected = ([e for e in expected if e[0] < a - 1e-4] + [(a, offset[1] + b - offset[0])]
@@ -732,6 +738,7 @@ def test_fades_follow_the_show_as_markers_do(ui, monkeypatch):
     ui.controller.reload_tracks()
     at(ui, 1.2)
     cut_show(ui)
+    enter(ui)
     assert (master(), start(), own(), inside()) == (4.0, 0.0, 3.0, 1.0)
     _copy_show_to(ui, _show_tracks(ui), 1.0, 2.5, 0.0, "Song")
     assert (master(), start(), own(), inside()) == (5.5, 0.0, 4.5, 2.5)
@@ -808,6 +815,8 @@ def test_no_cut_in_the_middle_of_a_long_fade(ui):
     at(ui, 2.5)
     for act in (split_here, splice_out, cut_show):
         act(ui, tone)
+        if act is not split_here:
+            enter(ui)
         assert "a cut there would be heard" in ui.status_message
         assert project.to_data() == before
     assert pieces.fading_at(project, tone, 3.0, resolve) is None      # (the join itself)
@@ -971,18 +980,18 @@ def test_the_amplitude_is_typed_as_shown_in_percent(ui):
 
 
 def test_a_marker_is_dropped_from_a_track_s_screen_and_its_pieces(ui):
-    from mixlab.keyboard import key_above_enter
+    from mixlab.keyboard import marker_key
     from mixlab.modes.piece_list import PieceListMode
     project, manager = ui.project, ui.mode_manager
     before = len(project.markers)
     at(ui, 1.0)
     helpers.details(ui, 0)
-    manager.process_key(key_above_enter())
+    manager.process_key(marker_key())
     pieces.make_pieced(project, project.tracks[0])
     ui.controller.reload_tracks()
     manager.push_mode(PieceListMode(ui, project.tracks[1]))
     at(ui, 2.0)
-    manager.process_key(key_above_enter())
+    manager.process_key(marker_key())
     assert len(project.markers) == before + 2
     assert {1.0, 2.0} <= {round(m.time, 3) for m in project.markers}
 
