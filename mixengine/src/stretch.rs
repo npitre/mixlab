@@ -36,6 +36,7 @@
 
 use std::os::raw::{c_double, c_float, c_int, c_uint, c_void};
 
+use crate::dsp::dot;
 use crate::mixer::BLOCK;
 
 type State = *mut c_void;
@@ -140,6 +141,38 @@ pub trait Feed {
         l.fill(0.0);
         r.fill(0.0);
     }
+}
+
+/// The input kept (a ring of INPUT frames) from a frame on, into `out`
+fn from_ring(ring: &[f32], frame: u64, out: &mut [f32]) {
+    let at = (frame % INPUT as u64) as usize;
+    let first = out.len().min(INPUT - at);
+    let (a, b) = out.split_at_mut(first);
+    a.copy_from_slice(&ring[at..at + first]);
+    b.copy_from_slice(&ring[..b.len()]);
+}
+
+/// The input over a fade that starts at a frame
+fn to_fade(input: &[Vec<f32>; 2], frame: u64) -> [[f32; FADE]; 2] {
+    let mut out = [[0.0; FADE]; 2];
+    for (o, x) in out.iter_mut().zip(input) {
+        from_ring(x, frame, o);
+    }
+    out
+}
+
+/// Where in the stretched sound, `most` frames from its start at most, it
+/// is most like the input over a fade (the first such place)
+fn best_shift(input: &[[f32; FADE]; 2], stretched: &[Vec<f32>; 2], most: usize) -> usize {
+    let mut best = (0, f32::MIN);
+    for e in 0..=most {
+        let like = dot(&input[0], &stretched[0][e..e + FADE])
+            + dot(&input[1], &stretched[1][e..e + FADE]);
+        if like > best.1 {
+            best = (e, like);
+        }
+    }
+    best.0
 }
 
 impl Stretcher {
@@ -324,22 +357,14 @@ impl Stretcher {
                                                (FADE + SHIFT) as c_uint) } as usize;
         l[got..].fill(0.0);
         r[got..].fill(0.0);
-        // The shift that makes the stretched sound most like the input
-        // as it is, over the fade
-        let [il, ir] = &self.input;
-        let at = |i: usize| ((self.lead + i as u64) % INPUT as u64) as usize;
-        let mut best = (0, f32::MIN);
-        for e in 0..=SHIFT {
-            let c: f32 = (0..FADE).map(|i| il[at(i)] * l[e + i] + ir[at(i)] * r[e + i]).sum();
-            if c > best.1 {
-                best = (e, c);
-            }
-        }
-        let e = best.0;
+        // Shifted to be most like the input as it is, over the fade
+        let input = to_fade(&self.input, self.lead);
+        let e = best_shift(&input, &self.head, SHIFT);
+        let [l, r] = &mut self.head;
         for i in 0..FADE {
             let g = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32 + 0.5) / FADE as f32).cos();
-            l[e + i] = il[at(i)] * (1.0 - g) + l[e + i] * g;
-            r[e + i] = ir[at(i)] * (1.0 - g) + r[e + i] * g;
+            l[e + i] = input[0][i] * (1.0 - g) + l[e + i] * g;
+            r[e + i] = input[1][i] * (1.0 - g) + r[e + i] * g;
         }
         // Heard from there: what was dropped, and the shift
         self.heard = (self.dropped + e as u64) as f64 * self.speed;
@@ -490,9 +515,7 @@ impl Stretcher {
                 self.feed_block(feed);
             }
             for (t, x) in self.tail.iter_mut().zip(&self.input) {
-                for (i, y) in t.iter_mut().enumerate() {
-                    *y = x[((self.lead + i as u64) % INPUT as u64) as usize];
-                }
+                from_ring(x, self.lead, t);
             }
             self.tail_len = want;
             return (heard, 0);
@@ -529,19 +552,7 @@ impl Stretcher {
             self.feed_block(feed);
         }
         if self.fed - h <= INPUT as u64 {
-            let [tl, tr] = &self.tail;
-            let [il, ir] = &self.input;
-            let mut best = (0, f32::MIN);
-            for e in 0..=SHIFT.min(most) {
-                let c: f32 = (0..FADE).map(|i| {
-                    let j = ((h + i as u64) % INPUT as u64) as usize;
-                    tl[e + i] * il[j] + tr[e + i] * ir[j]
-                }).sum();
-                if c > best.1 {
-                    best = (e, c);
-                }
-            }
-            self.tail_shift = best.0;
+            self.tail_shift = best_shift(&to_fade(&self.input, h), &self.tail, SHIFT.min(most));
         }
         (heard, self.tail_shift)
     }
@@ -613,6 +624,36 @@ mod tests {
                 r[i] = l[i];
             }
         }
+    }
+
+    #[test]
+    fn the_shift_is_where_the_sounds_are_alike() {
+        // Noise in the ring, from near its end on (it wraps in the fade);
+        // the stretched sound is the same, later by `shift`
+        let mut x = 1u32;
+        let mut noise = |n: usize| -> Vec<f32> {
+            (0..n).map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 8) as f32 / 16777216.0 - 0.5
+            }).collect()
+        };
+        let input = [noise(INPUT), noise(INPUT)];
+        let start = 3 * INPUT as u64 - 100;
+        let fade = to_fade(&input, start);
+        for i in 0..FADE {
+            let at = ((start + i as u64) % INPUT as u64) as usize;
+            assert_eq!([fade[0][i], fade[1][i]], [input[0][at], input[1][at]]);
+        }
+        for shift in [0, 1, 77, SHIFT] {
+            let mut stretched = [noise(FADE + SHIFT), noise(FADE + SHIFT)];
+            for (s, f) in stretched.iter_mut().zip(&fade) {
+                s[shift..shift + FADE].copy_from_slice(f);
+            }
+            assert_eq!(best_shift(&fade, &stretched, SHIFT), shift);
+            assert!(best_shift(&fade, &stretched, 50) <= 50);
+        }
+        // Silence: no shift
+        assert_eq!(best_shift(&fade, &[vec![0.0; FADE + SHIFT], vec![0.0; FADE + SHIFT]], SHIFT), 0);
     }
 
     #[test]

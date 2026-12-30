@@ -9,7 +9,7 @@
 %bcond cratesio 0
 
 Name:           mixlab
-Version:        1.5
+Version:        1.5.1
 Release:        1%{?dist}
 Summary:        Accessible digital audio workstation for the terminal
 
@@ -115,6 +115,9 @@ python3 mixlab.py --version
 %{_mandir}/man1/mixlab2nama.1*
 
 %changelog
+* Wed Dec 30 2026 Nicolas Pitre <nico@fluxnic.net> - 1.5.1-1
+- MixLab 1.5.1: see CHANGES.md
+
 * Tue Dec 29 2026 Nicolas Pitre <nico@fluxnic.net> - 1.5-1
 - MixLab 1.5: see CHANGES.md
 

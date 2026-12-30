@@ -38,11 +38,18 @@ They are written in Rust (`effects/builtin.rs`):
 - Gain, amplitude, pan, mono and a send's level are evaluated per sample.
 - There is no peak meter effect: the mixer measures the peak of each track
   and bus once it is processed.
-- The algorithms of gain, pan, the filters and clip are ecasound's (same
-  formulas and float arithmetic), so that projects made with MixLab's
-  earlier, ecasound-based version sound the same.  Such projects' effect
-  ids (`-eadb`, `-el:sc4`...) are translated when loaded
-  (`mixlab/effects.py`).
+- Gain, pan, the filters and clip follow ecasound's formulas, so that
+  projects made with MixLab's earlier, ecasound-based version sound the
+  same.  Such projects' effect ids (`-eadb`, `-el:sc4`...) are translated
+  when loaded (`mixlab/effects.py`).
+- The filters are second-order Butterworth filters (12 dB per octave)
+  computed in f64 (`dsp::Biquad`, which the loudness meter uses too), both
+  channels at once.  ecasound computes them in f32, whose rounding adds
+  noise at low cutoffs and shifts the response a little: with music at -20
+  dBFS, a highpass at 20 Hz was off by -85 dBFS at 48 kHz, and by -59 at
+  192 kHz, against -172 now.  The filter holds its last inputs and outputs
+  (direct form I): of the forms tried, it is the one a change of cutoff
+  disturbs least, and the fastest.
 
 **Track limiter** (`TruePeakLimiter`): the master limiter (`dsp::Limiter`)
 as an effect of any chain, with a ceiling and a release.  Its 71 frames of

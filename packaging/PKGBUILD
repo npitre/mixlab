@@ -12,7 +12,7 @@
 # Arch to another Python (3.14 to 3.15, say), build the package again.
 
 pkgname=mixlab
-pkgver=1.5
+pkgver=1.5.1
 pkgrel=1
 pkgdesc="Accessible digital audio workstation for the terminal"
 arch=(x86_64 aarch64)

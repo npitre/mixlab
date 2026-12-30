@@ -362,7 +362,7 @@ class EffectListMode(Mode):
             from ..fades import TIME, is_fade
             if is_fade(info.effect_id):
                 # (a fade starts, or ends, where the sound is heard)
-                time = round(self.interface.controller.current_position, 3)
+                time = round(self.interface.controller.current_position, 6)
                 effect.get_parameter(TIME[info.effect_id])._base_value = time
 
             insert_index = self._insert_index(track)

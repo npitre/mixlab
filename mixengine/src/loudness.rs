@@ -21,27 +21,13 @@
 
 use std::f64::consts::PI;
 
+use crate::dsp::Biquad;
+
 /// Taps of the 4x oversampling filter, per phase
 pub(crate) const TAPS: usize = 16;
 pub(crate) const PHASES: usize = 4;
 /// The blocks a meter oversamples by
 const BLOCK: usize = 256;
-
-#[derive(Clone, Copy, Default)]
-struct Biquad {
-    b: [f64; 3],
-    a: [f64; 2],
-    z: [f64; 2],
-}
-
-impl Biquad {
-    fn run(&mut self, x: f64) -> f64 {
-        let y = self.b[0] * x + self.z[0];
-        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
-        self.z[1] = self.b[2] * x - self.a[1] * y;
-        y
-    }
-}
 
 /// The K-weighting filters for a rate: (high shelf, highpass)
 fn k_weighting(rate: u32) -> (Biquad, Biquad) {
@@ -51,20 +37,14 @@ fn k_weighting(rate: u32) -> (Biquad, Biquad) {
     let vh = 10f64.powf(g / 20.0);
     let vb = vh.powf(0.4996667741545416);
     let a0 = 1.0 + k / q + k * k;
-    let shelf = Biquad {
-        b: [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0,
-            (vh - vb * k / q + k * k) / a0],
-        a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
-        z: [0.0; 2],
-    };
+    let shelf = Biquad::new(
+        [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0],
+        [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]);
     let (f0, q) = (38.13547087602444, 0.5003270373238773);
     let k = (PI * f0 / rate).tan();
     let a0 = 1.0 + k / q + k * k;
-    let highpass = Biquad {
-        b: [1.0, -2.0, 1.0],
-        a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
-        z: [0.0; 2],
-    };
+    let highpass = Biquad::new(
+        [1.0, -2.0, 1.0], [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]);
     (shelf, highpass)
 }
 
@@ -145,7 +125,7 @@ pub struct Loudness {
 /// Measures a signal given chunk by chunk, stereo unless made mono
 pub struct Meter {
     channels: usize,
-    filters: [(Biquad, Biquad); 2],
+    filters: (Biquad, Biquad),
     /// 100 ms: frames, frames so far, and the sum of squares so far (both
     /// channels, K-weighted)
     step: usize,
@@ -174,8 +154,7 @@ fn db(x: f64) -> Option<f64> {
 
 impl Meter {
     pub fn new(rate: u32) -> Self {
-        let k = k_weighting(rate);
-        Meter { channels: 2, filters: [k, k], step: (rate as usize).div_ceil(10), filled: 0, acc: 0.0,
+        Meter { channels: 2, filters: k_weighting(rate), step: (rate as usize).div_ceil(10), filled: 0, acc: 0.0,
                 steps: Vec::new(), oversampling: by_tap(oversampling_filter()),
                 ext: [vec![0.0; TAPS - 1 + BLOCK], vec![0.0; TAPS - 1 + BLOCK]],
                 sums: vec![0.0; BLOCK], true_peak: 0.0, sample_peak: 0.0, overs: false }
@@ -206,12 +185,13 @@ impl Meter {
 
     /// The loudness and the sample peak of a block, put in self.ext
     fn measure(&mut self, l: &[f32], r: &[f32]) {
+        // (copies: they stay in registers)
+        let (mut shelf, mut highpass) = self.filters;
         for (i, (&a, &b)) in l.iter().zip(r).enumerate() {
+            let x = [a, b].map(|x| if self.overs { x as f64 } else { x.clamp(-1.0, 1.0) as f64 });
+            let y = highpass.run(shelf.run(x));
             let mut sq = 0.0;
-            for (c, x) in [a, b].into_iter().take(self.channels).enumerate() {
-                let x = if self.overs { x as f64 } else { x.clamp(-1.0, 1.0) as f64 };
-                let (shelf, highpass) = &mut self.filters[c];
-                let y = highpass.run(shelf.run(x));
+            for (c, (x, y)) in x.into_iter().zip(y).take(self.channels).enumerate() {
                 sq += y * y;
                 self.sample_peak = self.sample_peak.max(x.abs());
                 self.ext[c][TAPS - 1 + i] = x;
@@ -224,6 +204,9 @@ impl Meter {
                 self.filled = 0;
             }
         }
+        shelf.flush();
+        highpass.flush();
+        self.filters = (shelf, highpass);
     }
 
     /// Between the n samples of self.ext: the largest of the 4 phases of

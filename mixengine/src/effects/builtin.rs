@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2025-2026 Nicolas Pitre <nico@fluxnic.net>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Built-in effects, computed as ecasound's (same formulas, same float and
-//! double operations in the same order) so that both engines agree
+//! Built-in effects.  Gain, pan, the filters and clip follow ecasound's
+//! formulas, so that both engines agree
 
 use std::ops::Range;
 
@@ -287,161 +287,69 @@ impl Effect for Mono {
     }
 }
 
-/// ecasound's ecaops_flush_to_zero (denormals and tiny values to 0)
-fn flush_to_zero(f: f32) -> f32 {
-    if (f.to_bits() & 0x7f800000) < 0x08000000 { 0.0 } else { f }
-}
-
-/// Second-order Butterworth filter as ecasound's EFFECT_BW_FILTER
-struct Biquad {
+/// Lowpass or highpass, parameter: cutoff in Hz.  A second-order
+/// Butterworth, as ecasound's -efl and -efh, but computed in f64 (see
+/// dsp::Biquad)
+pub struct Cut {
     ch: usize,
     rate: u32,
-    a: [f32; 3],
-    b: [f32; 2],
-    sin: [[f32; 2]; 2],
-    sout: [[f32; 2]; 2],
+    high: bool,
+    filter: dsp::Biquad,
 }
 
-impl Biquad {
-    fn new(ch: usize, rate: u32) -> Self {
-        Biquad { ch, rate, a: [1.0, 0.0, 0.0], b: [0.0, 0.0], sin: [[0.0; 2]; 2],
-                 sout: [[0.0; 2]; 2] }
+impl Cut {
+    const DEFAULT: f32 = 1000.0;
+
+    pub fn new(high: bool, ch: usize, rate: u32) -> Self {
+        let mut f = Cut { ch, rate, high, filter: dsp::Biquad::default() };
+        f.set_param(0, Self::DEFAULT);
+        f
+    }
+}
+
+impl Effect for Cut {
+    fn channels_out(&self) -> usize {
+        self.ch
+    }
+
+    fn param_default(&self, _i: usize) -> f32 {
+        Self::DEFAULT
+    }
+
+    fn param_count(&self) -> usize {
+        1
+    }
+
+    fn set_param(&mut self, i: usize, cutoff: f32) {
+        // Out of range (0 Hz, above Nyquist, not a number): the
+        // coefficients would be infinite or NaN and poison the state
+        if i == 0 && cutoff.is_finite() {
+            let rate = self.rate as f64;
+            self.filter.set_butterworth(self.high, (cutoff as f64).clamp(1.0, rate * 0.49), rate);
+        }
     }
 
     fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
-        let (a, b) = (self.a, self.b);
-        for c in 0..self.ch {
-            let (si, so) = (&mut self.sin[c], &mut self.sout[c]);
-            for x in bufs[c][r.clone()].iter_mut() {
-                // The order of operations of the ecasound binary in use
-                // (/usr/local/bin/ecasound, disassembled), which differs
-                // from its source file; float addition is not associative
-                let out = flush_to_zero(((a[1] * si[0] + a[2] * si[1]) - b[1] * so[1])
-                                        + (a[0] * *x - b[0] * so[0]));
-                si[1] = si[0];
-                si[0] = *x;
-                so[1] = so[0];
-                so[0] = out;
-                *x = out;
+        let [left, right] = bufs;
+        // (a copy, which nothing else sees: it stays in registers, and runs
+        // 5 times as fast on x86-64)
+        let mut f = self.filter;
+        if self.ch == 1 {
+            for x in left[r].iter_mut() {
+                *x = f.run([*x as f64, 0.0])[0] as f32;
+            }
+        } else {
+            for (x, y) in left[r.clone()].iter_mut().zip(right[r].iter_mut()) {
+                let out = f.run([*x as f64, *y as f64]);
+                (*x, *y) = (out[0] as f32, out[1] as f32);
             }
         }
-    }
-}
-
-impl Biquad {
-    /// Holding nothing (what is left of a sound goes there by
-    /// flush_to_zero, but at a few cutoffs, whose rounding keeps it going
-    /// just above that, around 1e-32, for ever)
-    fn settled(&self) -> bool {
-        self.sin.iter().chain(&self.sout).flatten().all(|v| v.abs() < 1e-30)
-    }
-}
-
-/// Highpass (ecasound's -efh), parameter: cutoff in Hz
-pub struct Highpass(Biquad);
-
-impl Highpass {
-    pub fn new(ch: usize, rate: u32) -> Self {
-        let mut f = Highpass(Biquad::new(ch, rate));
-        f.set_param(0, 1000.0);
-        f
-    }
-}
-
-impl Effect for Highpass {
-    fn channels_out(&self) -> usize {
-        self.0.ch
-    }
-
-    fn param_default(&self, _i: usize) -> f32 {
-        1000.0
-    }
-
-    fn param_count(&self) -> usize {
-        1
-    }
-
-    fn set_param(&mut self, i: usize, cutoff: f32) {
-        if i != 0 {
-            return;
-        }
-        let f = &mut self.0;
-        // Out of range (0 Hz, above Nyquist, not a number): the
-        // coefficients would be infinite or NaN and poison the state
-        if !cutoff.is_finite() {
-            return;
-        }
-        let cutoff = cutoff.clamp(1.0, f.rate as f32 * 0.49);
-        // Same mix of float and double arithmetic as ecasound
-        let c = (std::f64::consts::PI * cutoff as f64 / (f.rate as f32) as f64).tan() as f32;
-        let s2 = 2f64.sqrt();
-        let cc = (c * c) as f64;
-        let a0 = (1.0 / (1.0 + s2 * c as f64 + cc)) as f32;
-        f.a = [a0, (-2.0 * a0 as f64) as f32, a0];
-        f.b = [(2.0 * (cc - 1.0) * a0 as f64) as f32,
-               ((1.0 - s2 * c as f64 + cc) * a0 as f64) as f32];
-    }
-
-    fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
-        self.0.process(bufs, r);
+        self.filter = f;
+        self.filter.flush();
     }
 
     fn settled(&self) -> bool {
-        self.0.settled()
-    }
-}
-
-/// Lowpass (ecasound's -efl), parameter: cutoff in Hz
-pub struct Lowpass(Biquad);
-
-impl Lowpass {
-    pub fn new(ch: usize, rate: u32) -> Self {
-        let mut f = Lowpass(Biquad::new(ch, rate));
-        f.set_param(0, 1000.0);
-        f
-    }
-}
-
-impl Effect for Lowpass {
-    fn channels_out(&self) -> usize {
-        self.0.ch
-    }
-
-    fn param_default(&self, _i: usize) -> f32 {
-        1000.0
-    }
-
-    fn param_count(&self) -> usize {
-        1
-    }
-
-    fn set_param(&mut self, i: usize, cutoff: f32) {
-        if i != 0 {
-            return;
-        }
-        let f = &mut self.0;
-        // Out of range (0 Hz, above Nyquist, not a number): the
-        // coefficients would be infinite or NaN and poison the state
-        if !cutoff.is_finite() {
-            return;
-        }
-        let cutoff = cutoff.clamp(1.0, f.rate as f32 * 0.49);
-        let c = (1.0 / (std::f64::consts::PI * cutoff as f64 / (f.rate as f32) as f64).tan())
-            as f32;
-        let s2 = 2f64.sqrt();
-        let cc = (c * c) as f64;
-        let a0 = (1.0 / (1.0 + s2 * c as f64 + cc)) as f32;
-        f.a = [a0, (2.0 * a0 as f64) as f32, a0];
-        f.b = [(2.0 * (1.0 - cc) * a0 as f64) as f32,
-               ((1.0 - s2 * c as f64 + cc) * a0 as f64) as f32];
-    }
-
-    fn process(&mut self, bufs: &mut Buffers, r: Range<usize>) {
-        self.0.process(bufs, r);
-    }
-
-    fn settled(&self) -> bool {
-        self.0.settled()
+        self.filter.settled()
     }
 }
 

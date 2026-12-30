@@ -125,26 +125,47 @@ sample.
   page can be computed independently and identically, on any thread.
 - Filter (`resample.rs`): Kaiser-windowed sinc, symmetric (linear phase,
   delay compensated: an event at input time t lands at output time t).
-  Kaiser beta 9.5, about 95 dB of stopband attenuation.  Half-length 64
-  input frames when upsampling (128 taps per phase); when downsampling,
-  64 divided by the ratio (from 96 to 48 kHz: 128 frames, 256 taps):
+  Kaiser beta 13, more than 120 dB of stopband attenuation.  Half-length
+  128 input frames when upsampling (256 taps per phase); when downsampling,
+  128 divided by the ratio (from 96 to 48 kHz: 256 frames, 512 taps):
   the cutoff is lower, so the filter is longer.  The stopband starts at
   the lower of the two Nyquist frequencies, and the passband ends one
-  transition band below it (a band about 2 kHz wide from 44.1 kHz).  In
-  the exact table (below), each phase's coefficients are normalized to
-  unity gain.
-- Coefficient table: exact phases when L is at most 4096 (L = 160 for
-  44.1 to 48 kHz: 160 x 128 floats, 80 KB).  For odd rates with a larger
-  L, a table of the kernel oversampled 1024 times (2 x 64 x 1024 entries,
-  512 KB, when upsampling), with linear interpolation between entries,
-  still driven by the exact integer position, so still deterministic.
+  transition band below it (a band about 1.4 kHz wide from 44.1 kHz: the
+  response is 0.1 dB down at 20.9 kHz).  Each phase's coefficients are
+  normalized to unity gain.
+- Coefficient table: one row for each phase when L is at most 4096 (L = 160
+  for 44.1 to 48 kHz: 160 x 256 floats, 160 KB).  For odd rates with a
+  larger L, rows for 2048 phases (2 MB when upsampling): an output sample
+  between two of them is computed with both, and lies on the straight line
+  from one result to the other.  Where it lies comes from the same exact
+  integers, so it is still deterministic.
+- The tracks whose files are at one rate share the table.  It is made when
+  the first of them needs it, and freed with the last.
 - A page needs its input range plus half the filter length on each side;
   the decoder keeps the tail of the previous input so sequential pages do
   not seek.
-- Cost: 128 multiply-adds per output sample per channel when upsampling
-  (256 from 96 to 48 kHz), about 6 million per second per channel at 48
-  kHz.  With the exact table it is a plain dot product, which vectorizes;
-  the oversampled table computes each tap's position, and costs more.
+- Cost: 256 multiply-adds per output sample per channel when upsampling
+  (512 from 96 to 48 kHz), about 12 million per second per channel at 48
+  kHz, and twice that between two phases.  The compiler keeps the additions
+  of floats in the order written, so it does not vectorize a plain sum:
+  `dsp::dot` adds 16 sums side by side, which it does vectorize.  The order
+  being fixed, x86-64 and ARM64 give the same samples, bit for bit.
+
+Measured with one thread and one channel, in seconds of sound converted per
+second:
+
+| Conversion | AMD Ryzen 9 8945HS | Raspberry Pi 5 |
+|---|---|---|
+| 44.1 to 48 kHz | 950 | 300 |
+| 48 to 44.1 kHz | 950 | 310 |
+| 96 to 48 kHz | 600 | 230 |
+| 44.056 to 48 kHz (between phases) | 390 | 110 |
+
+Against the usual libraries, from 44.1 to 48 kHz and back, with sines of 1
+to 18 kHz: what comes with the sine (noise and images) is at -138 dB or
+below here, -132 dB with soxr's HQ, -151 dB with its VHQ, and -140 dB with
+libsamplerate's best.  soxr is faster (1100 to 1500 on the Ryzen),
+libsamplerate's best slower (44).
 
 ## Offsets and windows
 
@@ -496,16 +517,17 @@ directly):
 ### The resampler
 
 In `resample.rs`, for 44.1 to 48, 48 to 44.1, 96, 88.2 and 32 to
-48 kHz, and an odd rate, 44056 Hz, which takes the oversampled table:
+48 kHz, and an odd rate, 44056 Hz, which falls between the table's phases:
 
 - Against a reference implementation in f64 (direct evaluation of the
   windowed sinc at the exact position): equal within float32 rounding.
 - A page computed after a seek is bit-identical to the same page computed
   sequentially, at positions across the file (start, page boundaries,
   middle, end); sequential pages do not seek.
-- Sines: passband flat within 0.05 dB up to 19 kHz (44.1 to 48 and 48 to
-  44.1 kHz); from 48 to 44.1 kHz, 23 and 23.5 kHz come out below -90 dB
-  instead of folding back.
+- Sines from 100 Hz to 20 kHz (44.1, 44.056 and 96 to 48 kHz, 48 to 44.1
+  kHz): their level is right within 0.001 dB, and what comes with them is
+  below -125 dB.  Those above the new Nyquist frequency, from just above it,
+  come out below -120 dB instead of folding back (48 to 44.1 kHz, 96 to 48).
 - Timing: an impulse at input time t lands at output time t, for each
   ratio.
 - Length: an input of N samples gives N * L / M output samples (rounded

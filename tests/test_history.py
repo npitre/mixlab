@@ -197,6 +197,35 @@ def test_a_marker_moved_is_put_back_and_stays_the_same_marker(ui):
     assert not isinstance(ui.mode_manager.current_mode, MarkerScreen)
 
 
+def test_a_marker_time_accepted_as_offered_moves_nothing(ui):
+    """The time offered has milliseconds only: Enter keeps the marker on
+    its very sample (:goto asks in the same way)"""
+    from mixlab.modes.marker import MarkerScreen
+    time = 100019 / 48000               # (2.08372916...)
+    marker = ui.project.add_marker("Song", time)
+    ui.project.dirty = True
+    ui.after_key()
+    steps = len(ui.history.steps)
+    screen = MarkerScreen(ui, marker)
+    ui.mode_manager.push_mode(screen)
+    screen._type_time()
+    press(ui, 'enter')
+    ui.after_key()
+    assert marker.time == time and len(ui.history.steps) == steps
+    assert ui.status_message == f"Marker {marker.number} stays at 0:02.084"
+    # Typed, it is the time typed; nonsense is refused, the prompt still open
+    screen._type_time()
+    press(ui, 'x', 'enter')
+    assert ui.status_message == "Expected seconds, M:SS or H:MM:SS"
+    press(ui, 'c-u', *"2.084", 'enter')
+    assert marker.time == 2.084
+
+    places = []
+    ui.prompt_time("Go", time, places.append)
+    press(ui, 'enter')
+    assert places == [time]
+
+
 # ----------------------------------------------------------------------
 # Found by review
 # ----------------------------------------------------------------------

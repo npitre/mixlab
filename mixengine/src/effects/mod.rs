@@ -30,8 +30,8 @@ use crate::envelope::Envelope;
 use crate::error::Result;
 use crate::routing::{put, take, Line, Reading};
 
-pub use builtin::{delay_max, rate_scale, Clip, Delay, Gain, Highpass, LimiterSettings, Lowpass,
-                  Pan, TruePeakLimiter, DELAY_MAX};
+pub use builtin::{delay_max, rate_scale, Clip, Cut, Delay, Gain, LimiterSettings, Pan,
+                  TruePeakLimiter, DELAY_MAX};
 
 /// Largest number of frames an effect is run on at once
 pub const MAX_FRAMES: usize = 256;
@@ -278,8 +278,7 @@ pub fn create(kind: &str, channels: usize, rate: u32) -> Result<Box<dyn Effect>>
         "amplitude" => Box::new(Gain::amplitude(channels)),
         "pan" => Box::new(Pan::new(channels)),
         "mono" => Box::new(builtin::Mono::new(channels)),
-        "lowpass" => Box::new(Lowpass::new(channels, rate)),
-        "highpass" => Box::new(Highpass::new(channels, rate)),
+        "lowpass" | "highpass" => Box::new(Cut::new(kind == "highpass", channels, rate)),
         "clip" => Box::new(Clip::new(channels)),
         "limiter" => Box::new(LimiterSettings::new(channels)),
         "truepeak-limiter" => Box::new(TruePeakLimiter::new(channels, rate)),
@@ -2187,6 +2186,44 @@ mod tests {
                     assert!((a - b).abs() < 1e-29, "{kind}, by hand {by_hand}, {i}: {a} {b}");
                 }
                 assert!(outs[1][to as usize + 5000..].iter().any(|v| v.abs() > 0.1));
+            }
+        }
+    }
+
+    #[test]
+    fn filters_are_exact_and_add_no_noise() {
+        // Sines through the filters, at cutoffs and rates where f32 is not
+        // precise enough: their level is a Butterworth filter's, and what
+        // comes with them is the rounding of the f32 samples only
+        for rate in [48000u32, 192_000] {
+            for (kind, cutoff) in [("highpass", 20.0f64), ("highpass", 100.0), ("lowpass", 30.0),
+                                   ("lowpass", 1000.0)] {
+                for hz in [cutoff, 0.7 * cutoff, 3.0 * cutoff] {
+                    let step = hz / rate as f64;
+                    let mut chain = Chain::new(&[EffectSpec::new(kind, &[cutoff as f32])], 2, rate);
+                    let (mut bufs, mut out) = (new_buffers(), [Vec::new(), Vec::new()]);
+                    for k in 0..rate as u64 * 2 / 256 {
+                        for i in 0..256 {
+                            let x = (std::f64::consts::TAU * step * (k * 256 + i) as f64).sin();
+                            (bufs[0][i as usize], bufs[1][i as usize]) = (x as f32, -0.5 * x as f32);
+                        }
+                        chain.process(&mut bufs, &[(k * 256, 256)]);
+                        for (o, b) in out.iter_mut().zip(&bufs) {
+                            o.extend_from_slice(&b[..256]);
+                        }
+                    }
+                    let turn = |f: f64| (std::f64::consts::PI * f / rate as f64).tan();
+                    let ratio = turn(cutoff) / turn(hz);
+                    let ratio = if kind == "highpass" { ratio } else { 1.0 / ratio };
+                    let want = 1.0 / (1.0 + ratio.powi(4)).sqrt();
+                    for (o, gain) in out.iter().zip([1.0, 0.5]) {
+                        // (the second second: the filter's start has faded)
+                        let (level, rest) = crate::dsp::sine_in(&o[rate as usize..], step);
+                        let at = format!("{kind} {cutoff} Hz at {rate}, {hz} Hz");
+                        assert!((level / (want * gain) - 1.0).abs() < 1e-6, "{at}: {level}, not {want}");
+                        assert!(rest < 1e-7, "{at}: {rest} left");
+                    }
+                }
             }
         }
     }

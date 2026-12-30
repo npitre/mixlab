@@ -1104,8 +1104,8 @@ and `-eal`, and the LADSPA host with sc4, hardLimiter and zita-reverb against
 ecasound's, within 1e-3 (-60 dB).
 
 They are not the same to the bit: builds of ecasound order their float
-operations differently (the filters here follow one build's, disassembled,
-and match it to the bit; Ubuntu's 2.9.3 rounds otherwise, by about 1e-4).
+operations differently, by about 1e-4, and the filters here are computed in
+f64, not f32 ([EFFECTS_DESIGN.md](EFFECTS_DESIGN.md)).
 Releases up to 2.9.3 clamp the float files they write to [-1, 1]: the test
 finds out, and clamps the engine's output the same before comparing.
 

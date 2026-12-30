@@ -360,6 +360,9 @@ def rename_marker(interface, marker):
 def move_marker(interface, marker, time: float):
     """Move a marker (with its automations)"""
     from ..interface import format_time
+    if time == marker.time:
+        interface.status_message = f"Marker {marker.number} stays at {format_time(time)}"
+        return
     try:
         autos = interface.project.move_marker(marker, time)
     except ValueError as e:
@@ -648,20 +651,12 @@ class MarkerScreen(Mode):
         automation_ui.ask_end_marker(self.interface, self.marker, f"Stretch {stretch_span(stretch)}", done)
 
     def _type_time(self):
-        from ..interface import format_time
-        from ..commands import parse_time
         if self.marker.number == 0:
             self.interface.notice("Marker 0 always stays at the start")
             return
-
-        def validate(text):
-            return None if parse_time(text) is not None else "Expected seconds, M:SS or H:MM:SS"
-
-        self.interface.prompt_text(
-            f"Time for marker {self.marker.number} ({self.marker.name})",
-            lambda text: move_marker(self.interface, self.marker, parse_time(text)),
-            initial=format_time(self.marker.time), prompt="Time: ", validate=validate,
-            value=True)
+        self.interface.prompt_time(
+            f"Time for marker {self.marker.number} ({self.marker.name})", self.marker.time,
+            lambda time: move_marker(self.interface, self.marker, time))
 
     def _move_here(self) -> bool:
         if self.marker.number == 0:

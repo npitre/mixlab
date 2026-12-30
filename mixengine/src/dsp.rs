@@ -92,6 +92,89 @@ fn by_groups(samples: &[f32], f: impl Fn(&[f32]) -> bool) -> bool {
     groups.by_ref().all(&f) && f(groups.remainder())
 }
 
+/// The sum of the products of two slices of one length.  Added in 16
+/// sums side by side: the compiler, which keeps additions of floats in
+/// the order written, vectorizes these, as it would not a single sum.  The
+/// order is the same on any machine, and so is the result.
+#[inline]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (mut a, mut b) = (a.chunks_exact(16), b.chunks_exact(16));
+    let mut sums = [0f32; 16];
+    for (a, b) in a.by_ref().zip(b.by_ref()) {
+        for (s, (x, y)) in sums.iter_mut().zip(a.iter().zip(b)) {
+            *s += x * y;
+        }
+    }
+    let rest: f32 = a.remainder().iter().zip(b.remainder()).map(|(x, y)| x * y).sum();
+    sums.iter().sum::<f32>() + rest
+}
+
+/// A second-order filter on two channels at once (a mono sound: either).
+///
+/// Computed in f64: at a low cutoff its poles are next to 1, and the
+/// rounding of f32 coefficients and states adds up (a highpass at 20 Hz
+/// gave noise at -87 dBFS at 48 kHz, -69 at 192).  It holds its last inputs
+/// and outputs (direct form I), not sums scaled by its coefficients: these
+/// can change while it runs without a click.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    /// The last two inputs and outputs, the latest first
+    x: [[f64; 2]; 2],
+    y: [[f64; 2]; 2],
+}
+
+impl Biquad {
+    pub fn new(b: [f64; 3], a: [f64; 2]) -> Self {
+        Biquad { b, a, ..Default::default() }
+    }
+
+    /// Its coefficients made a Butterworth highpass's or lowpass's
+    /// (12 dB/octave, 3 dB down at the cutoff)
+    pub fn set_butterworth(&mut self, high: bool, cutoff: f64, rate: f64) {
+        let k = (std::f64::consts::PI * cutoff / rate).tan();
+        let damping = std::f64::consts::SQRT_2 * k;
+        let a0 = 1.0 + damping + k * k;
+        let b = (if high { 1.0 } else { k * k }) / a0;
+        self.b = [b, if high { -2.0 * b } else { 2.0 * b }, b];
+        self.a = [2.0 * (k * k - 1.0) / a0, (1.0 - damping + k * k) / a0];
+    }
+
+    /// The next frame
+    #[inline]
+    pub fn run(&mut self, x: [f64; 2]) -> [f64; 2] {
+        let (a, b) = (self.a, self.b);
+        let mut y = [0.0; 2];
+        for (c, y) in y.iter_mut().enumerate() {
+            // (what waits for the last output added last: faster)
+            *y = b[0] * x[c]
+                + (b[1] * self.x[0][c] + b[2] * self.x[1][c] - a[1] * self.y[1][c])
+                - a[0] * self.y[0][c];
+        }
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
+
+    /// Whether it holds nothing: what is left of a sound fades for ever
+    pub fn settled(&self) -> bool {
+        self.x.iter().chain(&self.y).flatten().all(|v| v.abs() < 1e-30)
+    }
+
+    /// A channel that holds next to nothing: nothing (it would become
+    /// denormal numbers, which are slow)
+    pub fn flush(&mut self) {
+        for c in 0..2 {
+            if self.x.iter().chain(&self.y).all(|v| v[c].abs() < 1e-30) {
+                for v in self.x.iter_mut().chain(&mut self.y) {
+                    v[c] = 0.0;
+                }
+            }
+        }
+    }
+}
+
 /// Add a track's processed block to the stereo mix: a mono track feeds
 /// both sides at unity (as ecasound's channel copy), stereo goes left and
 /// right.
@@ -460,9 +543,42 @@ impl Limiter {
     }
 }
 
+/// A sound as the closest sine of `step` turns a frame (least squares): its
+/// amplitude, and the RMS level of what is left (noise, distortion, aliases)
+#[cfg(test)]
+pub(crate) fn sine_in(sound: &[f32], step: f64) -> (f64, f64) {
+    let wave = |i: usize| (std::f64::consts::TAU * step * i as f64).sin_cos();
+    let (mut ss, mut cc, mut sc, mut xs, mut xc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (i, &x) in sound.iter().enumerate() {
+        let ((s, c), x) = (wave(i), x as f64);
+        ss += s * s;
+        cc += c * c;
+        sc += s * c;
+        xs += x * s;
+        xc += x * c;
+    }
+    let det = ss * cc - sc * sc;
+    let (a, b) = ((xs * cc - xc * sc) / det, (xc * ss - xs * sc) / det);
+    let rest = sound.iter().enumerate().map(|(i, &x)| {
+        let (s, c) = wave(i);
+        (x as f64 - a * s - b * c).powi(2)
+    }).sum::<f64>();
+    (a.hypot(b), (rest / sound.len() as f64).sqrt())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_adds_every_product() {
+        for n in [0, 1, 15, 16, 17, 100, 256] {
+            let a: Vec<f32> = (0..n).map(|i| i as f32).collect();
+            let want: usize = (0..n).map(|i| i * (n - i)).sum();
+            let b: Vec<f32> = (0..n).map(|i| (n - i) as f32).collect();
+            assert_eq!(dot(&a, &b), want as f32);
+        }
+    }
 
     #[test]
     fn the_peak_is_the_largest_absolute_value() {

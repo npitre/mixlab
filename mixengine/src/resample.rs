@@ -10,16 +10,20 @@
 //! on nothing else: it is the same whether reached by playing or by
 //! seeking, on any thread.
 
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use crate::dsp::dot;
 use crate::error::Result;
 use crate::source::Source;
 
 /// Half the filter length in input frames when upsampling
-const HALF_TAPS: usize = 64;
-/// Kaiser window shape: about 95 dB of stopband attenuation
-const BETA: f64 = 9.5;
-/// Above this many phases, use an oversampled table with interpolation
+const HALF_TAPS: usize = 128;
+/// Kaiser window shape: more than 120 dB of stopband attenuation
+const BETA: f64 = 13.0;
+/// A ratio with more phases than this takes the coefficients of
+/// INTERPOLATED phases, and goes in a straight line from one to the next
 const MAX_PHASES: u64 = 4096;
-const OVERSAMPLE: usize = 1024;
+const INTERPOLATED: u64 = 2048;
 
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
@@ -49,9 +53,11 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    pub fn new(in_rate: u32, out_rate: u32) -> Self {
-        let ratio = (out_rate as f64 / in_rate as f64).min(1.0);
-        let half = (HALF_TAPS as f64 / ratio).ceil() as usize;
+    /// For a ratio out/in of l/m
+    fn new(l: u64, m: u64) -> Self {
+        let ratio = (l as f64 / m as f64).min(1.0);
+        // (a multiple of 8: 16 coefficients at a time, none left over)
+        let half = ((HALF_TAPS as f64 / ratio).ceil() as usize).next_multiple_of(8);
         // Transition band width of a Kaiser-windowed filter, in cycles per
         // input frame; the passband ends half of it below the cutoff
         let atten = BETA / 0.1102 + 8.7;
@@ -75,57 +81,85 @@ impl Kernel {
     }
 }
 
-enum Table {
-    /// coef[phase * taps + k], each phase normalized to unity gain
-    Exact(Vec<f32>),
-    /// Kernel sampled every 1/OVERSAMPLE frame over [-half, half]
-    Oversampled(Vec<f32>),
+/// The coefficients for a ratio (out, in: L, M)
+struct Table {
+    ratio: (u64, u64),
+    kernel: Kernel,
+    /// The phases it has: L, or INTERPOLATED
+    phases: u64,
+    /// coef[phase * taps + k], from phase 0 to `phases` (the next input
+    /// frame) included, each phase normalized to unity gain
+    coef: Vec<f32>,
+}
+
+/// The tables in use: the tracks at one rate share one
+static TABLES: Mutex<Vec<Weak<Table>>> = Mutex::new(Vec::new());
+
+impl Table {
+    fn new(l: u64, m: u64) -> Self {
+        let kernel = Kernel::new(l, m);
+        let taps = 2 * kernel.half;
+        let phases = if l <= MAX_PHASES { l } else { INTERPOLATED };
+        let mut coef = vec![0f32; (phases as usize + 1) * taps];
+        // The filter is symmetric: the last phases are the first ones
+        // backward
+        for phase in 0..=phases as usize / 2 {
+            let frac = phase as f64 / phases as f64;
+            let vals: Vec<f64> = (0..taps)
+                .map(|k| kernel.eval(frac + kernel.half as f64 - 1.0 - k as f64))
+                .collect();
+            let sum: f64 = vals.iter().sum();
+            let mirror = phases as usize - phase;
+            for (k, v) in vals.iter().enumerate() {
+                let c = (v / sum) as f32;
+                coef[phase * taps + k] = c;
+                coef[mirror * taps + taps - 1 - k] = c;
+            }
+        }
+        Table { ratio: (l, m), kernel, phases, coef }
+    }
+
+    /// The table for a ratio, made if no track has it
+    fn shared(l: u64, m: u64) -> Arc<Table> {
+        // (made with the lock held: tracks opened together wait for it
+        // rather than each make its own)
+        let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
+        tables.retain(|t| t.strong_count() > 0);
+        if let Some(t) = tables.iter().filter_map(Weak::upgrade).find(|t| t.ratio == (l, m)) {
+            return t;
+        }
+        let table = Arc::new(Table::new(l, m));
+        tables.push(Arc::downgrade(&table));
+        table
+    }
+
+    fn row(&self, phase: usize) -> &[f32] {
+        let taps = 2 * self.kernel.half;
+        &self.coef[phase * taps..(phase + 1) * taps]
+    }
 }
 
 /// Rate converter from in_rate to out_rate
 pub struct Resampler {
     l: u64,
     m: u64,
-    kernel: Kernel,
-    table: Table,
+    table: Arc<Table>,
 }
 
 impl Resampler {
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
         let g = gcd(in_rate as u64, out_rate as u64);
         let (l, m) = (out_rate as u64 / g, in_rate as u64 / g);
-        let kernel = Kernel::new(in_rate, out_rate);
-        let taps = 2 * kernel.half;
-        let table = if l <= MAX_PHASES {
-            let mut coef = vec![0f32; l as usize * taps];
-            for phase in 0..l as usize {
-                let frac = phase as f64 / l as f64;
-                let row = &mut coef[phase * taps..(phase + 1) * taps];
-                let vals: Vec<f64> = (0..taps)
-                    .map(|k| kernel.eval(frac + kernel.half as f64 - 1.0 - k as f64))
-                    .collect();
-                let sum: f64 = vals.iter().sum();
-                for (c, v) in row.iter_mut().zip(&vals) {
-                    *c = (v / sum) as f32;
-                }
-            }
-            Table::Exact(coef)
-        } else {
-            let n = 2 * kernel.half * OVERSAMPLE + 2;
-            Table::Oversampled((0..n)
-                .map(|i| kernel.eval(i as f64 / OVERSAMPLE as f64 - kernel.half as f64) as f32)
-                .collect())
-        };
-        Resampler { l, m, kernel, table }
+        Resampler { l, m, table: Table::shared(l, m) }
     }
 
     pub fn taps(&self) -> usize {
-        2 * self.kernel.half
+        2 * self.table.kernel.half
     }
 
     /// Input frame of the first tap of output frame o
     pub fn first_input(&self, o: u64) -> i64 {
-        ((o * self.m) / self.l) as i64 - self.kernel.half as i64 + 1
+        ((o * self.m) / self.l) as i64 - self.table.kernel.half as i64 + 1
     }
 
     /// Number of output frames for in_frames input frames
@@ -137,26 +171,17 @@ impl Resampler {
     /// first_input(o) (taps() of them)
     #[inline]
     pub fn compute(&self, o: u64, input: &[f32]) -> f32 {
-        let taps = self.taps();
-        let phase = ((o * self.m) % self.l) as usize;
-        match &self.table {
-            Table::Exact(coef) => {
-                let row = &coef[phase * taps..(phase + 1) * taps];
-                row.iter().zip(&input[..taps]).map(|(c, x)| c * x).sum()
-            }
-            Table::Oversampled(tab) => {
-                // t = frac + half - 1 - k, sampled at (t + half) * OVERSAMPLE
-                let mut sum = 0f32;
-                for (k, x) in input[..taps].iter().enumerate() {
-                    let pos = ((phase as f64 / self.l as f64) + (2 * self.kernel.half - 1 - k) as f64)
-                        * OVERSAMPLE as f64;
-                    let i = pos as usize;
-                    let f = (pos - i as f64) as f32;
-                    sum += x * (tab[i] + f * (tab[i + 1] - tab[i]));
-                }
-                sum
-            }
+        let input = &input[..self.taps()];
+        // Where it is among the table's phases (on one, unless they are
+        // interpolated)
+        let at = (o * self.m) % self.l * self.table.phases;
+        let (phase, rest) = ((at / self.l) as usize, at % self.l);
+        let x = dot(self.table.row(phase), input);
+        if rest == 0 {
+            return x;
         }
+        let next = dot(self.table.row(phase + 1), input);
+        x + (next - x) * (rest as f64 / self.l as f64) as f32
     }
 }
 
@@ -310,7 +335,7 @@ mod tests {
         [(44100, 48000), (48000, 44100), (96000, 48000), (88200, 48000), (32000, 48000),
          (44056, 48000)];
 
-    /// Direct evaluation of the kernel in f64, unnormalized
+    /// Direct evaluation of the kernel in f64
     fn reference(rs: &Resampler, f: fn(usize, u64) -> f32, in_frames: u64, o: u64) -> f64 {
         let x = o as f64 * rs.m as f64 / rs.l as f64;
         let first = rs.first_input(o);
@@ -318,13 +343,13 @@ mod tests {
         let mut norm = 0.0;
         for k in 0..rs.taps() as i64 {
             let j = first + k;
-            let c = rs.kernel.eval(x - j as f64);
+            let c = rs.table.kernel.eval(x - j as f64);
             norm += c;
             if j >= 0 && (j as u64) < in_frames {
                 sum += c * f(0, j as u64) as f64;
             }
         }
-        if rs.l <= MAX_PHASES { sum / norm } else { sum }
+        sum / norm
     }
 
     #[test]
@@ -422,38 +447,57 @@ mod tests {
         }
     }
 
-    /// Amplitude of a sine of frequency `freq` after resampling, in dB,
-    /// measured against the expected output sine
-    fn response_db(fin: u32, fout: u32, freq: f64) -> f64 {
-        let frames = fin as u64; // one second
-        let f: Box<dyn Fn(u64) -> f32 + Send> = Box::new(move |n| {
-            (2.0 * std::f64::consts::PI * freq * n as f64 / fin as f64).sin() as f32 * 0.5
-        });
-        let mut s = ResampledSource::new(Box::new(ClosureSource { f, frames, rate: fin, pos: 0 }), fout);
+    /// A sine of frequency `freq` resampled: its level, and that of all
+    /// that comes with it (noise, aliases), in dB below the sine it should be
+    fn sine(fin: u32, fout: u32, freq: f64) -> (f64, f64) {
+        let turn = 2.0 * std::f64::consts::PI * freq;
+        let f: Box<dyn Fn(u64) -> f32 + Send> =
+            Box::new(move |n| ((turn * n as f64 / fin as f64).sin() * 0.5) as f32);
+        let mut s = ResampledSource::new(
+            Box::new(ClosureSource { f, frames: fin as u64, rate: fin, pos: 0 }), fout);
         let total = s.frames() as usize;
         let out = read_all(&mut s, 0, total);
-        // Skip the edges; RMS of the output
-        let mid = &out[0][2000..out[0].len() - 2000];
-        let rms = (mid.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / mid.len() as f64).sqrt();
-        20.0 * (rms / (0.5 / 2f64.sqrt())).log10()
+        // (without the edges)
+        let (level, rest) = crate::dsp::sine_in(&out[0][2000..total - 2000], freq / fout as f64);
+        let db = |x: f64, full: f64| 20.0 * (x / full).log10();
+        (db(level, 0.5), db(rest, 0.5 / 2f64.sqrt()))
     }
 
     #[test]
-    fn passband_flat_stopband_rejected() {
-        // 44.1 -> 48 kHz: flat up to 19 kHz
-        for f in [100.0, 1000.0, 10000.0, 19000.0] {
-            let db = response_db(44100, 48000, f);
-            assert!(db.abs() < 0.05, "{f} Hz: {db} dB");
+    fn passband_flat_and_clean() {
+        // (44056 Hz: the interpolated phases)
+        for (fin, fout) in [(44100, 48000), (48000, 44100), (96000, 48000), (44056, 48000)] {
+            for f in [100.0, 997.0, 10007.0, 18013.0, 20011.0] {
+                let (level, rest) = sine(fin, fout, f);
+                assert!(level.abs() < 0.001, "{fin}->{fout}, {f} Hz: {level} dB");
+                assert!(rest < -125.0, "{fin}->{fout}, {f} Hz: the rest at {rest} dB");
+            }
         }
-        // 48 -> 44.1 kHz: content above the new Nyquist is removed, not
-        // folded back
-        for f in [100.0, 10000.0, 19000.0] {
-            let db = response_db(48000, 44100, f);
-            assert!(db.abs() < 0.05, "{f} Hz: {db} dB");
+    }
+
+    #[test]
+    fn stopband_rejected() {
+        // Above the new Nyquist frequency: removed, not folded back
+        for (fin, fout, freqs) in [(48000, 44100, [22057.0, 22157.0, 22507.0, 23507.0]),
+                                   (96000, 48000, [24007.0, 24107.0, 30011.0, 47011.0])] {
+            for f in freqs {
+                // (nothing at `f` itself can come out: all is in the rest)
+                let (level, rest) = sine(fin, fout, f);
+                assert!(level < -120.0 && rest < -120.0,
+                        "{fin}->{fout}, {f} Hz aliased at {level}, {rest} dB");
+            }
         }
-        for f in [23000.0, 23500.0] {
-            let db = response_db(48000, 44100, f);
-            assert!(db < -90.0, "{f} Hz aliased at {db} dB");
-        }
+    }
+
+    #[test]
+    fn tracks_at_one_rate_share_a_table() {
+        // (a ratio no other test has)
+        let (a, b) = (Resampler::new(22050, 32000), Resampler::new(22050, 32000));
+        assert!(Arc::ptr_eq(&a.table, &b.table));
+        let other = Resampler::new(32000, 22050);
+        assert!(!Arc::ptr_eq(&a.table, &other.table));
+        let gone = Arc::downgrade(&a.table);
+        drop((a, b));
+        assert!(gone.upgrade().is_none());
     }
 }

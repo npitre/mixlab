@@ -609,6 +609,18 @@ class MixLabInterface:
             TextInputMode(self, title, on_submit, initial=initial, prompt=prompt, validate=validate,
                           value=value))
 
+    def prompt_time(self, title: str, time: float, on_submit):
+        """Ask for a time in the project, `time` (seconds) offered: accepted
+        as it is, on_submit gets it whole, not the milliseconds shown"""
+        from .commands import parse_time
+        offered = format_time(time)
+        self.prompt_text(
+            title, lambda text: on_submit(time if text == offered else parse_time(text)),
+            initial=offered, prompt="Time: ",
+            validate=lambda text: (None if parse_time(text) is not None
+                                   else "Expected seconds, M:SS or H:MM:SS"),
+            value=True)
+
     def on_key(self, key: str):
         """A key pressed: Ctrl+L redraws the whole screen; the others go to
         the screens (mode_manager.process_key: the current screen, then the

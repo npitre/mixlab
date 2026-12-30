@@ -2,6 +2,14 @@
 
 Newest first.
 
+## 1.5.1
+
+- **Files at another sample rate than the project's:** their conversion is
+  cleaner (what it adds is 27 dB lower), keeps a little more of the highest
+  treble, and is up to 7 times as fast.
+- **Lowpass and Highpass:** more precise at low cutoffs, above all at high
+  sample rates.
+
 ## 1.5
 
 - **Choosing places by ear:** `:cut-show`, `:copy-show` and the export screen

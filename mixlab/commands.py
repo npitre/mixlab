@@ -333,16 +333,12 @@ class CommandRegistry:
         """Go to a time position"""
         from .interface import format_time
 
-        def submit(text):
-            seconds = parse_time(text)
+        def submit(seconds):
             interface.controller.seek(seconds)
             interface.status_message = f"Seeked to {format_time(seconds)}"
 
-        interface.prompt_text("Go to time (seconds, M:SS or H:MM:SS)", submit,
-                              initial=format_time(interface.controller.current_position),
-                              prompt="Time: ",
-                              validate=lambda t: None if parse_time(t) is not None else "Invalid time",
-                              value=True)
+        interface.prompt_time("Go to time (seconds, M:SS or H:MM:SS)",
+                              interface.controller.current_position, submit)
 
     def _cmd_sample_rate(self, interface: 'MixLabInterface'):
         """The project's rate (see choose_sample_rate)"""

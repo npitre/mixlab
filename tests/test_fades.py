@@ -81,3 +81,31 @@ def test_fades_trim_a_track_in_the_export(project_dir):
         assert math.isfinite(full)
     finally:
         controller.disconnect()
+
+
+def test_a_fade_added_starts_on_the_very_sample(project_dir):
+    """Its time is the position's, not rounded to the millisecond shown"""
+    from helpers import in_loop
+    from mixlab.effects import get_catalog
+    from mixlab.interface import MixLabInterface
+    from mixlab.modes.effect import EffectListMode
+    get_catalog()               # (the list opens at once)
+    ui = MixLabInterface(output="none")
+    try:
+        assert ui.load_project(project_dir / "test.mixlab")
+        frame = 35217               # (not on a millisecond at 48 or 44.1 kHz)
+        rate = ui.controller.engine.sample_rate
+        ui.controller.seek(frame / rate)
+        mode = EffectListMode(ui, 0)
+        ui.mode_manager.push_mode(mode)
+
+        def add():
+            mode._add_effect()
+            ui.mode_manager.current_mode.on_select_callback(FADE_IN)
+        in_loop(add)
+        added = next(t for t in ui.project.tracks
+                     if any(e.effect_id == FADE_IN for e in t.effects))
+        effect = next(e for e in added.effects if e.effect_id == FADE_IN)
+        assert round(effect.get_parameter(TIME[FADE_IN])._base_value * rate) == frame
+    finally:
+        ui.controller.disconnect()
